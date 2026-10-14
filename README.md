@@ -2,10 +2,17 @@
 
 A native macOS Rust workspace that embeds the original Claude Code, Codex and pi terminal interfaces in persistent PTYs. It does not implement their chat APIs.
 
-- One task, one Git worktree, one interactive CLI process.
+- New conversations create one Git worktree and one interactive CLI process. Imported conversations resume in their original directory.
+- Automatically imports local Claude Code and Codex conversations, including desktop and archived Codex history; the sidebar groups conversations by project.
+- A hand-drawn puppy brand, a native macOS icon, and a reversible hover illustration on the welcome page; its line motion can be disabled from the context menu.
+- A shadcn-inspired light interface with compact rows, neutral surfaces and subtle page/project motion; macOS Reduce Motion is respected.
 - Tasks keep running while another task is selected or the window is minimized.
-- CLI hooks report completion into the attention inbox without terminating the session.
-- Optional file tree, syntax-highlighted text editor, and independent worktree shell.
+- Unread pending conversations show a red count badge and row dot. Opening a conversation clears unread status while unresolved questions remain pending.
+- The pending inbox previews the latest visible message, or the task description when no transcript is available; clicking a preview returns to its CLI conversation.
+- CLI hooks report completion into the attention inbox and macOS Notification Center without terminating the session. Clicking a task notification opens its conversation.
+- Global conversation search (Command-K) covers task names, descriptions, and saved user/assistant messages, including historical tasks.
+- Archive any conversation while keeping its searchable history. Mark complete to remove a clean, exclusive Fay-created worktree and archive the conversation. Imported sessions only archive.
+- Optional file tree, syntax-highlighted text editor, and independent worktree shell; both terminal panes have comfortable content padding.
 - SQLite task metadata; native CLI session resume after application restart.
 
 ## Build
@@ -34,6 +41,30 @@ The UI finds common executable locations; an absolute executable path can also b
 
 Claude Code receives additional session-local hooks through `--settings`. Codex receives a process-local `notify` override and terminal bell notification settings. pi receives a small lifecycle-only extension. Codex notification filtering reads its local `state_*.sqlite` metadata to exclude auxiliary title-generation sessions; this was validated with Codex 0.162.0-alpha.17.2. Global config files are not modified. Policies that disable hooks can prevent completion notifications.
 
-The app must stay open for tasks to run. Closing it stops its terminal processes; worktrees and CLI-native history are retained. It does not automatically delete worktrees or merge branches.
+The app must stay open for tasks to run. Closing it stops its terminal processes; worktrees and CLI-native history are retained. Worktrees are removed only when the user marks a conversation complete. Fay never merges or deletes branches.
+
+## Notifications and search
+
+Launch the packaged `fay.app` for native notifications; `cargo run` is not an application bundle. Allow Fay notifications in macOS System Settings when prompted. Banner visibility follows the system notification, Focus, and screen-sharing settings. Each task has one notification that is replaced on the next completed turn and dismissed when the conversation is opened.
+
+Use the sidebar search button or Command-K to search across all conversations. Search is case-insensitive; multiple whitespace-separated terms must all match. Click a result or press Enter to open the first result, and use Escape to return from the search input. Unarchived historical sessions use the CLI's native resume command. Archived results open saved text without launching a CLI. Results include a matching excerpt and are limited to 100 conversations.
+
+Fay imports primary conversations from Claude Code's local `projects` transcripts and Codex's `state_*.sqlite`, `sessions`, and `archived_sessions`. It imports on startup and when the sidebar sync button is clicked. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored. Imported sessions keep their native IDs, remain separate even when they share a directory, and are deduplicated against existing Fay tasks. Clicking an imported conversation resumes the original CLI; it does not create a worktree or attach to another application's running terminal.
+
+Projects follow Git's shared repository metadata: worktrees and their subdirectories appear under the main repository. Plain directories do not create projects; their conversations remain in the full list and global search. A removed worktree can still be grouped when its Git registration remains available. Independent repositories are not merged by directory name.
+
+For Claude Code's default home, Fay leaves `CLAUDE_CONFIG_DIR` unset so Claude keeps using `~/.claude.json` and the existing login. Explicit custom configuration directories are preserved. Fay does not copy credentials or rewrite the global configuration.
+
+Search stores a local index in Fay's SQLite database. It streams native transcripts and indexes user/assistant text, excluding tool output, reasoning, injected Codex instructions and child-agent messages. The index refreshes after import, when a task completes, when search opens, or when “更新正文” is clicked; unchanged imported files are skipped. Missing native files leave the last saved index available, and their names/descriptions remain searchable. Original histories and global CLI configuration are not rewritten. Native transcript formats depend on CLI versions. Search data stays on this computer.
 
 This first build has a simple terminal renderer and editor: no terminal mouse selection, no terminal mouse reporting, and no IDE language server. Command-C copies the visible terminal screen. Command-V pastes into the CLI. Shift-Enter sends the terminal multiline key sequence. IME input uses GPUI's native text input handler; full input-method acceptance remains a manual check.
+
+## Archive and completion
+
+Use “归档” to stop the conversation's Agent and shell, keep its directory, and move it into “已归档”. The saved body stays readable and searchable. “取消归档” returns it to the conversation list without starting a process, provided its original directory still exists.
+
+Checking “完成” stops both terminals and archives the conversation. Only an exclusive, registered, clean linked worktree under Fay's own data directory can be removed. Imported sessions, main repositories and shared worktrees retain their directories. Modified, untracked or ignored files, a Git worktree lock, or unsaved editor content block cleanup; there is no force-delete action. Git branches and commits remain available after cleanup. Automatic Agent turn completion only enters the pending inbox; it never archives or removes files.
+
+Archived sessions remain archived after native-history synchronization and restart. Late events from their stopped terminal cannot restore pending status or restart a CLI. If the native transcript is missing, Fay keeps its last saved local index; a conversation with no saved body shows its task description.
+
+Brand vector sources and rendering instructions are in `assets/brand/README.md`. Generated assets are embedded in the application; `scripts/package-macos.sh` includes the macOS ICNS resource.

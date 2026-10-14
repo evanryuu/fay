@@ -6,6 +6,7 @@ assert sys.stdin.isatty() and sys.stdout.isatty()
 assert not any(x in sys.argv for x in ['--print', 'app-server', '--mode', '--output-format'])
 Path('fixture.pid').write_text(str(os.getpid()))
 Path('fixture-args.json').write_text(json.dumps(sys.argv[1:]))
+Path('fixture-config.json').write_text(json.dumps({'claude_config_dir': os.environ.get('CLAUDE_CONFIG_DIR')}))
 def notify(event):
     with open(os.environ['FAY_EVENT_FILE'], 'a') as f:
         f.write(json.dumps({'event': event}) + '\n')

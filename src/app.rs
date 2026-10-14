@@ -1,13 +1,21 @@
-use crate::{NewTask, Quit, SaveFile, ui::terminal::TerminalView};
+use crate::{
+    CloseSearch, NewTask, Quit, SaveFile, SearchConversations,
+    ui::{
+        brand::{self, PuppyIllustration},
+        terminal::TerminalView,
+    },
+};
 use fay::{
     agent::{self, Envelope, Event},
     editor::Document,
+    history, search,
     store::Store,
-    task::{AgentKind, Status, Task as AgentTask},
+    task::{AgentKind, Closure, Status, Task as AgentTask},
     worktree,
 };
 use gpui_kit::component::{
     button::*,
+    checkbox::Checkbox,
     input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     list::ListItem,
     resizable::{h_resizable, resizable_panel, v_resizable},
@@ -23,6 +31,7 @@ use std::{
 
 enum Persist {
     Task(AgentTask),
+    Index(AgentTask),
     Flush(mpsc::Sender<()>),
 }
 
@@ -38,6 +47,11 @@ struct TaskView {
     file_loading: bool,
     saving: bool,
     dirty: bool,
+    archiving: bool,
+    terminal_run: Option<u64>,
+    archive_preview: Option<Entity<EditorState>>,
+    inbox_preview: String,
+    inbox_preview_revision: u64,
 }
 
 pub struct Workspace {
@@ -48,6 +62,18 @@ pub struct Workspace {
     selected: Option<String>,
     show_form: bool,
     inbox: bool,
+    archived: bool,
+    project_filter: Option<PathBuf>,
+    projects_open: bool,
+    history_importing: bool,
+    history_status: Option<String>,
+    searching: bool,
+    search_query: Entity<InputState>,
+    search_results: Vec<(AgentTask, String)>,
+    search_revision: u64,
+    search_loading: bool,
+    search_indexing: bool,
+    search_error: Option<String>,
     creating: bool,
     error: Option<String>,
     repository: Entity<InputState>,
@@ -57,6 +83,7 @@ pub struct Workspace {
     executable: Entity<InputState>,
     agent: AgentKind,
     focus: FocusHandle,
+    puppy: Entity<PuppyIllustration>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -67,6 +94,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let view = cx.entity().downgrade();
+        let handle = window.window_handle();
+        cx.on_system_notification_response(move |response, cx| {
+            let Some(id) = response.tag.strip_prefix("fay-task-").map(str::to_owned) else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if this.tasks.iter().any(|v| v.task.id() == id) {
+                        this.open_conversation(id, window, cx);
+                        cx.activate(true);
+                        window.activate_window();
+                    }
+                });
+            });
+        });
         let (events, receiver) = async_channel::unbounded::<Envelope>();
         let (persist, saves) = mpsc::channel();
         let db = store.clone();
@@ -75,6 +118,12 @@ impl Workspace {
             for save in saves {
                 let result = match save {
                     Persist::Task(task) => db.save(&task),
+                    Persist::Index(task) => {
+                        // A missing native transcript must not interfere with task persistence.
+                        // The search view reports indexing failures when the user refreshes it.
+                        let _ = search::index_task(&db, &task);
+                        Ok(())
+                    }
                     Persist::Flush(done) => {
                         let _ = done.send(());
                         Ok(())
@@ -108,6 +157,19 @@ impl Workspace {
             selected: None,
             show_form: false,
             inbox: false,
+            archived: false,
+            project_filter: None,
+            projects_open: true,
+            history_importing: false,
+            history_status: None,
+            searching: false,
+            search_query: cx
+                .new(|cx| InputState::new(window, cx).placeholder("搜索名称、描述和对话正文…")),
+            search_results: vec![],
+            search_revision: 0,
+            search_loading: false,
+            search_indexing: false,
+            search_error: None,
             creating: false,
             error: None,
             repository: cx.new(|cx| InputState::new(window, cx).placeholder("选择本机 Git 仓库")),
@@ -129,12 +191,27 @@ impl Workspace {
             }),
             agent: AgentKind::Claude,
             focus: cx.focus_handle(),
+            puppy: cx.new(PuppyIllustration::new),
             _subscriptions: vec![],
         };
         for task in tasks {
             this.add_view(task, window, cx);
         }
+        this._subscriptions.push(cx.subscribe_in(
+            &this.search_query,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.query_search(window, cx),
+                InputEvent::PressEnter { .. } => {
+                    if let Some((task, _)) = this.search_results.first() {
+                        this.open_conversation(task.id().to_owned(), window, cx);
+                    }
+                }
+                _ => {}
+            },
+        ));
         this.focus.focus(window, cx);
+        this.import_history(window, cx);
         this
     }
 
@@ -183,10 +260,20 @@ impl Workspace {
             file_loading: false,
             saving: false,
             dirty: false,
+            archiving: false,
+            terminal_run: None,
+            archive_preview: None,
+            inbox_preview: {
+                let description = search::brief(task.prompt());
+                if description.is_empty() {
+                    search::brief(task.title())
+                } else {
+                    description
+                }
+            },
+            inbox_preview_revision: 0,
             task,
         });
-        self.selected = Some(id.clone());
-        self.refresh_files(id, window, cx);
     }
 
     fn receive(&mut self, envelope: Envelope, window: &mut Window, cx: &mut Context<Self>) {
@@ -197,17 +284,19 @@ impl Workspace {
             }
             return;
         }
-        let Some(ix) = self
-            .tasks
-            .iter()
-            .position(|v| v.task.id() == envelope.task_id && v.task.run() == envelope.run)
-        else {
+        let Some(ix) = self.tasks.iter().position(|v| {
+            v.task.id() == envelope.task_id
+                && v.task.accepts_events(envelope.run)
+                && v.terminal_run == Some(envelope.run)
+                && !v.archiving
+        }) else {
             return;
         };
         let refresh = matches!(
             envelope.event,
             Event::Completed | Event::Failed(_) | Event::Exited(_)
         );
+        let refresh_preview = refresh || matches!(envelope.event, Event::Waiting);
         match envelope.event {
             Event::Running => self.tasks[ix].task.transition(Status::Running),
             Event::Waiting => {
@@ -216,7 +305,18 @@ impl Workspace {
                 }
             }
             Event::Session(id) => self.tasks[ix].task.set_session(id),
-            Event::Completed => self.tasks[ix].task.transition(Status::Completed),
+            Event::Completed => {
+                if self.tasks[ix].task.complete() {
+                    let task = &self.tasks[ix].task;
+                    cx.show_system_notification(SystemNotification {
+                        tag: format!("fay-task-{}", task.id()).into(),
+                        title: format!("{} · 已完成", task.title()).into(),
+                        body: format!("{} 已完成本轮任务，点击返回会话。", task.agent().label())
+                            .into(),
+                        actions: vec![],
+                    });
+                }
+            }
             Event::Failed(error) => {
                 self.tasks[ix].task.transition(Status::Failed);
                 self.error = Some(error);
@@ -236,7 +336,18 @@ impl Workspace {
         }
         self.save_task(ix);
         if refresh {
-            self.refresh_files(envelope.task_id, window, cx);
+            let _ = self
+                .persist
+                .send(Persist::Index(self.tasks[ix].task.clone()));
+            if self.searching {
+                self.refresh_search_index(window, cx);
+            }
+            if self.tasks[ix].show_code {
+                self.refresh_files(envelope.task_id, window, cx);
+            }
+        }
+        if refresh_preview && self.inbox {
+            self.refresh_inbox_previews(window, cx);
         }
         cx.notify();
     }
@@ -263,7 +374,7 @@ impl Workspace {
     }
 
     fn create_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.creating {
+        if self.creating || self.tasks.iter().any(|view| view.archiving) {
             return;
         }
         let repository = PathBuf::from(self.repository.read(cx).value().trim());
@@ -292,6 +403,7 @@ impl Workspace {
             let result = smol::unblock(move || -> anyhow::Result<AgentTask> {
                 let path = worktree::create(&repository, &base, task.branch(), &root, task.id())?;
                 task.set_worktree(path);
+                task.set_repository(history::repository_for(task.worktree()));
                 Ok(task)
             })
             .await;
@@ -299,9 +411,11 @@ impl Workspace {
                 this.creating = false;
                 match result {
                     Ok(task) => {
+                        this.selected = Some(task.id().to_owned());
                         this.add_view(task, window, cx);
                         this.show_form = false;
                         this.inbox = false;
+                        this.archived = false;
                         let ix = this.tasks.len() - 1;
                         this.save_task(ix);
                         this.run(ix, window, cx);
@@ -318,6 +432,9 @@ impl Workspace {
     }
 
     fn run(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks[ix].task.is_archived() || self.tasks[ix].archiving {
+            return;
+        }
         if self.tasks[ix]
             .agent_terminal
             .as_ref()
@@ -325,6 +442,7 @@ impl Workspace {
         {
             return;
         }
+        self.tasks[ix].terminal_run = None;
         self.tasks[ix].task.start();
         self.save_task(ix);
         let task = self.tasks[ix].task.clone();
@@ -333,10 +451,16 @@ impl Workspace {
                 let view = cx.new(|cx| TerminalView::new(terminal, window, cx));
                 // A return key goes straight to the CLI; this only updates the sidebar's activity state.
                 let id = task.id().to_owned();
+                let run = task.run();
                 self._subscriptions.push(cx.subscribe(
                     &view,
                     move |this, _, _: &crate::ui::terminal::Submitted, cx| {
-                        if let Some(ix) = this.tasks.iter().position(|v| v.task.id() == id) {
+                        if let Some(ix) = this.tasks.iter().position(|v| {
+                            v.task.id() == id
+                                && v.task.accepts_events(run)
+                                && v.terminal_run == Some(run)
+                                && !v.archiving
+                        }) {
                             this.tasks[ix].task.transition(Status::Running);
                             this.save_task(ix);
                             cx.notify();
@@ -344,6 +468,7 @@ impl Workspace {
                     },
                 ));
                 view.read(cx).focus_handle().focus(window, cx);
+                self.tasks[ix].terminal_run = Some(task.run());
                 self.tasks[ix].agent_terminal = Some(view);
             }
             Err(error) => {
@@ -356,11 +481,22 @@ impl Workspace {
     }
 
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        cx.dismiss_system_notification(&format!("fay-task-{id}"));
+        self.searching = false;
         self.selected = Some(id);
         self.show_form = false;
         if let Some(ix) = self.index() {
+            if self.tasks[ix].archiving {
+                cx.notify();
+                return;
+            }
+            if self.tasks[ix].task.is_archived() {
+                self.load_archive(ix, window, cx);
+            }
             if let Some(view) = &self.tasks[ix].agent_terminal {
                 view.read(cx).focus_handle().focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
             }
             self.tasks[ix].task.acknowledge();
             self.save_task(ix);
@@ -368,11 +504,551 @@ impl Workspace {
         cx.notify();
     }
 
+    fn open_conversation(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.inbox = false;
+        self.project_filter = None;
+        self.archived = self
+            .tasks
+            .iter()
+            .any(|v| v.task.id() == id && v.task.is_archived());
+        self.select(id, window, cx);
+        if let Some(ix) = self.index()
+            && (self.tasks[ix].task.run() > 0 || self.tasks[ix].task.session().is_some())
+            && self.tasks[ix]
+                .agent_terminal
+                .as_ref()
+                .is_none_or(|view| view.read(cx).terminal().closed())
+        {
+            self.run(ix, window, cx);
+        }
+    }
+
+    fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inbox = true;
+        self.archived = false;
+        self.project_filter = None;
+        self.searching = false;
+        self.show_form = false;
+        self.focus.focus(window, cx);
+        self.refresh_inbox_previews(window, cx);
+        cx.notify();
+    }
+
+    fn refresh_inbox_previews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tasks: Vec<_> = self
+            .tasks
+            .iter_mut()
+            .filter(|view| view.task.needs_attention() && !view.archiving)
+            .map(|view| {
+                view.inbox_preview_revision += 1;
+                (view.task.clone(), view.inbox_preview_revision)
+            })
+            .collect();
+        if tasks.is_empty() {
+            return;
+        }
+        let root = self.store.root().to_path_buf();
+        cx.spawn_in(window, async move |this, cx| {
+            let previews = smol::unblock(move || {
+                tasks
+                    .into_iter()
+                    .filter_map(|(task, revision)| {
+                        search::preview_task(&root, &task)
+                            .ok()
+                            .flatten()
+                            .map(|preview| (task.id().to_owned(), task.run(), revision, preview))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                for (id, run, revision, preview) in previews {
+                    if let Some(view) = this.tasks.iter_mut().find(|view| {
+                        view.task.id() == id
+                            && view.task.run() == run
+                            && view.inbox_preview_revision == revision
+                    }) {
+                        view.inbox_preview = preview;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn inbox_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pending: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|view| view.task.needs_attention())
+            .collect();
+        let unread = pending.iter().filter(|view| view.task.is_unread()).count();
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .p_6()
+            .gap_4()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("待处理"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} 个待处理会话，{} 个未读",
+                                        pending.len(),
+                                        unread
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("leave-inbox")
+                            .ghost()
+                            .label("全部会话")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.inbox = false;
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("inbox-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_3()
+                    .children(pending.iter().map(|view| {
+                        let task = &view.task;
+                        let id = task.id().to_owned();
+                        let project = task
+                            .repository()
+                            .and_then(Path::file_name)
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "无项目".into());
+                        Button::new(SharedString::from(format!("inbox-task-{id}")))
+                            .outline()
+                            .w_full()
+                            .h_auto()
+                            .p_4()
+                            .accessibility_label(format!(
+                                "打开待处理会话：{}，{}",
+                                view.inbox_preview,
+                                task.title()
+                            ))
+                            .tooltip(format!(
+                                "{}\n{}\n{}",
+                                task.title(),
+                                view.inbox_preview,
+                                task.worktree().display()
+                            ))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_3()
+                                    .child(
+                                        Icon::new(IconName::Inbox)
+                                            .size_5()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_left()
+                                                    .line_clamp(2)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(view.inbox_preview.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_left()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "{} · {} · {}",
+                                                        task.agent().label(),
+                                                        project,
+                                                        task.branch()
+                                                    )),
+                                            ),
+                                    )
+                                    .when(task.is_unread(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().danger)
+                                                .child("未读"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(cx.theme().muted)
+                                            .text_color(if task.status() == Status::Failed {
+                                                cx.theme().danger
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
+                                            .child(task.status().label()),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .size_4()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_conversation(id.clone(), window, cx);
+                            }))
+                    }))
+                    .when(pending.is_empty(), |el| {
+                        el.child(
+                            v_flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .gap_3()
+                                .py_12()
+                                .child(
+                                    Icon::new(IconName::Inbox)
+                                        .size_8()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("暂无待处理会话"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("需要关注的会话会显示在这里。"),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = true;
+        self.show_form = false;
+        self.search_query
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        self.query_search(window, cx);
+        self.refresh_search_index(window, cx);
+    }
+
+    fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = false;
+        self.show_form = true;
+        self.inbox = false;
+        self.archived = false;
+        self.error = None;
+        if let Some(project) = &self.project_filter {
+            let path = project.to_string_lossy().into_owned();
+            self.repository
+                .update(cx, |state, cx| state.set_value(path, window, cx));
+        }
+        self.title.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn import_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_importing || self.tasks.iter().any(|v| v.archiving) {
+            return;
+        }
+        self.history_importing = true;
+        let store = self.store.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = smol::unblock(move || -> anyhow::Result<_> {
+                let discovered = history::discover()?;
+                let added = store.import_conversations(discovered.sessions())?;
+                Ok((store.load()?, added, discovered.skipped()))
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.history_importing = false;
+                match result {
+                    Ok((tasks, added, skipped)) => {
+                        let mut known: std::collections::BTreeSet<_> =
+                            this.tasks.iter().map(|v| v.task.id().to_owned()).collect();
+                        for task in &tasks {
+                            if known.insert(task.id().to_owned()) {
+                                this.add_view(task.clone(), window, cx);
+                            } else if task.imported()
+                                && let Some(view) = this
+                                    .tasks
+                                    .iter_mut()
+                                    .find(|view| view.task.id() == task.id())
+                            {
+                                view.task.refresh_history_metadata(task);
+                            }
+                        }
+                        let order: BTreeMap<_, _> =
+                            tasks.iter().enumerate().map(|(i, t)| (t.id(), i)).collect();
+                        this.tasks
+                            .sort_by_key(|v| order.get(v.task.id()).copied().unwrap_or(usize::MAX));
+                        this.history_status = Some(if skipped == 0 {
+                            format!("本机会话已同步 · 新增 {added} 个")
+                        } else {
+                            format!("新增 {added} 个会话 · {skipped} 条记录无法读取")
+                        });
+                        this.refresh_search_index(window, cx);
+                    }
+                    Err(error) => this.history_status = Some(format!("导入失败：{error}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_search_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_indexing {
+            return;
+        }
+        self.search_indexing = true;
+        self.search_error = None;
+        let tasks: Vec<_> = self.tasks.iter().map(|view| view.task.clone()).collect();
+        let store = self.store.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let failures = smol::unblock(move || {
+                tasks
+                    .iter()
+                    .filter(|task| search::index_task(&store, task).is_err())
+                    .count()
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.search_indexing = false;
+                if failures > 0 {
+                    this.search_error = Some(format!(
+                        "{failures} 个会话的正文暂时无法更新，仍可搜索已保存的内容。"
+                    ));
+                }
+                if this.searching {
+                    this.query_search(window, cx);
+                }
+                if this.inbox {
+                    this.refresh_inbox_previews(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn query_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_revision += 1;
+        let revision = self.search_revision;
+        let query = self.search_query.read(cx).value().to_string();
+        self.search_loading = !query.trim().is_empty();
+        self.search_results.clear();
+        let store = self.store.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            smol::Timer::after(std::time::Duration::from_millis(150)).await;
+            let current = this
+                .read_with(cx, |this, _| {
+                    this.search_revision == revision && this.searching
+                })
+                .unwrap_or(false);
+            if !current {
+                return;
+            }
+            let result = smol::unblock(move || store.search(&query)).await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.search_revision != revision {
+                    return;
+                }
+                this.search_loading = false;
+                match result {
+                    Ok(results) => this.search_results = results,
+                    Err(error) => this.search_error = Some(format!("搜索失败：{error}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = false;
+        if self.inbox {
+            self.focus.focus(window, cx);
+        } else if let Some(id) = self.selected.clone() {
+            self.select(id, window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn search_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let empty = self.search_query.read(cx).value().trim().is_empty();
+        v_flex()
+            .key_context("ConversationSearch")
+            .size_full()
+            .gap_4()
+            .p_6()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("搜索会话"),
+                    )
+                    .child(
+                        Button::new("refresh-search")
+                            .ghost()
+                            .label("更新正文")
+                            .disabled(self.search_indexing)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.refresh_search_index(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("close-search")
+                            .ghost()
+                            .label(if self.inbox {
+                                "返回待处理"
+                            } else {
+                                "返回会话"
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_search(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                Input::new(&self.search_query)
+                    .aria_label("搜索所有会话")
+                    .prefix(Icon::new(IconName::Search)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if self.search_indexing {
+                        "正在更新本机会话正文…".to_owned()
+                    } else if self.search_loading {
+                        "正在搜索…".to_owned()
+                    } else if empty {
+                        "搜索所有任务，包括历史会话。输入多个关键词可缩小范围。".to_owned()
+                    } else {
+                        format!(
+                            "找到 {} 个会话{}",
+                            self.search_results.len(),
+                            if self.search_results.len() == 100 {
+                                "，最多显示 100 条，请缩小搜索范围"
+                            } else {
+                                ""
+                            }
+                        )
+                    }),
+            )
+            .when_some(self.search_error.clone(), |el, error| {
+                el.child(div().text_sm().text_color(cx.theme().warning).child(error))
+            })
+            .child(
+                v_flex()
+                    .id("search-results")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_3()
+                    .children(self.search_results.iter().map(|(task, excerpt)| {
+                        let id = task.id().to_owned();
+                        v_flex()
+                            .gap_2()
+                            .p_3()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .child(
+                                        Button::new(SharedString::from(format!("search-{id}")))
+                                            .ghost()
+                                            .label(task.title().to_owned())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_conversation(id.clone(), window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{}{}",
+                                                task.agent().label(),
+                                                if task.is_finished() {
+                                                    " · 已完成并归档"
+                                                } else if task.is_archived() {
+                                                    " · 已归档"
+                                                } else {
+                                                    ""
+                                                }
+                                            )),
+                                    ),
+                            )
+                            .child(div().text_sm().child(excerpt.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(task.branch().to_owned()),
+                            )
+                    }))
+                    .when(
+                        !empty
+                            && !self.search_loading
+                            && !self.search_indexing
+                            && self.search_results.is_empty(),
+                        |el| el.child(div().py_6().child("没有找到匹配的会话")),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn refresh_files(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.tasks.iter_mut().find(|v| v.task.id() == id) else {
             return;
         };
-        if view.files_loading {
+        if view.files_loading || view.archiving || view.task.is_archived() {
             return;
         }
         view.files_loading = true;
@@ -410,7 +1086,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if view.file_loading || view.saving {
+        if view.file_loading || view.saving || view.archiving || view.task.is_archived() {
             return;
         }
         view.file_loading = true;
@@ -456,7 +1132,7 @@ impl Workspace {
             return;
         };
         let view = &mut self.tasks[ix];
-        if view.saving {
+        if view.saving || view.archiving || view.task.is_archived() {
             return;
         }
         let Some(mut document) = view.document.clone() else {
@@ -524,7 +1200,10 @@ impl Workspace {
         let Some(ix) = self.index() else {
             return;
         };
-        if self.tasks[ix].terminal.is_some() {
+        if self.tasks[ix].terminal.is_some()
+            || self.tasks[ix].archiving
+            || self.tasks[ix].task.is_archived()
+        {
             return;
         }
         let path = self.tasks[ix].task.worktree().to_path_buf();
@@ -539,6 +1218,11 @@ impl Workspace {
     }
 
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.iter().any(|v| v.archiving) {
+            self.error = Some("正在归档会话，请完成后再退出。".into());
+            cx.notify();
+            return;
+        }
         let active = self.tasks.iter().any(|v| {
             [&v.agent_terminal, &v.terminal]
                 .into_iter()
@@ -589,12 +1273,458 @@ impl Workspace {
         .detach();
     }
 
+    fn request_archive(&mut self, closure: Closure, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.index() else {
+            return;
+        };
+        if self.tasks[ix].task.is_archived() || self.tasks.iter().any(|v| v.archiving) {
+            return;
+        }
+        if closure == Closure::Completed && !self.tasks[ix].task.imported() {
+            let id = self.tasks[ix].task.id().to_owned();
+            let title = self.tasks[ix].task.title().to_owned();
+            let path = self.tasks[ix].task.worktree().display().to_string();
+            let owner = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |dialog, _, _| {
+                let owner = owner.clone();
+                let id = id.clone();
+                dialog.confirm().title("完成并归档会话？")
+                    .child(format!("{title}\n\nFay 会停止这个会话的终端，并清理其独占 worktree：\n{path}\n\n对话记录和 Git 分支会保留。共享目录不会删除；未提交或被忽略的文件会阻止清理。"))
+                    .ok_text("完成并归档").cancel_text("取消")
+                    .on_ok(move |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| this.archive_conversation(id.clone(), closure, window, cx));
+                        true
+                    })
+            });
+        } else {
+            self.archive_conversation(self.tasks[ix].task.id().to_owned(), closure, window, cx);
+        }
+    }
+
+    fn archive_conversation(
+        &mut self,
+        id: String,
+        closure: Closure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.tasks.iter().position(|v| v.task.id() == id) else {
+            return;
+        };
+        if self.tasks[ix].task.is_archived() || self.tasks.iter().any(|v| v.archiving) {
+            return;
+        }
+        if self.history_importing || self.creating {
+            self.error = Some("请等待会话同步或创建完成后再归档。".into());
+            cx.notify();
+            return;
+        }
+        if self.tasks[ix].dirty || self.tasks[ix].saving || self.tasks[ix].file_loading {
+            self.error = Some("请先保存或放弃当前编辑，并等待文件操作完成后再归档。".into());
+            cx.notify();
+            return;
+        }
+        self.tasks[ix].archiving = true;
+        self.error = None;
+        self.history_status = None;
+        let terminals: Vec<_> = [&self.tasks[ix].agent_terminal, &self.tasks[ix].terminal]
+            .into_iter()
+            .flatten()
+            .map(|view| view.read(cx).terminal())
+            .collect();
+        let task = self.tasks[ix].task.clone();
+        let peers: Vec<_> = self.tasks.iter().map(|v| v.task.clone()).collect();
+        let store = self.store.clone();
+        let (done, wait) = mpsc::channel();
+        let _ = self.persist.send(Persist::Flush(done));
+        cx.dismiss_system_notification(&format!("fay-task-{id}"));
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, final_task) = smol::unblock(move || {
+                let mut task = task;
+                let result = (|| -> anyhow::Result<(bool, Option<String>)> {
+                    // Flush old saves and reject late process events while the conversation closes.
+                    wait.recv_timeout(std::time::Duration::from_secs(5))?;
+                    for terminal in terminals {
+                        terminal.shutdown();
+                        anyhow::ensure!(
+                            terminal.exit_success().is_some(),
+                            "终端尚未停止，worktree 已保留。"
+                        );
+                    }
+                    search::capture_session(store.root(), &mut task)?;
+                    // A missing native file must not erase previously indexed messages.
+                    let _ = search::index_task(&store, &task);
+                    task.archive(closure);
+                    // Persist first: a crash during cleanup must never reopen a removed directory.
+                    if let Err(error) = store.save(&task) {
+                        task.unarchive();
+                        return Err(error);
+                    }
+                    let removed = if closure == Closure::Completed {
+                        match worktree::remove_for_completion(&task, &peers, store.root()) {
+                            Ok(removed) => removed,
+                            Err(error) => {
+                                if std::fs::symlink_metadata(task.worktree()).is_err_and(|error| {
+                                    error.kind() == std::io::ErrorKind::NotFound
+                                }) {
+                                    return Ok((
+                                        true,
+                                        Some(format!(
+                                            "会话已归档，目录已移除，但 Git 清理报告错误：{error}"
+                                        )),
+                                    ));
+                                }
+                                task.unarchive();
+                                task.transition(Status::Interrupted);
+                                store.save(&task)?;
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    Ok((removed, None))
+                })();
+                (result, task)
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(ix) = this.tasks.iter().position(|v| v.task.id() == id) {
+                    this.tasks[ix].archiving = false;
+                    this.tasks[ix].task = final_task;
+                    match result {
+                        Ok((removed, warning)) => {
+                            this.error = warning;
+                            this.tasks[ix].terminal_run = None;
+                            this.tasks[ix].agent_terminal = None;
+                            this.tasks[ix].terminal = None;
+                            this.tasks[ix].document = None;
+                            this.tasks[ix].show_code = false;
+                            this.tasks[ix].archive_preview = None;
+                            this.history_status = Some(
+                                if removed {
+                                    "会话已完成并归档，worktree 已删除，Git 分支已保留。"
+                                } else {
+                                    "会话已归档，原目录已保留。"
+                                }
+                                .into(),
+                            );
+                            if this.selected.as_deref() == Some(id.as_str()) {
+                                this.archived = true;
+                                this.inbox = false;
+                                this.project_filter = None;
+                                this.focus.focus(window, cx);
+                                this.load_archive(ix, window, cx);
+                            }
+                            if this.searching {
+                                this.query_search(window, cx);
+                            }
+                        }
+                        Err(error) => {
+                            this.tasks[ix].task.transition(Status::Interrupted);
+                            this.error = Some(format!("未能归档：{error}"));
+                            this.save_task(ix);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn load_archive(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks[ix].archive_preview.is_some() {
+            return;
+        }
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(false)
+                .soft_wrap(true)
+        });
+        editor.update(cx, |state, cx| {
+            state.set_value("正在读取已保存的对话…", window, cx)
+        });
+        self.tasks[ix].archive_preview = Some(editor.clone());
+        let store = self.store.clone();
+        let task = self.tasks[ix].task.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = smol::unblock(move || {
+                store.conversation_text(task.id()).map(|text| {
+                    text.filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("{}\n\n暂无保存的对话正文。", task.prompt()))
+                })
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(text) => editor.update(cx, |state, cx| state.set_value(text, window, cx)),
+                    Err(error) => {
+                        editor.update(cx, |state, cx| {
+                            state.set_value("无法读取已保存的对话。", window, cx)
+                        });
+                        this.error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn unarchive_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.index() else {
+            return;
+        };
+        if !self.tasks[ix].task.is_archived() {
+            return;
+        }
+        if !self.tasks[ix].task.worktree().is_dir() {
+            self.error =
+                Some("原 worktree 已删除。已归档的对话仍可查看和搜索；请新建会话继续工作。".into());
+            cx.notify();
+            return;
+        }
+        self.tasks[ix].task.unarchive();
+        self.save_task(ix);
+        self.archived = false;
+        self.error = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn archived_content(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let view = &self.tasks[ix];
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(view.task.title().to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if view.task.is_finished() {
+                                        "已完成并归档 · 对话记录只读"
+                                    } else {
+                                        "已归档 · 对话记录只读"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Button::new("unarchive-conversation")
+                            .outline()
+                            .small()
+                            .label("取消归档")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.unarchive_conversation(window, cx)
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().p_4().when_some(
+                view.archive_preview.clone(),
+                |el, editor| {
+                    el.child(
+                        Editor::new(&editor)
+                            .readonly(true)
+                            .bordered(false)
+                            .h(relative(1.))
+                            .aria_label("已归档对话正文"),
+                    )
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn conversation_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let view = &self.tasks[ix];
+        let id = view.task.id().to_owned();
+        let status = view.task.status();
+        let selected =
+            self.selected.as_deref() == Some(id.as_str()) && !self.show_form && !self.searching;
+        div()
+            .px_3()
+            .py_0p5()
+            .child(
+                Button::new(SharedString::from(format!("task-{id}")))
+                    .ghost()
+                    .w_full()
+                    .selected(selected)
+                    .accessibility_label(format!(
+                        "{}，{}{}",
+                        view.task.title(),
+                        view.task.agent().label(),
+                        if view.task.is_unread() {
+                            "，未读"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .tooltip(format!(
+                        "{}\n{} · {}\n{}",
+                        view.task.title(),
+                        view.task.agent().label(),
+                        status.label(),
+                        view.task.branch()
+                    ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_left()
+                                    .truncate()
+                                    .when(view.task.is_unread(), |el| {
+                                        el.font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .child(view.task.title().to_owned()),
+                            )
+                            .when(view.task.is_unread(), |el| {
+                                el.child(
+                                    div()
+                                        .size_1p5()
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(cx.theme().danger),
+                                )
+                            })
+                            .when(status.active() || view.task.needs_attention(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(if status == Status::Failed {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(status.label()),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.inbox {
+                            this.open_conversation(id.clone(), window, cx);
+                        } else {
+                            this.select(id.clone(), window, cx);
+                            if let Some(ix) = this.index()
+                                && this.tasks[ix].task.imported()
+                            {
+                                this.run(ix, window, cx);
+                            }
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = self
             .tasks
             .iter()
             .filter(|v| v.task.needs_attention())
             .count();
+        let unread = self.tasks.iter().filter(|v| v.task.is_unread()).count();
+        let mut projects = BTreeMap::<PathBuf, usize>::new();
+        for view in &self.tasks {
+            if view.task.is_archived() {
+                continue;
+            }
+            if let Some(repository) = view.task.repository() {
+                *projects.entry(repository.to_path_buf()).or_default() += 1;
+            }
+        }
+        let visible: Vec<_> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, view)| {
+                view.task.is_archived() == self.archived
+                    && (!self.inbox || view.task.needs_attention())
+                    && self
+                        .project_filter
+                        .as_ref()
+                        .is_none_or(|project| view.task.repository() == Some(project.as_path()))
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        let empty = visible.is_empty();
+        let project_rows = v_flex()
+            .w_full()
+            .id("project-list")
+            .max_h(rems(13.))
+            .overflow_y_scroll()
+            .pl_4()
+            .gap_1()
+            .children(projects.iter().map(|(path, count)| {
+                let project = path.clone();
+                let label = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                Button::new(SharedString::from(format!("project-{}", path.display())))
+                    .ghost()
+                    .w_full()
+                    .selected(self.project_filter.as_ref() == Some(path))
+                    .accessibility_label(format!("项目 {label}"))
+                    .tooltip(path.to_string_lossy().into_owned())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::FolderClosed)
+                                    .size_4()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(div().flex_1().min_w_0().text_left().truncate().child(label))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(count.to_string()),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.project_filter = Some(project.clone());
+                        this.inbox = false;
+                        this.archived = false;
+                        cx.notify();
+                    }))
+            }))
+            .when(projects.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("新会话会自动添加项目"),
+                )
+            });
         v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
@@ -602,113 +1732,241 @@ impl Workspace {
             .border_color(cx.theme().border)
             .child(
                 v_flex()
-                    .p_4()
-                    .gap_3()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("fay"))
-                    .child(
-                        Button::new("new-task")
-                            .primary()
-                            .label("新建任务")
-                            .icon(IconName::Plus)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_form = true;
-                                this.error = None;
-                                cx.notify();
-                            })),
-                    )
+                    .p_3()
+                    .gap_1()
                     .child(
                         h_flex()
-                            .gap_1()
+                            .px_2()
+                            .pb_3()
+                            .gap_2()
+                            .child(img(brand::mark()).size_8().flex_shrink_0())
                             .child(
-                                Button::new("all-tasks")
+                                div()
+                                    .flex_1()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Fay"),
+                            )
+                            .child(
+                                Button::new("import-history")
                                     .ghost()
                                     .small()
-                                    .selected(!self.inbox)
-                                    .label("全部任务")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.inbox = false;
-                                        cx.notify();
+                                    .icon(IconName::RefreshCw)
+                                    .accessibility_label("同步本机会话")
+                                    .tooltip("导入 Claude Code 和 Codex 历史会话")
+                                    .disabled(self.history_importing)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.import_history(window, cx)
                                     })),
                             )
                             .child(
-                                Button::new("inbox")
+                                Button::new("search-conversations")
                                     .ghost()
                                     .small()
-                                    .selected(self.inbox)
-                                    .label(format!("待处理 {count}"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.inbox = true;
-                                        cx.notify();
+                                    .icon(IconName::Search)
+                                    .accessibility_label("搜索会话")
+                                    .tooltip("搜索所有会话 ⌘K")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_search(window, cx)
                                     })),
                             ),
+                    )
+                    .child(
+                        Button::new("new-task")
+                            .ghost()
+                            .w_full()
+                            .selected(self.show_form)
+                            .accessibility_label("新会话")
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(Icon::new(IconName::Plus).size_4())
+                                    .child("新会话"),
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.new_conversation(window, cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        Button::new("inbox")
+                            .ghost()
+                            .w_full()
+                            .selected(self.inbox)
+                            .accessibility_label(format!("待处理 {count}，未读 {unread}"))
+                            .tooltip(format!("{count} 个待处理会话，{unread} 个未读"))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(Icon::new(IconName::Inbox).size_4())
+                                    .child(div().flex_1().text_left().child("待处理"))
+                                    .when(unread > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .h_5()
+                                                .min_w_5()
+                                                .px_1p5()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .bg(cx.theme().danger)
+                                                .text_color(cx.theme().danger_foreground)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(if unread > 99 {
+                                                    "99+".into()
+                                                } else {
+                                                    unread.to_string()
+                                                }),
+                                        )
+                                    })
+                                    .when(unread == 0 && count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(count.to_string()),
+                                        )
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_inbox(window, cx);
+                            })),
+                    )
+                    .child(
+                        gpui_kit::component::collapsible::Collapsible::new()
+                            .motion_id("projects-reveal")
+                            .open(self.projects_open)
+                            .child(
+                                Button::new("projects")
+                                    .ghost()
+                                    .w_full()
+                                    .accessibility_label(if self.projects_open {
+                                        "收起项目"
+                                    } else {
+                                        "展开项目"
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(Icon::new(IconName::Folder).size_4())
+                                            .child(div().flex_1().text_left().child("项目"))
+                                            .child(
+                                                Icon::new(if self.projects_open {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .size_4()
+                                                .text_color(cx.theme().muted_foreground),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.projects_open = !this.projects_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .content(project_rows),
                     ),
             )
             .child(
-                v_flex()
-                    .id("task-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_2()
-                    .gap_1()
-                    .children(
-                        self.tasks
-                            .iter()
-                            .filter(|v| !self.inbox || v.task.needs_attention())
-                            .map(|view| {
-                                let id = view.task.id().to_owned();
-                                let selected = self.selected.as_deref() == Some(&id);
-                                v_flex()
-                                    .p_2()
-                                    .gap_1()
-                                    .rounded_md()
-                                    .when(selected, |e| e.bg(cx.theme().muted))
-                                    .child(
-                                        Button::new(SharedString::from(format!("task-{id}")))
-                                            .ghost()
-                                            .w_full()
-                                            .label(view.task.title().to_owned())
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select(id.clone(), window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .px_2()
-                                            .gap_2()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(view.task.agent().label())
-                                            .child("·")
-                                            .child(view.task.status().label()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(view.task.branch().to_owned()),
-                                    )
+                h_flex()
+                    .px_5()
+                    .pt_3()
+                    .pb_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if self.archived {
+                                "已归档"
+                            } else if self.inbox {
+                                "待处理会话"
+                            } else {
+                                "会话"
                             }),
                     )
-                    .when(self.inbox && count == 0, |el| {
+                    .child(
+                        Button::new("archived-conversations")
+                            .ghost()
+                            .xsmall()
+                            .label(if self.archived { "会话" } else { "已归档" })
+                            .accessibility_label(if self.archived {
+                                "显示未归档会话"
+                            } else {
+                                "显示已归档会话"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.archived = !this.archived;
+                                this.inbox = false;
+                                this.project_filter = None;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.inbox || self.project_filter.is_some(), |el| {
                         el.child(
-                            div()
-                                .p_4()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("暂时没有待处理任务"),
+                            Button::new("all-conversations")
+                                .ghost()
+                                .xsmall()
+                                .label("全部")
+                                .accessibility_label("显示全部会话")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.inbox = false;
+                                    this.project_filter = None;
+                                    cx.notify();
+                                })),
                         )
                     }),
             )
             .child(
+                uniform_list(
+                    "conversation-list",
+                    visible.len(),
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|row| this.conversation_row(visible[row], cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h_0(),
+            )
+            .when(empty, |el| {
+                el.child(
+                    div()
+                        .px_5()
+                        .py_3()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if self.archived {
+                            "暂时没有已归档会话"
+                        } else if self.inbox {
+                            "暂时没有待处理会话"
+                        } else {
+                            "点击新会话，开始第一个任务"
+                        }),
+                )
+            })
+            .child(
                 div()
-                    .p_4()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
+                    .px_5()
+                    .py_3()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("本机 Agent · 独立 worktree"),
+                    .child(if self.history_importing {
+                        "正在导入本机会话…".to_owned()
+                    } else if self.search_indexing {
+                        "正在准备历史正文搜索…".to_owned()
+                    } else {
+                        self.history_status.clone().unwrap_or_default()
+                    }),
             )
             .into_any_element()
     }
@@ -728,7 +1986,7 @@ impl Workspace {
                         div()
                             .text_2xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("新建任务"),
+                            .child("新会话"),
                     )
                     .child(
                         div()
@@ -841,6 +2099,17 @@ impl Workspace {
     }
 
     fn task_content(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        if self.tasks[ix].task.is_archived() {
+            return self.archived_content(ix, cx);
+        }
+        if self.tasks[ix].archiving {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child("正在保存会话并停止终端…")
+                .into_any_element();
+        }
         let view = &self.tasks[ix];
         let task_id = view.task.id().to_owned();
         let conversation = v_flex()
@@ -859,8 +2128,9 @@ impl Workspace {
                     el.child(
                         v_flex()
                             .p_4()
-                            .gap_2()
-                            .child("会话已停止，worktree 和 CLI 历史记录已保留。")
+                            .gap_3()
+                            .items_start()
+                            .child(if view.task.imported() { "这是导入的历史会话。打开后会在原目录恢复 CLI，不会创建新的 worktree。" } else { "会话已停止，worktree 和 CLI 历史记录已保留。" })
                             .child(
                                 Button::new("resume-agent")
                                     .primary()
@@ -1029,14 +2299,17 @@ impl Workspace {
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 div()
+                                    .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(view.task.title().to_owned()),
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
@@ -1046,6 +2319,22 @@ impl Workspace {
                                         view.task.status().label()
                                     )),
                             ),
+                    )
+                    .child(Checkbox::new("finish-conversation").label("完成").on_click(
+                        cx.listener(|this, checked: &bool, window, cx| {
+                            if *checked {
+                                this.request_archive(Closure::Completed, window, cx);
+                            }
+                        }),
+                    ))
+                    .child(
+                        Button::new("archive-conversation")
+                            .ghost()
+                            .small()
+                            .label("归档")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_archive(Closure::Archived, window, cx);
+                            })),
                     )
                     .child(
                         Button::new("copy-worktree")
@@ -1073,9 +2362,13 @@ impl Workspace {
                             } else {
                                 "文件与编辑器"
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(ix) = this.index() {
                                     this.tasks[ix].show_code = !this.tasks[ix].show_code;
+                                    if this.tasks[ix].show_code {
+                                        let id = this.tasks[ix].task.id().to_owned();
+                                        this.refresh_files(id, window, cx);
+                                    }
                                     cx.notify();
                                 }
                             })),
@@ -1098,8 +2391,21 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if self.show_form {
+        let content_key = if self.searching {
+            "search".to_owned()
+        } else if self.show_form {
+            "new".to_owned()
+        } else if self.inbox {
+            "inbox".to_owned()
+        } else {
+            self.selected.clone().unwrap_or_else(|| "welcome".into())
+        };
+        let content = if self.searching {
+            self.search_content(cx)
+        } else if self.show_form {
             self.form(cx)
+        } else if self.inbox {
+            self.inbox_content(cx)
         } else if let Some(ix) = self.index() {
             self.task_content(ix, cx)
         } else {
@@ -1108,11 +2414,7 @@ impl Render for Workspace {
                 .items_center()
                 .justify_center()
                 .gap_4()
-                .child(
-                    Icon::new(IconName::Folder)
-                        .size_12()
-                        .text_color(cx.theme().muted_foreground),
-                )
+                .child(self.puppy.clone())
                 .child(
                     div()
                         .text_2xl()
@@ -1128,11 +2430,25 @@ impl Render for Workspace {
                 .child(
                     Button::new("first-task")
                         .primary()
-                        .label("创建第一个任务")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_form = true;
-                            cx.notify();
-                        })),
+                        .label("新会话")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
+                        ),
+                )
+                .into_any_element()
+        };
+        let motion = cx.theme().motion_tokens();
+        let easing = motion.easing_enter.clone();
+        let content = div().size_full().child(content);
+        let content = if cx.reduce_motion() {
+            content.into_any_element()
+        } else {
+            content
+                .with_animation(
+                    SharedString::from(format!("page-{content_key}")),
+                    Animation::new(motion.duration_normal)
+                        .with_easing(move |delta| easing.sample(delta)),
+                    |el, delta| el.opacity(delta),
                 )
                 .into_any_element()
         };
@@ -1143,13 +2459,24 @@ impl Render for Workspace {
             .text_color(cx.theme().foreground)
             .text_sm()
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &NewTask, _, cx| {
-                this.show_form = true;
-                cx.notify();
-            }))
+            .on_action(
+                cx.listener(|this, _: &NewTask, window, cx| this.new_conversation(window, cx)),
+            )
             .on_action(cx.listener(Self::save_file))
+            .on_action(
+                cx.listener(|this, _: &SearchConversations, window, cx| {
+                    this.open_search(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &CloseSearch, window, cx| {
+                if this.searching {
+                    this.close_search(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
-            .child(div().w_64().flex_shrink_0().child(self.sidebar(cx)))
+            .child(div().w_72().flex_shrink_0().child(self.sidebar(cx)))
             .child(
                 v_flex()
                     .flex_1()

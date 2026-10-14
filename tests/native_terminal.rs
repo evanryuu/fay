@@ -135,3 +135,60 @@ fn shutdown_reaps_a_terminal_child_that_ignores_hangup() {
     terminal.shutdown();
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
 }
+
+#[test]
+fn imported_sessions_resume_on_first_launch_without_resending_the_prompt() {
+    for kind in [AgentKind::Claude, AgentKind::Codex] {
+        let root = tempfile::tempdir().unwrap();
+        let mut task = task(root.path(), kind);
+        let native_id = uuid::Uuid::new_v4().to_string();
+        task.set_session(native_id.clone());
+        assert_eq!(task.run(), 1);
+        let (tx, _) = async_channel::unbounded();
+        let terminal = agent::launch(&task, root.path(), tx).unwrap();
+        wait(|| root.path().join("fixture-args.json").exists());
+        let args: Vec<String> =
+            serde_json::from_slice(&std::fs::read(root.path().join("fixture-args.json")).unwrap())
+                .unwrap();
+        let resume = if kind == AgentKind::Claude {
+            "--resume"
+        } else {
+            "resume"
+        };
+        let position = args
+            .iter()
+            .position(|arg| arg == resume)
+            .expect("must resume existing native session");
+        assert_eq!(args[position + 1], native_id);
+        assert!(!args.iter().any(|arg| arg == task.prompt()));
+        terminal.shutdown();
+    }
+}
+
+#[test]
+fn imported_default_claude_home_keeps_the_existing_login_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let task = task(root.path(), AgentKind::Claude);
+    let mut saved = serde_json::to_value(task).unwrap();
+    saved["imported"] = true.into();
+    saved["agent_home"] = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".claude")
+        .to_string_lossy()
+        .to_string()
+        .into();
+    saved["session"] = uuid::Uuid::new_v4().to_string().into();
+    let task: Task = serde_json::from_value(saved).unwrap();
+    let (tx, _) = async_channel::unbounded();
+    let terminal = agent::launch(&task, root.path(), tx).unwrap();
+    wait(|| root.path().join("fixture-config.json").exists());
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.path().join("fixture-config.json")).unwrap())
+            .unwrap();
+    terminal.shutdown();
+    if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+        assert!(
+            config["claude_config_dir"].is_null(),
+            "explicit default home moves Claude login configuration from ~/.claude.json"
+        );
+    }
+}

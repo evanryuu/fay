@@ -74,6 +74,11 @@ pub fn launch(
             task.executable().display()
         );
     }
+    anyhow::ensure!(
+        task.worktree().is_dir(),
+        "原会话目录不存在，无法恢复：{}",
+        task.worktree().display()
+    );
     let run_root = data_root.join("sessions").join(task.id());
     fs::create_dir_all(&run_root)?;
     let event_file = run_root.join(format!("events-{}.jsonl", task.run()));
@@ -101,6 +106,14 @@ pub fn launch(
     command.env("PATH", std::env::join_paths(paths)?);
     match task.agent() {
         AgentKind::Claude => {
+            let default_home =
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude");
+            // Setting even the default directory moves Claude's login file from ~/.claude.json.
+            if let Some(home) = task.agent_home()
+                && (home != default_home || std::env::var_os("CLAUDE_CONFIG_DIR").is_some())
+            {
+                command.env("CLAUDE_CONFIG_DIR", home);
+            }
             let hook = |event: &str| json!([{ "hooks": [{"type":"command", "command": format!("{} --agent-event {} {}", quote(&helper), quote(&event_file), event), "timeout": 5}] }]);
             let settings = run_root.join("claude-hooks.json");
             let mut hooks = json!({"SessionStart":hook("session"), "UserPromptSubmit":hook("running"), "Stop":hook("completed"), "StopFailure":hook("failed"), "PermissionRequest":hook("waiting"), "PostToolUse":hook("running"), "PostToolUseFailure":hook("running")});
@@ -118,15 +131,18 @@ pub fn launch(
             }
         }
         AgentKind::Codex => {
-            let codex_home = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
+            let codex_home = task
+                .agent_home()
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
                 .unwrap_or_else(|| {
                     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".codex")
                 });
+            command.env("CODEX_HOME", &codex_home);
             fs::write(
                 event_file.with_extension("context.json"),
                 serde_json::to_vec(
-                    &json!({"codex_home":codex_home,"cwd":task.worktree().canonicalize()?}),
+                    &json!({"codex_home":codex_home,"cwd":task.worktree().canonicalize()?,"session":task.session()}),
                 )?,
             )?;
             let notify = json!([
@@ -145,7 +161,7 @@ pub fn launch(
                 "-c",
                 "tui.notification_condition=\"always\"",
             ]);
-            if task.run() > 1 {
+            if task.session().is_some() || task.run() > 1 {
                 command.arg("resume");
                 if let Some(session) = task.session() {
                     command.arg(session);
@@ -273,6 +289,12 @@ fn codex_cli_notification(events: &Path, notification: &Value) -> Result<bool> {
     let Some(session) = notification["thread-id"].as_str() else {
         return Ok(false);
     };
+    if context["session"]
+        .as_str()
+        .is_some_and(|expected| expected != session)
+    {
+        return Ok(false);
+    }
     let database = fs::read_dir(home)?
         .filter_map(|entry| {
             let entry = entry.ok()?;
@@ -299,7 +321,7 @@ fn codex_cli_notification(events: &Path, notification: &Value) -> Result<bool> {
         )
         .optional()?;
     Ok(metadata.is_some_and(|(source, directory)| {
-        source == "cli"
+        crate::history::primary_codex_source(&source)
             && Path::new(&directory)
                 .canonicalize()
                 .is_ok_and(|path| path == cwd)
