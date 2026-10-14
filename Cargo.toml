@@ -1,0 +1,37 @@
+[package]
+name = "fay"
+version = "0.1.0"
+edition = "2024"
+description = "A native macOS workspace for local coding agents"
+license = "MIT"
+repository = "https://github.com/evanryuu/fay"
+publish = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui-kit", "dep:smol"]
+
+[[bin]]
+name = "fay"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+portable-pty = "0.9"
+alacritty_terminal = "0.25"
+libc = "0.2"
+async-channel = "2"
+smol = { version = "2", optional = true }
+gpui-kit = { version = "=0.7.3", features = ["tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-toml", "tree-sitter-markdown"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = true

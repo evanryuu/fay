@@ -1,0 +1,372 @@
+//! Launch installed interactive CLIs in a PTY. Hooks only report lifecycle events.
+use crate::{
+    task::{AgentKind, Task},
+    terminal::Terminal,
+};
+use anyhow::{Context, Result, bail};
+use portable_pty::CommandBuilder;
+use serde_json::{Value, json};
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Running,
+    Waiting,
+    Completed,
+    Session(String),
+    Failed(String),
+    Exited(bool),
+}
+#[derive(Clone, Debug)]
+pub struct Envelope {
+    pub task_id: String,
+    pub run: u64,
+    pub event: Event,
+}
+
+pub fn discover(kind: AgentKind) -> Option<PathBuf> {
+    let name = kind.executable();
+    let mut dirs: Vec<PathBuf> =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.extend([
+            home.join(".local/bin"),
+            home.join(".bun/bin"),
+            home.join(".npm-global/bin"),
+        ]);
+    }
+    dirs.extend([
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS".into(),
+        "/Applications/Codex.app/Contents/Resources".into(),
+    ]);
+    dirs.into_iter()
+        .map(|d| d.join(name))
+        .find(|p| executable(p))
+}
+
+pub fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn quote(value: &Path) -> String {
+    format!("'{}'", value.to_string_lossy().replace('\'', "'\"'\"'"))
+}
+
+pub fn launch(
+    task: &Task,
+    data_root: &Path,
+    events: async_channel::Sender<Envelope>,
+) -> Result<Arc<Terminal>> {
+    if !executable(task.executable()) {
+        bail!(
+            "找不到 {}：{}",
+            task.agent().label(),
+            task.executable().display()
+        );
+    }
+    let run_root = data_root.join("sessions").join(task.id());
+    fs::create_dir_all(&run_root)?;
+    let event_file = run_root.join(format!("events-{}.jsonl", task.run()));
+    fs::write(&event_file, "")?;
+    let helper = std::env::current_exe()?;
+    let mut command = CommandBuilder::new(task.executable());
+    command.cwd(task.worktree());
+    command.env("FAY_EVENT_FILE", &event_file);
+    // GUI launches have a smaller PATH than login shells. Include the selected CLI's directory.
+    let mut paths = vec![
+        task.executable()
+            .parent()
+            .unwrap_or(Path::new("/usr/bin"))
+            .to_path_buf(),
+    ];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    paths.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ]);
+    command.env("PATH", std::env::join_paths(paths)?);
+    match task.agent() {
+        AgentKind::Claude => {
+            let hook = |event: &str| json!([{ "hooks": [{"type":"command", "command": format!("{} --agent-event {} {}", quote(&helper), quote(&event_file), event), "timeout": 5}] }]);
+            let settings = run_root.join("claude-hooks.json");
+            let mut hooks = json!({"SessionStart":hook("session"), "UserPromptSubmit":hook("running"), "Stop":hook("completed"), "StopFailure":hook("failed"), "PermissionRequest":hook("waiting"), "PostToolUse":hook("running"), "PostToolUseFailure":hook("running")});
+            hooks["Notification"] = json!([{ "matcher":"permission_prompt|elicitation_dialog", "hooks":[{"type":"command", "command":format!("{} --agent-event {} waiting",quote(&helper),quote(&event_file)), "timeout":5}]}]);
+            fs::write(
+                &settings,
+                serde_json::to_vec_pretty(&json!({"hooks":hooks}))?,
+            )?;
+            command.arg("--settings");
+            command.arg(settings);
+            if let Some(session) = task.session() {
+                command.args(["--resume", session]);
+            } else {
+                command.args(["--session-id", task.id(), "--", task.prompt()]);
+            }
+        }
+        AgentKind::Codex => {
+            let codex_home = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".codex")
+                });
+            fs::write(
+                event_file.with_extension("context.json"),
+                serde_json::to_vec(
+                    &json!({"codex_home":codex_home,"cwd":task.worktree().canonicalize()?}),
+                )?,
+            )?;
+            let notify = json!([
+                helper.to_string_lossy(),
+                "--agent-event",
+                event_file.to_string_lossy(),
+                "codex"
+            ]);
+            command.args([
+                "--no-alt-screen",
+                "--no-daemon",
+                "-c",
+                &format!("notify={notify}"),
+                "-c",
+                "tui.notification_method=\"bel\"",
+                "-c",
+                "tui.notification_condition=\"always\"",
+            ]);
+            if task.run() > 1 {
+                command.arg("resume");
+                if let Some(session) = task.session() {
+                    command.arg(session);
+                } else {
+                    command.arg("--last");
+                }
+            } else {
+                command.arg("--");
+                command.arg(task.prompt());
+            }
+        }
+        AgentKind::Pi => {
+            let extension = run_root.join("notify.ts");
+            fs::write(
+                &extension,
+                r#"import { appendFileSync } from 'node:fs';
+export default function (pi: any) {
+  const emit = (event: string) => { try { appendFileSync(process.env.FAY_EVENT_FILE!, JSON.stringify({event}) + '\n'); } catch {} };
+  pi.on('agent_start', () => emit('running'));
+  pi.on('agent_settled', () => emit('completed'));
+}
+"#,
+            )?;
+            command.arg("--extension");
+            command.arg(extension);
+            command.arg("--session");
+            command.arg(run_root.join("pi-session.jsonl"));
+            if task.run() == 1 {
+                command.arg("--");
+                command.arg(task.prompt());
+            }
+        }
+    }
+    let terminal = Arc::new(Terminal::spawn(command)?);
+    let weak = Arc::downgrade(&terminal);
+    let id = task.id().to_owned();
+    let run = task.run();
+    let mut reader = BufReader::new(std::fs::File::open(event_file)?);
+    std::thread::spawn(move || {
+        let send = |event| {
+            let _ = events.send_blocking(Envelope {
+                task_id: id.clone(),
+                run,
+                event,
+            });
+        };
+        let mut pending = String::new();
+        loop {
+            let Some(terminal) = weak.upgrade() else {
+                break;
+            };
+            loop {
+                match reader.read_line(&mut pending) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if pending.ends_with('\n') => {
+                        if let Ok(value) = serde_json::from_str::<Value>(&pending) {
+                            if let Some(session) = value["session"].as_str() {
+                                send(Event::Session(session.to_owned()));
+                            }
+                            match value["event"].as_str() {
+                                Some("running") => send(Event::Running),
+                                Some("waiting") => send(Event::Waiting),
+                                Some("completed") => send(Event::Completed),
+                                Some("failed") => {
+                                    send(Event::Failed("CLI 报告本轮失败，请查看终端".into()))
+                                }
+                                _ => {}
+                            }
+                        }
+                        pending.clear();
+                    }
+                    _ => break,
+                }
+            }
+            if terminal.take_bell() {
+                send(Event::Waiting);
+            }
+            if let Some(success) = terminal.exit_success() {
+                send(Event::Exited(success));
+                break;
+            }
+            drop(terminal);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    Ok(terminal)
+}
+
+/// A CLI hook invokes this executable briefly; it never starts the desktop UI.
+pub fn record_notification(path: &Path, kind: &str, payload: &str) -> Result<()> {
+    let value: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+    // Subagent hooks must not mark the owning top-level task complete.
+    if value.get("agent_id").is_some_and(|v| !v.is_null()) {
+        return Ok(());
+    }
+    let event = if kind == "codex" {
+        if value["type"] != "agent-turn-complete" || !codex_cli_notification(path, &value)? {
+            return Ok(());
+        }
+        "completed"
+    } else {
+        kind
+    };
+    let session = value.get("session_id").or_else(|| value.get("thread-id"));
+    let line = serde_json::to_string(&json!({"event":event,"session":session}))? + "\n";
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .context("无法写入任务通知")?
+        .write_all(line.as_bytes())?;
+    Ok(())
+}
+
+// Legacy Codex notify also fires for ephemeral title generation (upstream #43384).
+// Check persisted CLI metadata rather than guessing from response text or event order.
+fn codex_cli_notification(events: &Path, notification: &Value) -> Result<bool> {
+    use rusqlite::{OpenFlags, OptionalExtension};
+    let context: Value = serde_json::from_slice(&fs::read(events.with_extension("context.json"))?)?;
+    let home = Path::new(
+        context["codex_home"]
+            .as_str()
+            .context("缺少 Codex 数据目录")?,
+    );
+    let cwd = Path::new(context["cwd"].as_str().context("缺少 worktree 路径")?).canonicalize()?;
+    let Some(session) = notification["thread-id"].as_str() else {
+        return Ok(false);
+    };
+    let database = fs::read_dir(home)?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let version: u32 = name
+                .strip_prefix("state_")?
+                .strip_suffix(".sqlite")?
+                .parse()
+                .ok()?;
+            Some((version, entry.path()))
+        })
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, path)| path)
+        .context("当前 Codex 没有可验证的会话数据库，无法识别完成通知")?;
+    let connection =
+        rusqlite::Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_millis(200))?;
+    let metadata: Option<(String, String)> = connection
+        .query_row(
+            "SELECT source,cwd FROM threads WHERE id=?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(metadata.is_some_and(|(source, directory)| {
+        source == "cli"
+            && Path::new(&directory)
+                .canonicalize()
+                .is_ok_and(|path| path == cwd)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn codex_auxiliary_notifications_cannot_complete_or_replace_the_cli_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        fs::write(&events, "").unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,source TEXT,cwd TEXT);")
+            .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES ('cli-session','cli',?1)",
+            [dir.path().to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES ('child-session','subagent',?1)",
+            [dir.path().to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES ('other-worktree','cli','/different/worktree')",
+            [],
+        )
+        .unwrap();
+        fs::write(
+            events.with_extension("context.json"),
+            serde_json::to_vec(&json!({"codex_home":dir.path(),"cwd":dir.path()})).unwrap(),
+        )
+        .unwrap();
+        // The internal title request can arrive before or after the visible CLI response.
+        for id in ["ephemeral-title", "child-session", "other-worktree"] {
+            record_notification(
+                &events,
+                "codex",
+                &json!({"type":"agent-turn-complete","thread-id":id}).to_string(),
+            )
+            .unwrap();
+        }
+        assert!(
+            fs::read_to_string(&events).unwrap().is_empty(),
+            "unrelated completion entered the task inbox"
+        );
+        record_notification(
+            &events,
+            "codex",
+            r#"{"type":"agent-turn-complete","thread-id":"cli-session"}"#,
+        )
+        .unwrap();
+        record_notification(
+            &events,
+            "codex",
+            r#"{"type":"agent-turn-complete","thread-id":"ephemeral-title"}"#,
+        )
+        .unwrap();
+        let text = fs::read_to_string(&events).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(text.trim()).unwrap()["session"],
+            "cli-session"
+        );
+    }
+}
