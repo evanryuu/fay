@@ -1,5 +1,5 @@
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
-use fay::terminal::{ScreenLine, Terminal};
+use fay::terminal::{DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, ScreenLine, Terminal};
 use gpui_kit::component::{button::*, *};
 use gpui_kit::{prelude::FluentBuilder, *};
 use std::{ops::Range, sync::Arc, time::Duration};
@@ -293,11 +293,16 @@ impl Render for TerminalView {
                     ),
             )
             .child(
-                div()
+                v_flex()
                     .id("terminal-screen")
+                    .bg(rgb(DEFAULT_BACKGROUND))
+                    .text_color(rgb(DEFAULT_FOREGROUND))
                     .relative()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
+                    .px_4()
+                    .py_3()
                     .overflow_hidden()
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::key))
@@ -313,72 +318,88 @@ impl Render for TerminalView {
                             })
                     }))
                     .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                let _ = terminal.resize(
-                                    (f32::from(bounds.size.height) / f32::from(cell.height)).floor()
-                                        as u16,
-                                    (f32::from(bounds.size.width) / f32::from(cell.width)).floor()
-                                        as u16,
-                                );
-                            },
-                            move |bounds, _, window, cx| {
-                                let focus = input.read(cx).focus.clone();
-                                window.handle_input(
-                                    &focus,
-                                    ElementInputHandler::new(bounds, input.clone()),
-                                    cx,
-                                );
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .child(
-                        v_flex()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(font_size)
-                            .children(self.rows.iter().map(|line| {
-                                div()
-                                    .h(cell.height)
-                                    .line_height(cell.height)
-                                    .whitespace_nowrap()
-                                    .child(StyledText::new(line.text.clone()).with_highlights(
-                                        line.spans.iter().map(|span| {
-                                            let mut foreground =
-                                                terminal_color(span.foreground, cx);
-                                            let mut background =
-                                                terminal_color(span.background, cx);
-                                            if span.inverse {
-                                                std::mem::swap(&mut foreground, &mut background);
-                                            }
-                                            (
-                                                span.range.clone(),
-                                                HighlightStyle {
-                                                    color: Some(foreground),
-                                                    background_color: Some(background),
-                                                    font_weight: span
-                                                        .bold
-                                                        .then_some(FontWeight::BOLD),
-                                                    ..Default::default()
-                                                },
-                                            )
-                                        }),
-                                    ))
-                            })),
-                    )
-                    .when(!self.composition.is_empty(), |el| {
-                        el.child(
-                            div()
+                        // One padded viewport owns text, PTY sizing and IME coordinates.
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        let _ = terminal.resize(
+                                            (f32::from(bounds.size.height) / f32::from(cell.height))
+                                                .floor()
+                                                as u16,
+                                            (f32::from(bounds.size.width) / f32::from(cell.width))
+                                                .floor()
+                                                as u16,
+                                        );
+                                    },
+                                    move |bounds, _, window, cx| {
+                                        let focus = input.read(cx).focus.clone();
+                                        window.handle_input(
+                                            &focus,
+                                            ElementInputHandler::new(bounds, input.clone()),
+                                            cx,
+                                        );
+                                    },
+                                )
                                 .absolute()
-                                .left(cell.width * col as f32)
-                                .top(cell.height * row as f32)
-                                .bg(cx.theme().background)
-                                .text_color(cx.theme().foreground)
-                                .underline()
-                                .child(self.composition.clone()),
-                        )
-                    }),
+                                .size_full(),
+                            )
+                            .child(
+                                v_flex()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(font_size)
+                                    .children(self.rows.iter().map(|line| {
+                                        div()
+                                            .h(cell.height)
+                                            .line_height(cell.height)
+                                            .whitespace_nowrap()
+                                            .child(
+                                                StyledText::new(line.text.clone()).with_highlights(
+                                                    line.spans.iter().map(|span| {
+                                                        let mut foreground =
+                                                            terminal_color(span.foreground);
+                                                        let mut background =
+                                                            terminal_color(span.background);
+                                                        if span.inverse {
+                                                            std::mem::swap(
+                                                                &mut foreground,
+                                                                &mut background,
+                                                            );
+                                                        }
+                                                        (
+                                                            span.range.clone(),
+                                                            HighlightStyle {
+                                                                color: Some(foreground),
+                                                                background_color: Some(background),
+                                                                font_weight: span
+                                                                    .bold
+                                                                    .then_some(FontWeight::BOLD),
+                                                                ..Default::default()
+                                                            },
+                                                        )
+                                                    }),
+                                                ),
+                                            )
+                                    })),
+                            )
+                            .when(!self.composition.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(cell.width * col as f32)
+                                        .top(cell.height * row as f32)
+                                        .bg(rgb(DEFAULT_BACKGROUND))
+                                        .text_color(rgb(DEFAULT_FOREGROUND))
+                                        .underline()
+                                        .child(self.composition.clone()),
+                                )
+                            }),
+                    ),
             )
             .when_some(self.error.clone(), |el, error| {
                 el.child(div().text_xs().text_color(cx.theme().danger).child(error))
@@ -386,19 +407,19 @@ impl Render for TerminalView {
     }
 }
 
-fn terminal_color(color: Color, cx: &App) -> Hsla {
+fn terminal_color(color: Color) -> Hsla {
     match color {
-        Color::Named(NamedColor::Foreground) => cx.theme().foreground,
-        Color::Named(NamedColor::Background) => cx.theme().background,
+        Color::Named(NamedColor::Foreground) => rgb(DEFAULT_FOREGROUND).into(),
+        Color::Named(NamedColor::Background) => rgb(DEFAULT_BACKGROUND).into(),
         Color::Spec(color) => {
             rgb((color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32).into()
         }
-        Color::Named(color) => ansi_color(color as usize, cx),
-        Color::Indexed(index) => ansi_color(index as usize, cx),
+        Color::Named(color) => ansi_color(color as usize),
+        Color::Indexed(index) => ansi_color(index as usize),
     }
 }
 
-fn ansi_color(index: usize, cx: &App) -> Hsla {
+fn ansi_color(index: usize) -> Hsla {
     // These colors are terminal data (the xterm palette), not application UI tokens.
     const ANSI: [u32; 16] = [
         0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5, 0x7f7f7f,
@@ -417,5 +438,5 @@ fn ansi_color(index: usize, cx: &App) -> Hsla {
         let c = (8 + (index - 232) * 10) as u32;
         return rgb(c << 16 | c << 8 | c).into();
     }
-    cx.theme().foreground
+    rgb(DEFAULT_FOREGROUND).into()
 }

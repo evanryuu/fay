@@ -53,12 +53,19 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Closure {
+    Archived,
+    Completed,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) prompt: String,
-    pub(crate) repository: PathBuf,
+    #[serde(default)]
+    pub(crate) repository: Option<PathBuf>,
     pub(crate) worktree: PathBuf,
     pub(crate) branch: String,
     pub(crate) agent: AgentKind,
@@ -66,7 +73,17 @@ pub struct Task {
     pub(crate) session: Option<String>,
     pub(crate) status: Status,
     pub(crate) attention: bool,
+    #[serde(default)]
+    pub(crate) read: bool,
     pub(crate) run: u64,
+    #[serde(default)]
+    pub(crate) imported: bool,
+    #[serde(default)]
+    pub(crate) transcript: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) agent_home: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) closure: Option<Closure>,
 }
 
 impl Task {
@@ -83,14 +100,19 @@ impl Task {
             id,
             title,
             prompt,
-            repository,
+            repository: Some(repository),
             worktree: PathBuf::new(),
             agent,
             executable,
             session: None,
             status: Status::Ready,
             attention: false,
+            read: false,
             run: 0,
+            imported: false,
+            transcript: None,
+            agent_home: None,
+            closure: None,
         }
     }
     pub fn id(&self) -> &str {
@@ -98,6 +120,18 @@ impl Task {
     }
     pub fn title(&self) -> &str {
         &self.title
+    }
+    pub fn repository(&self) -> Option<&std::path::Path> {
+        self.repository.as_deref()
+    }
+    pub fn imported(&self) -> bool {
+        self.imported
+    }
+    pub fn transcript(&self) -> Option<&std::path::Path> {
+        self.transcript.as_deref()
+    }
+    pub fn agent_home(&self) -> Option<&std::path::Path> {
+        self.agent_home.as_deref()
     }
     pub fn worktree(&self) -> &std::path::Path {
         &self.worktree
@@ -117,8 +151,20 @@ impl Task {
     pub fn status(&self) -> Status {
         self.status
     }
+    pub fn closure(&self) -> Option<Closure> {
+        self.closure
+    }
+    pub fn is_archived(&self) -> bool {
+        self.closure.is_some()
+    }
+    pub fn is_finished(&self) -> bool {
+        self.closure == Some(Closure::Completed)
+    }
     pub fn needs_attention(&self) -> bool {
-        self.attention
+        !self.is_archived() && self.attention
+    }
+    pub fn is_unread(&self) -> bool {
+        self.needs_attention() && !self.read
     }
     pub fn prompt(&self) -> &str {
         &self.prompt
@@ -126,25 +172,69 @@ impl Task {
     pub fn run(&self) -> u64 {
         self.run
     }
+    pub fn accepts_events(&self, run: u64) -> bool {
+        self.run == run && !self.is_archived()
+    }
+    pub fn archive(&mut self, closure: Closure) {
+        self.closure = Some(closure);
+        self.attention = false;
+        self.read = true;
+        if self.status.active() {
+            self.status = Status::Interrupted;
+        }
+    }
+    pub fn unarchive(&mut self) {
+        self.closure = None;
+    }
     pub fn set_worktree(&mut self, path: PathBuf) {
         self.worktree = path;
+    }
+    pub fn set_repository(&mut self, repository: Option<PathBuf>) {
+        self.repository = repository;
     }
     pub fn set_session(&mut self, session: String) {
         self.session = Some(session);
     }
+    pub fn refresh_history_metadata(&mut self, source: &Self) {
+        if self.imported && source.imported && self.session == source.session {
+            self.title = source.title.clone();
+            self.prompt = source.prompt.clone();
+            self.transcript = source.transcript.clone();
+            self.repository = source.repository.clone();
+        }
+    }
     pub fn start(&mut self) {
+        if self.is_archived() {
+            return;
+        }
         self.run += 1;
         self.status = Status::Running;
         self.attention = false;
+        self.read = false;
     }
     pub fn transition(&mut self, status: Status) {
+        if self.is_archived() {
+            return;
+        }
         self.status = status;
         self.attention = matches!(
             status,
             Status::Waiting | Status::Completed | Status::Failed | Status::Interrupted
         );
+        if self.attention {
+            self.read = false;
+        }
+    }
+    /// Returns true once per completed turn, including when the previous notice was read.
+    pub fn complete(&mut self) -> bool {
+        if self.is_archived() || self.status == Status::Completed {
+            return false;
+        }
+        self.transition(Status::Completed);
+        true
     }
     pub fn acknowledge(&mut self) {
+        self.read = true;
         if self.status != Status::Waiting {
             self.attention = false;
         }
@@ -154,6 +244,209 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task() -> Task {
+        Task::new(
+            "task".into(),
+            "prompt".into(),
+            ".".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        )
+    }
+
+    #[test]
+    fn old_json_without_closure_stays_active() {
+        let mut original = task();
+        original.start();
+        let mut json = serde_json::to_value(&original).unwrap();
+        json.as_object_mut().unwrap().remove("closure");
+        let restored: Task = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.closure(), None);
+        assert!(!restored.is_archived());
+        assert!(!restored.is_finished());
+        assert_eq!(restored.status(), Status::Running);
+        assert!(restored.accepts_events(original.run()));
+    }
+
+    #[test]
+    fn old_json_without_read_marks_pending_attention_unread() {
+        for status in [
+            Status::Waiting,
+            Status::Completed,
+            Status::Failed,
+            Status::Interrupted,
+        ] {
+            let mut original = task();
+            original.transition(status);
+            let mut json = serde_json::to_value(original).unwrap();
+            json.as_object_mut().unwrap().remove("read");
+            let restored: Task = serde_json::from_value(json).unwrap();
+            assert!(restored.needs_attention(), "{status:?}");
+            assert!(restored.is_unread(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn reading_a_waiting_question_clears_unread_without_resolving_attention() {
+        let mut task = task();
+        task.start();
+        task.transition(Status::Waiting);
+        assert!(task.is_unread());
+        task.acknowledge();
+        assert!(!task.is_unread());
+        assert!(task.needs_attention());
+        assert_eq!(task.status(), Status::Waiting);
+    }
+
+    #[test]
+    fn new_attention_events_become_unread_after_previous_events_were_read() {
+        let mut task = task();
+        for status in [
+            Status::Waiting,
+            Status::Completed,
+            Status::Failed,
+            Status::Interrupted,
+        ] {
+            task.transition(status);
+            assert!(task.is_unread(), "{status:?}");
+            task.acknowledge();
+            assert!(!task.is_unread(), "{status:?}");
+        }
+        task.start();
+        assert!(!task.is_unread());
+        assert!(task.complete());
+        assert!(task.is_unread());
+        task.acknowledge();
+        assert!(!task.is_unread());
+        assert!(!task.complete());
+        assert!(!task.is_unread());
+    }
+
+    #[test]
+    fn archiving_and_unarchiving_do_not_restore_unread_attention() {
+        for closure in [Closure::Archived, Closure::Completed] {
+            let mut task = task();
+            task.transition(Status::Waiting);
+            assert!(task.is_unread());
+            task.archive(closure);
+            assert!(!task.is_unread());
+            task.unarchive();
+            assert!(!task.is_unread());
+            assert!(!task.needs_attention());
+        }
+    }
+
+    #[test]
+    fn manual_archive_and_finish_are_distinct_from_agent_completion() {
+        let mut completed_turn = task();
+        completed_turn.start();
+        assert!(completed_turn.complete());
+        assert_eq!(completed_turn.status(), Status::Completed);
+        assert_eq!(completed_turn.closure(), None);
+        assert!(!completed_turn.is_archived());
+        assert!(!completed_turn.is_finished());
+        assert!(completed_turn.needs_attention());
+
+        let mut archived = completed_turn.clone();
+        archived.archive(Closure::Archived);
+        assert_eq!(archived.closure(), Some(Closure::Archived));
+        assert!(archived.is_archived());
+        assert!(!archived.is_finished());
+        assert!(!archived.needs_attention());
+
+        completed_turn.archive(Closure::Completed);
+        assert_eq!(completed_turn.closure(), Some(Closure::Completed));
+        assert!(completed_turn.is_archived());
+        assert!(completed_turn.is_finished());
+        assert!(!completed_turn.needs_attention());
+    }
+
+    #[test]
+    fn archived_tasks_reject_pending_events_and_state_changes() {
+        for closure in [Closure::Archived, Closure::Completed] {
+            for status in [Status::Running, Status::Waiting] {
+                let mut task = task();
+                task.start();
+                task.transition(status);
+                let run = task.run();
+                assert!(task.accepts_events(run));
+                assert!(!task.accepts_events(run - 1));
+                task.archive(closure);
+                assert_eq!(task.status(), Status::Interrupted);
+                assert!(!task.needs_attention());
+                assert!(!task.accepts_events(run));
+                task.start();
+                task.transition(Status::Waiting);
+                assert!(!task.complete());
+                assert_eq!(task.status(), Status::Interrupted);
+                assert_eq!(task.run(), run);
+                assert_eq!(task.closure(), Some(closure));
+                assert!(!task.needs_attention());
+            }
+        }
+    }
+
+    #[test]
+    fn unarchiving_does_not_start_a_run_or_restore_pending_attention() {
+        for closure in [Closure::Archived, Closure::Completed] {
+            let mut task = task();
+            task.start();
+            task.transition(Status::Waiting);
+            let run = task.run();
+            task.archive(closure);
+            task.unarchive();
+            assert_eq!(task.closure(), None);
+            assert!(!task.is_archived());
+            assert!(!task.is_finished());
+            assert_eq!(task.status(), Status::Interrupted);
+            assert_eq!(task.run(), run);
+            assert!(!task.needs_attention());
+            task.start();
+            assert_eq!(task.run(), run + 1);
+            assert!(!task.accepts_events(run));
+            assert!(task.accepts_events(run + 1));
+        }
+    }
+
+    #[test]
+    fn legacy_repository_paths_and_new_tasks_preserve_project() {
+        let path = PathBuf::from("/projects/example");
+        let task = Task::new(
+            "task".into(),
+            "prompt".into(),
+            path.clone(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        assert_eq!(task.repository(), Some(path.as_path()));
+        let mut old_json = serde_json::to_value(&task).unwrap();
+        old_json["repository"] = serde_json::json!("/projects/legacy");
+        let restored: Task = serde_json::from_value(old_json).unwrap();
+        assert_eq!(
+            restored.repository(),
+            Some(std::path::Path::new("/projects/legacy"))
+        );
+    }
+
+    #[test]
+    fn completion_notifies_once_per_turn_and_not_again_after_acknowledgement() {
+        let mut task = Task::new(
+            "task".into(),
+            "prompt".into(),
+            ".".into(),
+            AgentKind::Pi,
+            "pi".into(),
+        );
+        task.start();
+        assert!(task.complete());
+        task.acknowledge();
+        assert!(!task.complete());
+        assert!(!task.needs_attention());
+        task.transition(Status::Running);
+        assert!(task.complete());
+        assert!(task.needs_attention());
+    }
     #[test]
     fn opening_a_question_does_not_resolve_it() {
         let mut task = Task::new(

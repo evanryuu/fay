@@ -6,7 +6,10 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use std::{path::PathBuf, sync::Arc};
 
-actions!(fay, [NewTask, SaveFile, Quit]);
+actions!(
+    fay,
+    [NewTask, SaveFile, Quit, SearchConversations, CloseSearch]
+);
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -33,18 +36,22 @@ fn main() -> anyhow::Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            cx.set_app_identity("com.local.fay", "fay");
+            Theme::change(ThemeMode::Light, None, cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-n", NewTask, None),
                 KeyBinding::new("cmd-s", SaveFile, None),
                 KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-k", SearchConversations, None),
+                KeyBinding::new("escape", CloseSearch, Some("ConversationSearch")),
             ]);
             cx.set_menus(vec![Menu {
                 disabled: false,
                 name: "fay".into(),
                 items: vec![
-                    MenuItem::action("新建任务", NewTask),
+                    MenuItem::action("新会话", NewTask),
                     MenuItem::action("保存文件", SaveFile),
+                    MenuItem::action("搜索会话…", SearchConversations),
                     MenuItem::separator(),
                     MenuItem::action("退出", Quit),
                 ],

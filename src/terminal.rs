@@ -17,6 +17,10 @@ use std::{
     thread,
 };
 
+// Keep OSC color-query replies and the renderer on the same terminal palette.
+pub const DEFAULT_FOREGROUND: u32 = 0xe4e4e7;
+pub const DEFAULT_BACKGROUND: u32 = 0x18181b;
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ScreenSpan {
@@ -48,19 +52,18 @@ impl EventListener for Listener {
                 self.bell.store(true, Ordering::Release);
                 None
             }
-            Event::ColorRequest(index, format) => Some(format(if index == 257 {
-                Rgb {
-                    r: 24,
-                    g: 24,
-                    b: 27,
-                }
-            } else {
-                Rgb {
-                    r: 228,
-                    g: 228,
-                    b: 231,
-                }
-            })),
+            Event::ColorRequest(index, format) => {
+                let color = if index == 257 {
+                    DEFAULT_BACKGROUND
+                } else {
+                    DEFAULT_FOREGROUND
+                };
+                Some(format(Rgb {
+                    r: (color >> 16) as u8,
+                    g: (color >> 8) as u8,
+                    b: color as u8,
+                }))
+            }
             Event::TextAreaSizeRequest(format) => {
                 let size = *self.size.lock().unwrap();
                 Some(format(WindowSize {
