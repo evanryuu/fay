@@ -72,6 +72,52 @@ fn each_cli_is_interactive_and_completion_keeps_the_same_process_alive() {
         assert_eq!(unsafe { libc::kill(pid.parse().unwrap(), 0) }, -1);
     }
 }
+
+#[test]
+fn paste_delivers_unicode_and_multiline_text_to_the_cli() {
+    for bracketed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let text = "第一行🙂\nsecond line";
+        let expected = if bracketed {
+            format!("\x1b[200~{text}\x1b[201~")
+        } else {
+            text.replace('\n', "\r")
+        };
+        let mut command = portable_pty::CommandBuilder::new("/usr/bin/env");
+        command.args([
+            "python3",
+            "-u",
+            "-c",
+            r#"import os, sys, tty
+from pathlib import Path
+tty.setraw(sys.stdin.fileno())
+if sys.argv[1] == 'true':
+    os.write(sys.stdout.fileno(), b'\x1b[?2004h')
+os.write(sys.stdout.fileno(), b'PASTE_READY')
+received = b''
+length = int(sys.argv[2])
+while len(received) < length:
+    received += os.read(sys.stdin.fileno(), length - len(received))
+Path('received.bin').write_bytes(received)
+"#,
+            &bracketed.to_string(),
+            &expected.len().to_string(),
+        ]);
+        command.cwd(root.path());
+        let terminal = fay::terminal::Terminal::spawn(command).unwrap();
+        wait(|| terminal.screen().join("\n").contains("PASTE_READY"));
+        terminal.paste(text).unwrap();
+        wait(|| terminal.closed());
+        wait(|| terminal.exit_success().is_some());
+        assert_eq!(
+            std::fs::read(root.path().join("received.bin")).unwrap(),
+            expected.as_bytes(),
+            "CLI must receive intact text with the negotiated paste protocol"
+        );
+        assert_eq!(terminal.exit_success(), Some(true));
+    }
+}
+
 #[test]
 fn hook_notifications_filter_subagents_and_preserve_native_session_ids() {
     let root = tempfile::tempdir().unwrap();
