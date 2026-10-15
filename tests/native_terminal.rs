@@ -6,6 +6,9 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+fn palette() -> fay::terminal::TerminalPalette {
+    fay::terminal::TerminalPalette::new(0xe4e4e7, 0x18181b, [0x808080; 16])
+}
 fn wait(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !condition() {
@@ -31,7 +34,7 @@ fn each_cli_is_interactive_and_completion_keeps_the_same_process_alive() {
         let root = tempfile::tempdir().unwrap();
         let task = task(root.path(), kind);
         let (tx, rx) = async_channel::unbounded();
-        let terminal = agent::launch(&task, root.path(), tx).unwrap();
+        let terminal = agent::launch(&task, root.path(), tx, palette()).unwrap();
         wait(|| {
             rx.try_recv()
                 .is_ok_and(|e| matches!(e.event, Event::Waiting))
@@ -74,6 +77,58 @@ fn each_cli_is_interactive_and_completion_keeps_the_same_process_alive() {
 }
 
 #[test]
+fn color_queries_use_the_initial_palette_and_update_without_restarting_the_cli() {
+    use fay::terminal::{Terminal, TerminalPalette};
+    let root = tempfile::tempdir().unwrap();
+    let mut command = portable_pty::CommandBuilder::new("/usr/bin/env");
+    command.args([
+        "python3",
+        "-u",
+        "-c",
+        r#"import os, sys, tty
+from pathlib import Path
+tty.setraw(sys.stdin.fileno())
+Path('pid').write_text(str(os.getpid()))
+for turn in range(2):
+    os.write(1, b'\x1b]10;?\x07\x1b]11;?\x07\x1b]4;1;?\x07')
+    reply = b''
+    while reply.count(b'\x07') < 3:
+        reply += os.read(0, 4096)
+    Path('colors-%d.bin' % turn).write_bytes(reply)
+    os.write(1, ('COLORS_READY_%d\r\n' % turn).encode())
+    if turn == 0:
+        os.read(0, 1)
+"#,
+    ]);
+    command.cwd(root.path());
+    let light = TerminalPalette::new(0x111111, 0xffffff, [0xcc0000; 16]);
+    let dark = TerminalPalette::new(0xeeeeee, 0x181818, [0xff8888; 16]);
+    let terminal = Terminal::spawn(command, light).unwrap();
+    wait(|| terminal.screen().join("\n").contains("COLORS_READY_0"));
+    let pid = std::fs::read_to_string(root.path().join("pid")).unwrap();
+    assert_eq!(std::fs::read(root.path().join("colors-0.bin")).unwrap(),
+        b"\x1b]10;rgb:1111/1111/1111\x07\x1b]11;rgb:ffff/ffff/ffff\x07\x1b]4;1;rgb:cccc/0000/0000\x07");
+    let screen = terminal.screen();
+    terminal.set_palette(dark);
+    assert_eq!(
+        terminal.screen(),
+        screen,
+        "changing colors preserves existing output"
+    );
+    assert_eq!(terminal.palette(), dark);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("pid")).unwrap(),
+        pid
+    );
+    terminal.write(b"n").unwrap();
+    wait(|| terminal.screen().join("\n").contains("COLORS_READY_1"));
+    assert_eq!(std::fs::read(root.path().join("colors-1.bin")).unwrap(),
+        b"\x1b]10;rgb:eeee/eeee/eeee\x07\x1b]11;rgb:1818/1818/1818\x07\x1b]4;1;rgb:ffff/8888/8888\x07");
+    wait(|| terminal.closed());
+    assert_eq!(terminal.exit_success(), Some(true));
+}
+
+#[test]
 fn paste_delivers_unicode_and_multiline_text_to_the_cli() {
     for bracketed in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -104,7 +159,7 @@ Path('received.bin').write_bytes(received)
             &expected.len().to_string(),
         ]);
         command.cwd(root.path());
-        let terminal = fay::terminal::Terminal::spawn(command).unwrap();
+        let terminal = fay::terminal::Terminal::spawn(command, palette()).unwrap();
         wait(|| terminal.screen().join("\n").contains("PASTE_READY"));
         terminal.paste(text).unwrap();
         wait(|| terminal.closed());
@@ -170,7 +225,7 @@ fn shutdown_reaps_a_terminal_child_that_ignores_hangup() {
     let root = tempfile::tempdir().unwrap();
     let task = task(root.path(), AgentKind::Pi);
     let (tx, _) = async_channel::unbounded();
-    let terminal = agent::launch(&task, root.path(), tx).unwrap();
+    let terminal = agent::launch(&task, root.path(), tx, palette()).unwrap();
     wait(|| root.path().join("fixture.pid").exists());
     let pid: i32 = std::fs::read_to_string(root.path().join("fixture.pid"))
         .unwrap()
@@ -191,7 +246,7 @@ fn imported_sessions_resume_on_first_launch_without_resending_the_prompt() {
         task.set_session(native_id.clone());
         assert_eq!(task.run(), 1);
         let (tx, _) = async_channel::unbounded();
-        let terminal = agent::launch(&task, root.path(), tx).unwrap();
+        let terminal = agent::launch(&task, root.path(), tx, palette()).unwrap();
         wait(|| root.path().join("fixture-args.json").exists());
         let args: Vec<String> =
             serde_json::from_slice(&std::fs::read(root.path().join("fixture-args.json")).unwrap())
@@ -225,7 +280,7 @@ fn imported_default_claude_home_keeps_the_existing_login_configuration() {
     saved["session"] = uuid::Uuid::new_v4().to_string().into();
     let task: Task = serde_json::from_value(saved).unwrap();
     let (tx, _) = async_channel::unbounded();
-    let terminal = agent::launch(&task, root.path(), tx).unwrap();
+    let terminal = agent::launch(&task, root.path(), tx, palette()).unwrap();
     wait(|| root.path().join("fixture-config.json").exists());
     let config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.path().join("fixture-config.json")).unwrap())

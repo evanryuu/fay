@@ -61,6 +61,7 @@ pub struct Workspace {
     tasks: Vec<TaskView>,
     selected: Option<String>,
     show_form: bool,
+    new_options_open: bool,
     inbox: bool,
     archived: bool,
     project_filter: Option<PathBuf>,
@@ -156,6 +157,7 @@ impl Workspace {
             tasks: vec![],
             selected: None,
             show_form: false,
+            new_options_open: false,
             inbox: false,
             archived: false,
             project_filter: None,
@@ -363,10 +365,17 @@ impl Workspace {
             if let Ok(Ok(Some(paths))) = result.await
                 && let Some(path) = paths.first()
             {
-                let path = path.to_string_lossy().into_owned();
+                let path = path.clone();
+                let path =
+                    smol::unblock(move || history::repository_for(&path).unwrap_or(path)).await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.repository
-                        .update(cx, |state, cx| state.set_value(path, window, cx));
+                    this.project_filter = Some(path.clone());
+                    this.repository.update(cx, |state, cx| {
+                        state.set_value(path.to_string_lossy().into_owned(), window, cx)
+                    });
+                    this.error = None;
+                    this.prompt.read(cx).focus_handle(cx).focus(window, cx);
+                    cx.notify();
                 });
             }
         })
@@ -378,16 +387,29 @@ impl Workspace {
             return;
         }
         let repository = PathBuf::from(self.repository.read(cx).value().trim());
-        let title = self.title.read(cx).value().trim().to_owned();
         let prompt = self.prompt.read(cx).value().trim().to_owned();
+        let title = conversation_title(&self.title.read(cx).value(), &prompt);
         let executable = PathBuf::from(self.executable.read(cx).value().trim());
         let base = self.base.read(cx).value().trim().to_owned();
-        if title.is_empty() || prompt.is_empty() || repository.as_os_str().is_empty() {
-            self.error = Some("请填写仓库、任务名称和任务描述。".into());
+        let base = if base.is_empty() {
+            "HEAD".to_owned()
+        } else {
+            base
+        };
+        if prompt.is_empty() || repository.as_os_str().is_empty() {
+            self.error = Some(
+                if repository.as_os_str().is_empty() {
+                    "从左侧选择项目，或添加本地仓库。"
+                } else {
+                    "写下这次想让 Agent 完成的任务。"
+                }
+                .into(),
+            );
             cx.notify();
             return;
         }
         if !agent::executable(&executable) {
+            self.new_options_open = true;
             self.error = Some(format!(
                 "没有找到可执行的 {}，请先安装或填写正确路径。",
                 self.agent.label()
@@ -446,7 +468,12 @@ impl Workspace {
         self.tasks[ix].task.start();
         self.save_task(ix);
         let task = self.tasks[ix].task.clone();
-        match agent::launch(&task, self.store.root(), self.events.clone()) {
+        match agent::launch(
+            &task,
+            self.store.root(),
+            self.events.clone(),
+            crate::ui::terminal::palette(cx.theme()),
+        ) {
             Ok(terminal) => {
                 let view = cx.new(|cx| TerminalView::new(terminal, window, cx));
                 // A return key goes straight to the CLI; this only updates the sidebar's activity state.
@@ -616,7 +643,7 @@ impl Workspace {
                     .child(
                         Button::new("leave-inbox")
                             .ghost()
-                            .label("全部会话")
+                            .label("所有未归档会话")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.inbox = false;
                                 this.focus.focus(window, cx);
@@ -767,6 +794,9 @@ impl Workspace {
     }
 
     fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating {
+            return;
+        }
         self.searching = false;
         self.show_form = true;
         self.inbox = false;
@@ -777,7 +807,7 @@ impl Workspace {
             self.repository
                 .update(cx, |state, cx| state.set_value(path, window, cx));
         }
-        self.title.read(cx).focus_handle(cx).focus(window, cx);
+        self.prompt.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
@@ -1207,7 +1237,7 @@ impl Workspace {
             return;
         }
         let path = self.tasks[ix].task.worktree().to_path_buf();
-        match fay::terminal::Terminal::open(&path) {
+        match fay::terminal::Terminal::open(&path, crate::ui::terminal::palette(cx.theme())) {
             Ok(terminal) => {
                 self.tasks[ix].terminal =
                     Some(cx.new(|cx| TerminalView::new(Arc::new(terminal), window, cx)))
@@ -1648,11 +1678,11 @@ impl Workspace {
         let unread = self.tasks.iter().filter(|v| v.task.is_unread()).count();
         let mut projects = BTreeMap::<PathBuf, usize>::new();
         for view in &self.tasks {
-            if view.task.is_archived() {
-                continue;
-            }
             if let Some(repository) = view.task.repository() {
-                *projects.entry(repository.to_path_buf()).or_default() += 1;
+                let count = projects.entry(repository.to_path_buf()).or_default();
+                if view.task.is_archived() == self.archived {
+                    *count += 1;
+                }
             }
         }
         let visible: Vec<_> = self
@@ -1670,6 +1700,27 @@ impl Workspace {
             .map(|(ix, _)| ix)
             .collect();
         let empty = visible.is_empty();
+        let scope = self
+            .project_filter
+            .as_deref()
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| "所有项目".into());
+        let scope_path = self
+            .project_filter
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        let list_label = if self.inbox {
+            "待处理"
+        } else if self.archived {
+            "已归档"
+        } else {
+            "未归档"
+        };
         let project_rows = v_flex()
             .w_full()
             .id("project-list")
@@ -1687,9 +1738,18 @@ impl Workspace {
                 Button::new(SharedString::from(format!("project-{}", path.display())))
                     .ghost()
                     .w_full()
+                    .disabled(self.creating)
                     .selected(self.project_filter.as_ref() == Some(path))
                     .accessibility_label(format!("项目 {label}"))
-                    .tooltip(path.to_string_lossy().into_owned())
+                    .tooltip(format!(
+                        "{}\n{count} 个{}会话 · 点击新建会话",
+                        path.display(),
+                        if self.archived {
+                            "已归档"
+                        } else {
+                            "未归档"
+                        }
+                    ))
                     .child(
                         h_flex()
                             .w_full()
@@ -1708,11 +1768,12 @@ impl Workspace {
                                     .child(count.to_string()),
                             ),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.creating {
+                            return;
+                        }
                         this.project_filter = Some(project.clone());
-                        this.inbox = false;
-                        this.archived = false;
-                        cx.notify();
+                        this.new_conversation(window, cx);
                     }))
             }))
             .when(projects.is_empty(), |el| {
@@ -1775,6 +1836,7 @@ impl Workspace {
                         Button::new("new-task")
                             .ghost()
                             .w_full()
+                            .disabled(self.creating)
                             .selected(self.show_form)
                             .accessibility_label("新会话")
                             .child(
@@ -1875,83 +1937,142 @@ impl Workspace {
                     ),
             )
             .child(
-                h_flex()
-                    .px_5()
-                    .pt_3()
+                v_flex()
+                    .px_3()
+                    .pt_4()
                     .pb_2()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if self.archived {
-                                "已归档"
-                            } else if self.inbox {
-                                "待处理会话"
-                            } else {
-                                "会话"
-                            }),
+                        h_flex()
+                            .px_2()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if self.inbox {
+                                        "待处理会话"
+                                    } else {
+                                        "会话"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} 个", visible.len())),
+                            ),
                     )
                     .child(
-                        Button::new("archived-conversations")
-                            .ghost()
-                            .xsmall()
-                            .label(if self.archived { "会话" } else { "已归档" })
-                            .accessibility_label(if self.archived {
-                                "显示未归档会话"
-                            } else {
-                                "显示已归档会话"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.archived = !this.archived;
-                                this.inbox = false;
-                                this.project_filter = None;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .px_2()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::FolderClosed)
+                                    .size_3p5()
+                                    .flex_shrink_0()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .id("conversation-project-scope")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .truncate()
+                                    .child(scope.clone())
+                                    .when_some(scope_path.clone(), |el, path| {
+                                        el.tooltip(move |window, cx| {
+                                            tooltip::Tooltip::new(path.clone()).build(window, cx)
+                                        })
+                                    }),
+                            )
+                            .when(self.project_filter.is_some(), |el| {
+                                el.child(
+                                    Button::new("all-projects")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .accessibility_label(format!(
+                                            "当前项目 {scope}，清除项目筛选，显示所有项目"
+                                        ))
+                                        .tooltip(format!(
+                                            "{}\n显示所有项目，保留归档状态",
+                                            scope_path.as_deref().unwrap_or_default()
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.project_filter = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
-                    .when(self.inbox || self.project_filter.is_some(), |el| {
+                    .when(!self.inbox, |el| {
+                        el.child(
+                            ButtonGroup::new("conversation-status")
+                                .small()
+                                .w_full()
+                                .child(
+                                    Button::new("unarchived-conversations")
+                                        .flex_1()
+                                        .label("未归档")
+                                        .selected(!self.archived)
+                                        .accessibility_label(format!("显示{scope}的未归档会话")),
+                                )
+                                .child(
+                                    Button::new("archived-conversations")
+                                        .flex_1()
+                                        .label("已归档")
+                                        .selected(self.archived)
+                                        .accessibility_label(format!("显示{scope}的已归档会话")),
+                                )
+                                .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                                    this.archived = selected.contains(&1);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(self.inbox, |el| {
                         el.child(
                             Button::new("all-conversations")
-                                .ghost()
-                                .xsmall()
-                                .label("全部")
-                                .accessibility_label("显示全部会话")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .small()
+                                .w_full()
+                                .label("查看所有未归档会话")
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.inbox = false;
-                                    this.project_filter = None;
+                                    this.focus.focus(window, cx);
                                     cx.notify();
                                 })),
                         )
                     }),
             )
-            .child(
-                uniform_list(
-                    "conversation-list",
-                    visible.len(),
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .map(|row| this.conversation_row(visible[row], cx))
-                            .collect::<Vec<_>>()
-                    }),
+            .when(!empty, |el| {
+                el.child(
+                    uniform_list(
+                        "conversation-list",
+                        visible.len(),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|row| this.conversation_row(visible[row], cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0(),
                 )
-                .flex_1()
-                .min_h_0(),
-            )
+            })
             .when(empty, |el| {
                 el.child(
                     div()
+                        .flex_1()
+                        .min_h_0()
                         .px_5()
                         .py_3()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(if self.archived {
-                            "暂时没有已归档会话"
-                        } else if self.inbox {
-                            "暂时没有待处理会话"
-                        } else {
-                            "点击新会话，开始第一个任务"
-                        }),
+                        .child(format!("暂无{list_label}会话")),
                 )
             })
             .child(
@@ -1972,128 +2093,83 @@ impl Workspace {
     }
 
     fn form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let repository = self.repository.read(cx).value().trim().to_owned();
+        let project = Path::new(&repository)
+            .file_name()
+            .unwrap_or(Path::new(&repository).as_os_str())
+            .to_string_lossy()
+            .into_owned();
         v_flex()
+            .id("new-conversation-form")
             .size_full()
+            .min_h_0()
+            .overflow_y_scroll()
             .items_center()
-            .justify_center()
             .p_8()
             .child(
                 v_flex()
                     .w_full()
                     .max_w(rems(42.))
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("新会话"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("选择仓库，写下目标。Agent 会在独立 worktree 中工作。"),
-                    )
-                    .child(
-                        v_flex().gap_2().child("Git 仓库").child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.repository).aria_label("Git 仓库")),
-                                )
-                                .child(Button::new("choose-repo").label("选择…").on_click(
-                                    cx.listener(|this, _, w, cx| this.pick_repository(w, cx)),
-                                )),
-                        ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .gap_2()
-                                    .child("任务名称")
-                                    .child(Input::new(&self.title).aria_label("任务名称")),
-                            )
-                            .child(
-                                v_flex()
-                                    .w_40()
-                                    .gap_2()
-                                    .child("起始分支")
-                                    .child(Input::new(&self.base).aria_label("起始分支")),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child("Agent")
-                            .child(h_flex().gap_2().children(AgentKind::ALL.map(|agent| {
-                                Button::new(agent.executable())
-                                    .outline()
-                                    .selected(self.agent == agent)
-                                    .label(agent.label())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.agent = agent;
-                                        let path = agent::discover(agent)
-                                            .map(|p| p.to_string_lossy().into_owned())
-                                            .unwrap_or_default();
-                                        this.executable.update(cx, |state, cx| {
-                                            state.set_value(path, window, cx)
-                                        });
-                                        cx.notify();
-                                    }))
-                            }))),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(div().text_sm().child("本机 CLI 路径"))
-                            .child(Input::new(&self.executable).aria_label("CLI 路径")),
-                    )
-                    .child(
-                        v_flex().gap_2().child("任务描述").child(
-                            Textarea::new(&self.prompt)
-                                .h(rems(8.))
-                                .aria_label("任务描述"),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("worktree 从已提交的起点创建，不包含原目录未提交的修改。"),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("cancel-new")
-                                    .ghost()
-                                    .label("取消")
-                                    .disabled(self.creating)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_form = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("create-task")
-                                    .primary()
-                                    .label(if self.creating {
-                                        "正在创建 worktree…"
-                                    } else {
-                                        "创建并运行"
-                                    })
-                                    .disabled(self.creating)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_task(window, cx)
-                                    })),
-                            ),
-                    ),
+                    .flex_shrink_0()
+                    .my_auto()
+                    .gap_6()
+                    .child(v_flex().gap_2()
+                        .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("新会话"))
+                        .child(div().text_sm().text_color(cx.theme().muted_foreground)
+                            .child("写下任务，Agent 会在独立 worktree 中开始工作。")))
+                    .child(h_flex().gap_3()
+                        .child(Icon::new(IconName::FolderClosed).size_4().text_color(cx.theme().muted_foreground))
+                        .child(div().flex_1().min_w_0().truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(if repository.is_empty() { "从左侧选择项目".to_owned() } else { project }))
+                        .child(Button::new("choose-repo").ghost().small()
+                            .tooltip(if repository.is_empty() { "选择本地 Git 仓库".to_owned() } else { repository.clone() })
+                            .label(if repository.is_empty() { "添加项目…" } else { "更换…" })
+                            .disabled(self.creating)
+                            .on_click(cx.listener(|this, _, window, cx| this.pick_repository(window, cx)))))
+                    .child(v_flex().gap_2()
+                        .child("任务")
+                        .child(Textarea::new(&self.prompt).h(rems(8.)).disabled(self.creating).aria_label("任务")))
+                    .child(v_flex().gap_2()
+                        .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Agent"))
+                        .child(h_flex().gap_2().flex_wrap().children(AgentKind::ALL.map(|agent| {
+                            Button::new(agent.executable()).outline().selected(self.agent == agent)
+                                .label(agent.label()).disabled(self.creating)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.agent = agent;
+                                    let path = agent::discover(agent)
+                                        .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                                    if path.is_empty() { this.new_options_open = true; }
+                                    this.executable.update(cx, |state, cx| state.set_value(path, window, cx));
+                                    this.error = None;
+                                    cx.notify();
+                                }))
+                        }))))
+                    .child(v_flex().gap_4().items_start()
+                        .child(Button::new("new-options").ghost().small()
+                            .icon(if self.new_options_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                            .label("高级设置").accessibility_label(if self.new_options_open { "收起高级设置" } else { "展开高级设置" })
+                            .disabled(self.creating)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.new_options_open = !this.new_options_open;
+                                cx.notify();
+                            })))
+                        .when(self.new_options_open, |el| el.child(v_flex().w_full().gap_4()
+                            .child(v_flex().gap_2().child("自定义名称（可选）")
+                                .child(Input::new(&self.title).disabled(self.creating).aria_label("自定义名称")))
+                            .child(v_flex().gap_2().child("起始分支")
+                                .child(Input::new(&self.base).disabled(self.creating).aria_label("起始分支")))
+                            .child(v_flex().gap_2().child("本机 CLI 路径")
+                                .child(Input::new(&self.executable).disabled(self.creating).aria_label("CLI 路径")))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                                .child("名称默认取任务第一行。worktree 不包含原目录未提交的修改。")))))
+                    .child(h_flex().justify_end().gap_2()
+                        .child(Button::new("cancel-new").ghost().label("取消").disabled(self.creating)
+                            .on_click(cx.listener(|this, _, _, cx| { this.show_form = false; cx.notify(); })))
+                        .child(Button::new("create-task").primary()
+                            .label(if self.creating { "正在创建 worktree…" } else { "开始任务" })
+                            .disabled(self.creating)
+                            .on_click(cx.listener(|this, _, window, cx| this.create_task(window, cx)))))
             )
             .into_any_element()
     }
@@ -2531,4 +2607,47 @@ fn file_items(paths: &[PathBuf], prefix: &Path) -> Vec<TreeItem> {
             }
         })
         .collect()
+}
+
+fn conversation_title(custom: &str, prompt: &str) -> String {
+    let custom = custom.trim();
+    if !custom.is_empty() {
+        return custom.to_owned();
+    }
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let mut chars = first_line.chars();
+    let mut title: String = chars.by_ref().take(40).collect();
+    if chars.next().is_some() {
+        title.push('…');
+    }
+    title
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conversation_title;
+
+    #[test]
+    fn new_conversation_uses_the_task_without_requiring_a_separate_name() {
+        assert_eq!(
+            conversation_title("", "\n  给登录页补测试  \n验收：登录失败时显示原因"),
+            "给登录页补测试"
+        );
+        assert_eq!(conversation_title("  我的任务  ", "自动名称"), "我的任务");
+        assert_eq!(conversation_title("", "\n \n"), "");
+    }
+
+    #[test]
+    fn automatic_conversation_names_truncate_unicode_without_splitting_it() {
+        let prompt = "中文🙂".repeat(20);
+        assert_eq!(
+            conversation_title("", &prompt),
+            prompt.chars().take(40).collect::<String>() + "…"
+        );
+        assert_eq!(conversation_title("", &"中".repeat(40)), "中".repeat(40));
+    }
 }
