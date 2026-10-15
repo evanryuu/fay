@@ -19,9 +19,49 @@ use std::{
     thread,
 };
 
-// Keep OSC color-query replies and the renderer on the same terminal palette.
-pub const DEFAULT_FOREGROUND: u32 = 0xe4e4e7;
-pub const DEFAULT_BACKGROUND: u32 = 0x18181b;
+/// The application supplies one palette for both rendering and OSC color replies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalPalette {
+    foreground: u32,
+    background: u32,
+    ansi: [u32; 16],
+}
+
+impl TerminalPalette {
+    pub fn new(foreground: u32, background: u32, ansi: [u32; 16]) -> Self {
+        Self {
+            foreground,
+            background,
+            ansi,
+        }
+    }
+    pub fn color(&self, color: Color) -> u32 {
+        match color {
+            Color::Spec(color) => (color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32,
+            Color::Named(color) => self.indexed(color as usize),
+            Color::Indexed(index) => self.indexed(index as usize),
+        }
+    }
+    fn indexed(&self, index: usize) -> u32 {
+        match index {
+            0..16 => self.ansi[index],
+            // The extended xterm palette is terminal data, independent of app colors.
+            16..232 => {
+                let n = index - 16;
+                let channel = |v| if v == 0 { 0 } else { 55 + v * 40 };
+                ((channel(n / 36) << 16) | (channel(n / 6 % 6) << 8) | channel(n % 6)) as u32
+            }
+            232..256 => {
+                let c = (8 + (index - 232) * 10) as u32;
+                c << 16 | c << 8 | c
+            }
+            256 => self.foreground,
+            257 => self.background,
+            259..267 => self.ansi[index - 259],
+            _ => self.foreground,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -48,6 +88,7 @@ struct Listener {
     writer: mpsc::Sender<Vec<u8>>,
     bell: Arc<AtomicBool>,
     size: Arc<Mutex<Size>>,
+    palette: Arc<Mutex<TerminalPalette>>,
 }
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
@@ -58,11 +99,7 @@ impl EventListener for Listener {
                 None
             }
             Event::ColorRequest(index, format) => {
-                let color = if index == 257 {
-                    DEFAULT_BACKGROUND
-                } else {
-                    DEFAULT_FOREGROUND
-                };
+                let color = self.palette.lock().unwrap().indexed(index);
                 Some(format(Rgb {
                     r: (color >> 16) as u8,
                     g: (color >> 8) as u8,
@@ -111,17 +148,18 @@ pub struct Terminal {
     closed: Arc<AtomicBool>,
     size: Arc<Mutex<Size>>,
     bell: Arc<AtomicBool>,
+    palette: Arc<Mutex<TerminalPalette>>,
 }
 
 impl Terminal {
-    pub fn open(cwd: &Path) -> Result<Self> {
+    pub fn open(cwd: &Path, palette: TerminalPalette) -> Result<Self> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
         let mut command = CommandBuilder::new(shell);
         command.arg("-l");
         command.cwd(cwd);
-        Self::spawn(command)
+        Self::spawn(command, palette)
     }
-    pub fn spawn(mut command: CommandBuilder) -> Result<Self> {
+    pub fn spawn(mut command: CommandBuilder, palette: TerminalPalette) -> Result<Self> {
         let size = Size {
             rows: 32,
             cols: 100,
@@ -141,6 +179,7 @@ impl Terminal {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let shared_size = Arc::new(Mutex::new(size));
         let bell = Arc::new(AtomicBool::new(false));
+        let palette = Arc::new(Mutex::new(palette));
         let term = Arc::new(Mutex::new(Term::new(
             Config::default(),
             &size,
@@ -148,6 +187,7 @@ impl Terminal {
                 writer: tx.clone(),
                 bell: bell.clone(),
                 size: shared_size.clone(),
+                palette: palette.clone(),
             },
         )));
         let dirty = Arc::new(AtomicBool::new(true));
@@ -188,7 +228,18 @@ impl Terminal {
             closed,
             size: shared_size,
             bell,
+            palette,
         })
+    }
+    pub fn palette(&self) -> TerminalPalette {
+        *self.palette.lock().unwrap()
+    }
+    pub fn set_palette(&self, palette: TerminalPalette) {
+        let mut current = self.palette.lock().unwrap();
+        if *current != palette {
+            *current = palette;
+            self.dirty.store(true, Ordering::Release);
+        }
     }
     pub fn take_bell(&self) -> bool {
         self.bell.swap(false, Ordering::AcqRel)
@@ -281,6 +332,60 @@ impl Terminal {
             .scroll_display(Scroll::Delta(lines));
         self.dirty.store(true, Ordering::Release);
     }
+    /// Scroll terminal history or report the wheel to the application at a viewport cell.
+    pub fn scroll_wheel(
+        &self,
+        lines: i32,
+        row: usize,
+        col: usize,
+        shift: bool,
+        alt: bool,
+        control: bool,
+    ) -> Result<()> {
+        if lines == 0 {
+            return Ok(());
+        }
+        let mut term = self.term.lock().unwrap();
+        let mode = *term.mode();
+        let packet = if !shift && mode.intersects(TermMode::MOUSE_MODE) {
+            let button = if lines > 0 { 64 } else { 65 }
+                | if alt { 8 } else { 0 }
+                | if control { 16 } else { 0 };
+            let row = row.min(term.screen_lines() - 1);
+            let col = col.min(term.columns() - 1);
+            if mode.contains(TermMode::SGR_MOUSE) {
+                format!("\x1b[<{button};{};{}M", col + 1, row + 1).into_bytes()
+            } else if mode.contains(TermMode::UTF8_MOUSE) {
+                format!(
+                    "\x1b[M{}{}{}",
+                    char::from(button + 32),
+                    char::from_u32(col as u32 + 33).unwrap(),
+                    char::from_u32(row as u32 + 33).unwrap()
+                )
+                .into_bytes()
+            } else if row < 223 && col < 223 {
+                vec![27, b'[', b'M', button + 32, col as u8 + 33, row as u8 + 33]
+            } else {
+                return Ok(());
+            }
+        } else if !shift && mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            let prefix = if mode.contains(TermMode::APP_CURSOR) {
+                b'O'
+            } else {
+                b'['
+            };
+            vec![27, prefix, if lines > 0 { b'A' } else { b'B' }]
+        } else {
+            term.scroll_display(Scroll::Delta(lines));
+            self.dirty.store(true, Ordering::Release);
+            return Ok(());
+        };
+        drop(term);
+        // Wheel reports must not reset the viewport or clear a text selection as typing does.
+        self.writer
+            .send(packet.repeat(lines.unsigned_abs() as usize))
+            .context("终端已关闭")
+    }
     pub fn screen(&self) -> Vec<String> {
         self.styled_screen()
             .into_iter()
@@ -288,23 +393,40 @@ impl Terminal {
             .collect()
     }
     /// Start a selection using a cell and half-cell in the current visible viewport.
-    pub fn start_selection(&self, row: usize, col: usize, right_half: bool) {
+    pub fn start_selection(&self, row: usize, col: usize, right_half: bool, kind: SelectionType) {
         let mut term = self.term.lock().unwrap();
         let point = viewport_point(&term, row, col);
         term.selection = Some(Selection::new(
-            SelectionType::Simple,
+            kind,
             point,
             if right_half { Side::Right } else { Side::Left },
         ));
         self.dirty.store(true, Ordering::Release);
     }
-    pub fn update_selection(&self, row: usize, col: usize, right_half: bool) {
+    pub fn update_selection(&self, row: usize, col: usize, right_half: bool) -> bool {
         let mut term = self.term.lock().unwrap();
         let point = viewport_point(&term, row, col);
         if let Some(selection) = term.selection.as_mut() {
             selection.update(point, if right_half { Side::Right } else { Side::Left });
             self.dirty.store(true, Ordering::Release);
+            return true;
         }
+        false
+    }
+    /// Select the entire active buffer, including available scrollback.
+    pub fn select_all(&self) {
+        let mut term = self.term.lock().unwrap();
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(term.topmost_line(), Column(0)),
+            Side::Left,
+        );
+        selection.update(
+            Point::new(term.bottommost_line(), term.last_column()),
+            Side::Right,
+        );
+        term.selection = Some(selection);
+        self.dirty.store(true, Ordering::Release);
     }
     pub fn clear_selection(&self) {
         if self.term.lock().unwrap().selection.take().is_some() {
@@ -532,8 +654,12 @@ impl Drop for Terminal {
 mod tests {
     use super::*;
 
+    fn palette() -> TerminalPalette {
+        TerminalPalette::new(0xe4e4e7, 0x18181b, [0x808080; 16])
+    }
+
     fn screen_fixture(rows: u16, cols: u16, text: &str) -> Terminal {
-        let terminal = Terminal::spawn(CommandBuilder::new("/usr/bin/true")).unwrap();
+        let terminal = Terminal::spawn(CommandBuilder::new("/usr/bin/true"), palette()).unwrap();
         terminal.shutdown();
         while !terminal.closed() {
             thread::yield_now();
@@ -547,7 +673,7 @@ mod tests {
     #[test]
     fn selection_copies_only_dragged_text_in_both_directions() {
         let terminal = screen_fixture(4, 40, "before selected after");
-        terminal.start_selection(0, 7, false);
+        terminal.start_selection(0, 7, false, SelectionType::Simple);
         assert_eq!(
             terminal.selection_text(),
             None,
@@ -563,7 +689,7 @@ mod tests {
             .map(|span| &line.text[span.range.clone()])
             .collect();
         assert_eq!(selected, "selected");
-        terminal.start_selection(0, 14, true);
+        terminal.start_selection(0, 14, true, SelectionType::Simple);
         terminal.update_selection(0, 7, false);
         assert_eq!(terminal.selection_text().as_deref(), Some("selected"));
         terminal.clear_selection();
@@ -573,9 +699,68 @@ mod tests {
     #[test]
     fn selection_preserves_hard_newlines_but_joins_soft_wraps() {
         let terminal = screen_fixture(4, 10, "abcdefghijklm\r\nnext line");
-        terminal.start_selection(0, 7, false);
+        terminal.start_selection(0, 7, false, SelectionType::Simple);
         terminal.update_selection(2, 3, true);
         assert_eq!(terminal.selection_text().as_deref(), Some("hijklm\nnext"));
+    }
+
+    #[test]
+    fn double_click_selects_a_word_and_drag_extends_by_words() {
+        let terminal = screen_fixture(4, 40, "alpha BRAVO charlie\r\n中文部署 不会触发");
+        terminal.start_selection(0, 8, false, SelectionType::Semantic);
+        terminal.update_selection(0, 8, false);
+        assert_eq!(terminal.selection_text().as_deref(), Some("BRAVO"));
+        terminal.update_selection(0, 14, true);
+        assert_eq!(terminal.selection_text().as_deref(), Some("BRAVO charlie"));
+        terminal.start_selection(1, 3, false, SelectionType::Semantic);
+        assert_eq!(terminal.selection_text().as_deref(), Some("中文部署"));
+    }
+
+    #[test]
+    fn triple_click_selects_the_complete_logical_line_across_soft_wraps() {
+        let terminal = screen_fixture(4, 10, "abcdefghijklm\r\nnext");
+        terminal.start_selection(1, 1, false, SelectionType::Lines);
+        terminal.update_selection(1, 1, false);
+        assert_eq!(
+            terminal.selection_text().as_deref(),
+            Some("abcdefghijklm\n")
+        );
+    }
+
+    #[test]
+    fn extending_selection_preserves_the_anchor_and_word_boundaries() {
+        let terminal = screen_fixture(4, 40, "alpha BRAVO charlie");
+        assert!(!terminal.update_selection(0, 5, false));
+        terminal.start_selection(0, 6, false, SelectionType::Simple);
+        assert!(terminal.update_selection(0, 10, true));
+        assert_eq!(terminal.selection_text().as_deref(), Some("BRAVO"));
+        assert!(terminal.update_selection(0, 18, true));
+        assert_eq!(terminal.selection_text().as_deref(), Some("BRAVO charlie"));
+        terminal.start_selection(0, 8, false, SelectionType::Semantic);
+        terminal.update_selection(0, 2, false);
+        assert_eq!(terminal.selection_text().as_deref(), Some("alpha BRAVO"));
+    }
+
+    #[test]
+    fn select_all_includes_history_and_unicode_without_sending_input() {
+        let mut terminal = screen_fixture(3, 40, "oldest\r\nsecond\r\n中文🙂e\u{301}\r\nnewest");
+        let (tx, rx) = mpsc::channel();
+        terminal.writer = tx;
+        assert!(!terminal.screen()[0].contains("oldest"));
+        terminal.changed();
+        terminal.select_all();
+        assert_eq!(
+            terminal.selection_text().as_deref(),
+            Some("oldest\nsecond\n中文🙂e\u{301}\nnewest")
+        );
+        assert!(terminal.changed());
+        assert!(
+            rx.try_recv().is_err(),
+            "select all must not type into the CLI"
+        );
+        terminal.scroll(1);
+        terminal.select_all();
+        assert!(terminal.selection_text().unwrap().starts_with("oldest\n"));
     }
 
     #[test]
@@ -586,7 +771,7 @@ mod tests {
             "old https://example.com/first\r\nsecond\r\nthird\r\nfourth",
         );
         terminal.scroll(1);
-        terminal.start_selection(0, 4, false);
+        terminal.start_selection(0, 4, false, SelectionType::Simple);
         terminal.update_selection(0, 28, true);
         assert_eq!(
             terminal.selection_text().as_deref(),
@@ -600,9 +785,95 @@ mod tests {
     }
 
     #[test]
+    fn wheel_reports_sgr_mouse_instead_of_scrolling_the_history() {
+        let mut terminal = screen_fixture(
+            3,
+            40,
+            "old\r\nsecond\r\nthird\r\nfourth\x1b[?1000h\x1b[?1006h",
+        );
+        let (tx, rx) = mpsc::channel();
+        terminal.writer = tx;
+        let before = terminal.screen();
+        terminal.scroll_wheel(2, 1, 7, false, false, false).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap_or_default(),
+            b"\x1b[<64;8;2M\x1b[<64;8;2M"
+        );
+        assert_eq!(terminal.screen(), before);
+        terminal.scroll_wheel(-1, 1, 7, false, true, true).unwrap();
+        assert_eq!(rx.try_recv().unwrap_or_default(), b"\x1b[<89;8;2M");
+    }
+
+    #[test]
+    fn wheel_routes_alternate_screen_to_application_cursor_keys() {
+        let mut terminal = screen_fixture(3, 40, "\x1b[?1049h\x1b[?1hfull screen");
+        let (tx, rx) = mpsc::channel();
+        terminal.writer = tx;
+        terminal.scroll_wheel(2, 0, 0, false, false, false).unwrap();
+        assert_eq!(rx.try_recv().unwrap_or_default(), b"\x1bOA\x1bOA");
+        terminal
+            .scroll_wheel(-1, 0, 0, false, false, false)
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap_or_default(), b"\x1bOB");
+    }
+
+    #[test]
+    fn wheel_supports_legacy_reports_and_respects_disabled_alternate_scroll() {
+        let mut terminal = screen_fixture(3, 300, "\x1b[?1000h");
+        let (tx, rx) = mpsc::channel();
+        terminal.writer = tx;
+        terminal.scroll_wheel(1, 1, 7, false, true, true).unwrap();
+        assert_eq!(rx.try_recv().unwrap_or_default(), b"\x1b[Mx(\x22");
+        terminal.scroll_wheel(0, 0, 0, false, false, false).unwrap();
+        terminal
+            .scroll_wheel(1, 1, 250, false, false, false)
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *terminal.term.lock().unwrap(), b"\x1b[?1005h");
+        terminal
+            .scroll_wheel(1, 1, 250, false, false, false)
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap_or_default(), "\x1b[M`ě\x22".as_bytes());
+        parser.advance(
+            &mut *terminal.term.lock().unwrap(),
+            b"\x1b[?1000l\x1b[?1049h\x1b[?1007l",
+        );
+        terminal.scroll_wheel(1, 0, 0, false, false, false).unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "disabled alternate scrolling must not send keys"
+        );
+    }
+
+    #[test]
+    fn wheel_keeps_local_history_and_shift_override_available() {
+        let mut terminal = screen_fixture(3, 40, "old\r\nsecond\r\nthird\r\nfourth");
+        let (tx, rx) = mpsc::channel();
+        terminal.writer = tx;
+        terminal.scroll_wheel(1, 0, 0, false, false, false).unwrap();
+        assert!(terminal.screen()[0].starts_with("old"));
+        terminal
+            .scroll_wheel(-1, 0, 0, false, false, false)
+            .unwrap();
+        assert!(terminal.screen()[0].starts_with("second"));
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut *terminal.term.lock().unwrap(),
+            b"\x1b[?1000h\x1b[?1006h",
+        );
+        terminal.scroll_wheel(1, 0, 0, true, false, false).unwrap();
+        assert!(terminal.screen()[0].starts_with("old"));
+        assert!(
+            rx.try_recv().is_err(),
+            "local scrolling must not type into the CLI"
+        );
+    }
+
+    #[test]
     fn selection_keeps_chinese_emoji_and_combining_characters_intact() {
         let terminal = screen_fixture(4, 40, "A中文🙂e\u{301}Z");
-        terminal.start_selection(0, 2, false);
+        terminal.start_selection(0, 2, false, SelectionType::Simple);
         terminal.update_selection(0, 7, true);
         assert_eq!(terminal.selection_text().as_deref(), Some("中文🙂e\u{301}"));
         let line = &terminal.styled_screen()[0];
@@ -634,14 +905,14 @@ mod tests {
     fn typing_and_paste_clear_selection_and_request_redraw() {
         let terminal = screen_fixture(4, 40, "selection");
         terminal.changed();
-        terminal.start_selection(0, 0, false);
+        terminal.start_selection(0, 0, false, SelectionType::Simple);
         assert!(terminal.changed());
         terminal.update_selection(0, 8, true);
         assert!(terminal.changed());
         let _ = terminal.write(b"a");
         assert_eq!(terminal.selection_text(), None);
         assert!(terminal.changed());
-        terminal.start_selection(0, 0, false);
+        terminal.start_selection(0, 0, false, SelectionType::Simple);
         terminal.update_selection(0, 8, true);
         let _ = terminal.paste("text");
         assert_eq!(terminal.selection_text(), None);
@@ -716,7 +987,7 @@ mod tests {
     #[test]
     fn pty_uses_worktree_and_accepts_unicode_and_resize() {
         let dir = tempfile::tempdir().unwrap();
-        let terminal = Terminal::open(dir.path()).unwrap();
+        let terminal = Terminal::open(dir.path(), palette()).unwrap();
         terminal.resize(20, 90).unwrap();
         terminal
             .write(b"printf 'PTY_OK:'; pwd; printf '\\344\\270\\255\\346\\226\\207\\n'\r")

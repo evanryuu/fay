@@ -1,7 +1,7 @@
 //! Launch installed interactive CLIs in a PTY. Hooks only report lifecycle events.
 use crate::{
     task::{AgentKind, Task},
-    terminal::Terminal,
+    terminal::{Terminal, TerminalPalette},
 };
 use anyhow::{Context, Result, bail};
 use portable_pty::CommandBuilder;
@@ -66,6 +66,7 @@ pub fn launch(
     task: &Task,
     data_root: &Path,
     events: async_channel::Sender<Envelope>,
+    palette: TerminalPalette,
 ) -> Result<Arc<Terminal>> {
     if !executable(task.executable()) {
         bail!(
@@ -195,7 +196,7 @@ export default function (pi: any) {
             }
         }
     }
-    let terminal = Arc::new(Terminal::spawn(command)?);
+    let terminal = Arc::new(Terminal::spawn(command, palette)?);
     let weak = Arc::downgrade(&terminal);
     let id = task.id().to_owned();
     let run = task.run();

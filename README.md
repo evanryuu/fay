@@ -3,6 +3,7 @@
 A native macOS Rust workspace that embeds the original Claude Code, Codex and pi terminal interfaces in persistent PTYs. It does not implement their chat APIs.
 
 - New conversations create one Git worktree and one interactive CLI process. Imported conversations resume in their original directory.
+- Click a sidebar project, describe the task, and start. Conversation names come from the first task line; optional names, starting refs and CLI paths live in Advanced settings.
 - Automatically imports local Claude Code and Codex conversations, including desktop and archived Codex history; the sidebar groups conversations by project.
 - A hand-drawn puppy brand, a native macOS icon, and a reversible hover illustration on the welcome page; its line motion can be disabled from the context menu.
 - A shadcn-inspired light interface with compact rows, neutral surfaces and subtle page/project motion; macOS Reduce Motion is respected.
@@ -35,6 +36,12 @@ The integration tests use a local interactive terminal fixture, not a real model
 
 GitHub Actions runs formatting, these tests, Clippy and a desktop build on macOS. Local app packaging uses `sh scripts/package-macos.sh`; the output is an ad-hoc signed development build in `outputs/`, not a notarized release. Generated applications, archives, toolchains and task data are excluded from Git.
 
+## New conversations
+
+Click a project in the sidebar to open a new conversation with that repository selected and the task input focused. Write the task, choose the installed Agent, and click “开始任务”. A separate conversation name is optional. The top “新会话” button and Command-N reuse the selected project, and switching projects preserves the current task draft. Open an existing conversation from the list to return to its terminal; project selection does not stop its process.
+
+Use “高级设置” for an optional custom name, starting Git ref (default `HEAD`), or executable path. Names default to the first nonempty task line, shortened to 40 characters when needed; the complete task is still sent to the CLI. If the project is not listed, use “添加项目…” to select a local Git repository. Selecting a project only prepares the conversation; the worktree and CLI are created when “开始任务” is clicked.
+
 ## CLI requirements
 
 The UI finds common executable locations; an absolute executable path can also be entered. Sign-in, models and permission handling stay inside the installed CLI. Validated local versions and remaining manual checks are documented in `outputs/README.md`.
@@ -57,7 +64,7 @@ For Claude Code's default home, Fay leaves `CLAUDE_CONFIG_DIR` unset so Claude k
 
 Search stores a local index in Fay's SQLite database. It streams native transcripts and indexes user/assistant text, excluding tool output, reasoning, injected Codex instructions and child-agent messages. The index refreshes after import, when a task completes, when search opens, or when “更新正文” is clicked; unchanged imported files are skipped. Missing native files leave the last saved index available, and their names/descriptions remain searchable. Original histories and global CLI configuration are not rewritten. Native transcript formats depend on CLI versions. Search data stays on this computer.
 
-The terminal keeps Alacritty's grid and selection engine. Drag to select text, then press Command-C to copy only the selection; with no selection, the clipboard is unchanged. The “复制输出” button copies the visible screen. Option-click opens HTTP(S) URLs, including OSC 8 hyperlinks and URLs spanning soft-wrapped lines, in the default browser. Ordinary clicks select text without opening a link. Command-V pastes into the CLI. Shift-Enter sends the terminal multiline key sequence. Terminal mouse reporting and an IDE language server are not implemented. IME input uses GPUI's native text input handler; full input-method acceptance remains a manual check.
+Agent and shell terminals use the active app theme for their background, default text, cursor, selection and base ANSI palette. The same palette answers OSC 4/10/11 color queries and is passed before the CLI starts; theme changes update existing terminals without restarting the process. Explicit RGB colors and the extended xterm palette remain terminal content. The terminal keeps Alacritty's grid and selection engine. Drag to select text, double-click to select a word, or triple-click to select a logical line (including soft wraps). Shift-click extends the current selection, and Command-A selects the active buffer including available scrollback. Command-C copies only the selection; with no selection, the clipboard is unchanged. The context menu provides Copy, Paste and Select All. Selection, ANSI and cursor backgrounds follow terminal cell coordinates rather than glyph advances, keeping mixed-width text backgrounds continuous. The “复制输出” button copies the visible screen. Option-click opens HTTP(S) URLs, including OSC 8 hyperlinks and URLs spanning soft-wrapped lines, in the default browser. Ordinary clicks select text without opening a link. Command-V pastes into the CLI. Shift-Enter sends the terminal multiline key sequence. Trackpad scrolling accumulates pixel movement into terminal rows. Wheel events scroll local history, use the CLI's mouse protocol when enabled, or send cursor keys when alternate-screen scrolling is enabled. Shift bypasses CLI wheel reporting to browse available local history. Clicks and drags stay local for text selection. An IDE language server is not implemented. IME input uses GPUI's native text input handler; full input-method acceptance remains a manual check.
 
 ## Archive and completion
 
