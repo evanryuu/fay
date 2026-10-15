@@ -57,7 +57,7 @@ For Claude Code's default home, Fay leaves `CLAUDE_CONFIG_DIR` unset so Claude k
 
 Search stores a local index in Fay's SQLite database. It streams native transcripts and indexes user/assistant text, excluding tool output, reasoning, injected Codex instructions and child-agent messages. The index refreshes after import, when a task completes, when search opens, or when “更新正文” is clicked; unchanged imported files are skipped. Missing native files leave the last saved index available, and their names/descriptions remain searchable. Original histories and global CLI configuration are not rewritten. Native transcript formats depend on CLI versions. Search data stays on this computer.
 
-This first build has a simple terminal renderer and editor: no terminal mouse selection, no terminal mouse reporting, and no IDE language server. Command-C copies the visible terminal screen. Command-V pastes into the CLI. Shift-Enter sends the terminal multiline key sequence. IME input uses GPUI's native text input handler; full input-method acceptance remains a manual check.
+The terminal keeps Alacritty's grid and selection engine. Drag to select text, then press Command-C to copy only the selection; with no selection, the clipboard is unchanged. The “复制输出” button copies the visible screen. Option-click opens HTTP(S) URLs, including OSC 8 hyperlinks and URLs spanning soft-wrapped lines, in the default browser. Ordinary clicks select text without opening a link. Command-V pastes into the CLI. Shift-Enter sends the terminal multiline key sequence. Terminal mouse reporting and an IDE language server are not implemented. IME input uses GPUI's native text input handler; full input-method acceptance remains a manual check.
 
 ## Archive and completion
 
