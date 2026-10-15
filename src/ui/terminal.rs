@@ -1,8 +1,8 @@
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
-use fay::terminal::{DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, ScreenLine, Terminal};
+use fay::terminal::{DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, ScreenLine, ScreenSpan, Terminal};
 use gpui_kit::component::{button::*, *};
 use gpui_kit::{prelude::FluentBuilder, *};
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 pub struct Submitted;
 pub struct TerminalView {
@@ -13,6 +13,10 @@ pub struct TerminalView {
     composition: String,
     selection: Range<usize>,
     cell: gpui_kit::Size<Pixels>,
+    viewport: Rc<Cell<Bounds<Pixels>>>,
+    selecting: bool,
+    pressed_link: Option<(String, Point<Pixels>)>,
+    link_hovered: bool,
 }
 impl EventEmitter<Submitted> for TerminalView {}
 impl TerminalView {
@@ -42,6 +46,10 @@ impl TerminalView {
             composition: String::new(),
             selection: 0..0,
             cell: size(px(8.), px(18.)),
+            viewport: Rc::new(Cell::new(Bounds::default())),
+            selecting: false,
+            pressed_link: None,
+            link_hovered: false,
         }
     }
     pub fn terminal(&self) -> Arc<Terminal> {
@@ -63,9 +71,13 @@ impl TerminalView {
                         self.error = self.terminal.paste(&text).err().map(|e| e.to_string());
                     }
                 }
-                "c" => cx.write_to_clipboard(ClipboardItem::new_string(
-                    self.terminal.screen().join("\n"),
-                )),
+                "c" => {
+                    if let Some(text) = self.terminal.selection_text()
+                        && !text.is_empty()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
                 _ => return,
             }
         } else {
@@ -147,6 +159,98 @@ impl TerminalView {
         cx.stop_propagation();
         cx.notify();
     }
+
+    fn refresh_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some((row, col, right)) = grid_position(self.viewport.get(), self.cell, position) {
+            self.terminal.update_selection(row, col, right);
+            self.rows = self.terminal.styled_screen();
+            cx.notify();
+        }
+    }
+
+    fn hover_link(&mut self, position: Point<Pixels>, alt: bool, cx: &mut Context<Self>) {
+        let hovered = alt
+            && self.viewport.get().contains(&position)
+            && grid_position(self.viewport.get(), self.cell, position)
+                .and_then(|(row, col, _)| self.terminal.link_at(row, col))
+                .is_some();
+        if self.link_hovered != hovered {
+            self.link_hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        self.pressed_link = None;
+        self.selecting = false;
+        if let Some((row, col, right)) =
+            grid_position(self.viewport.get(), self.cell, event.position)
+        {
+            if event.modifiers.alt
+                && let Some(url) = self.terminal.link_at(row, col)
+            {
+                self.terminal.clear_selection();
+                self.rows = self.terminal.styled_screen();
+                self.pressed_link = Some((url, event.position));
+            } else {
+                self.terminal.start_selection(row, col, right);
+                self.selecting = true;
+                self.rows = self.terminal.styled_screen();
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting && event.dragging() {
+            self.refresh_selection(event.position, cx);
+        }
+        self.hover_link(event.position, event.modifiers.alt, cx);
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, outside: bool, cx: &mut Context<Self>) {
+        if self.selecting {
+            self.refresh_selection(event.position, cx);
+        }
+        self.selecting = false;
+        if let Some((url, origin)) = self.pressed_link.take()
+            && !outside
+            && event.modifiers.alt
+            && (event.position.x - origin.x).abs() <= px(3.)
+            && (event.position.y - origin.y).abs() <= px(3.)
+            && grid_position(self.viewport.get(), self.cell, event.position)
+                .and_then(|(row, col, _)| self.terminal.link_at(row, col))
+                .as_deref()
+                == Some(url.as_str())
+        {
+            cx.open_url(&url);
+        }
+    }
+}
+
+/// Map the measured, padded viewport to terminal cells, keeping drag endpoints
+/// inside the visible grid even when the pointer is released outside the pane.
+fn grid_position(
+    bounds: Bounds<Pixels>,
+    cell: gpui_kit::Size<Pixels>,
+    position: Point<Pixels>,
+) -> Option<(usize, usize, bool)> {
+    let width = f32::from(cell.width);
+    let height = f32::from(cell.height);
+    let columns = (f32::from(bounds.size.width) / width).floor();
+    let rows = (f32::from(bounds.size.height) / height).floor();
+    if width <= 0. || height <= 0. || columns < 1. || rows < 1. {
+        return None;
+    }
+    let x = (f32::from(position.x - bounds.origin.x) / width).max(0.);
+    let y = (f32::from(position.y - bounds.origin.y) / height).max(0.);
+    Some((
+        y.floor().min(rows - 1.) as usize,
+        x.floor().min(columns - 1.) as usize,
+        x >= columns || x.fract() >= 0.5,
+    ))
 }
 impl EntityInputHandler for TerminalView {
     fn text_for_range(
@@ -250,6 +354,8 @@ impl Render for TerminalView {
         let terminal = self.terminal.clone();
         let focus = self.focus.clone();
         let input = cx.entity();
+        let viewport = self.viewport.clone();
+        let selection_color = cx.theme().selection;
         let (row, col) = self.terminal.cursor();
         v_flex()
             .size_full()
@@ -272,7 +378,15 @@ impl Render for TerminalView {
                                 "终端 · 原生 CLI"
                             }),
                     )
-                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child("拖动选中 · ⌘C 复制 · Option 点击链接"),
+                    )
                     .child(
                         Button::new("terminal-interrupt")
                             .ghost()
@@ -320,14 +434,41 @@ impl Render for TerminalView {
                     .child(
                         // One padded viewport owns text, PTY sizing and IME coordinates.
                         div()
+                            .id("terminal-content")
                             .relative()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
+                            .aria_label("终端输出，拖动选中文字，Option 点击打开链接")
+                            .cursor(if self.link_hovered {
+                                CursorStyle::PointingHand
+                            } else {
+                                CursorStyle::IBeam
+                            })
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                            .on_mouse_move(cx.listener(Self::mouse_move))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, event, _, cx| this.mouse_up(event, false, cx)),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, event, _, cx| this.mouse_up(event, true, cx)),
+                            )
+                            .on_modifiers_changed(cx.listener(
+                                |this, event: &ModifiersChangedEvent, window, cx| {
+                                    this.hover_link(
+                                        window.mouse_position(),
+                                        event.modifiers.alt,
+                                        cx,
+                                    );
+                                },
+                            ))
                             .child(
                                 canvas(
                                     move |bounds, _, _| {
+                                        viewport.set(bounds);
                                         let _ = terminal.resize(
                                             (f32::from(bounds.size.height) / f32::from(cell.height))
                                                 .floor()
@@ -355,36 +496,60 @@ impl Render for TerminalView {
                                     .text_size(font_size)
                                     .children(self.rows.iter().map(|line| {
                                         div()
+                                            .relative()
+                                            .w_full()
                                             .h(cell.height)
                                             .line_height(cell.height)
                                             .whitespace_nowrap()
-                                            .child(
-                                                StyledText::new(line.text.clone()).with_highlights(
-                                                    line.spans.iter().map(|span| {
-                                                        let mut foreground =
-                                                            terminal_color(span.foreground);
-                                                        let mut background =
-                                                            terminal_color(span.background);
-                                                        if span.inverse {
-                                                            std::mem::swap(
-                                                                &mut foreground,
-                                                                &mut background,
-                                                            );
-                                                        }
-                                                        (
-                                                            span.range.clone(),
-                                                            HighlightStyle {
-                                                                color: Some(foreground),
-                                                                background_color: Some(background),
-                                                                font_weight: span
-                                                                    .bold
-                                                                    .then_some(FontWeight::BOLD),
-                                                                ..Default::default()
-                                                            },
+                                            .children(grid_runs(&line.spans).into_iter().map(
+                                                |spans| {
+                                                    let first = &spans[0];
+                                                    let last = &spans[spans.len() - 1];
+                                                    let start = first.range.start;
+                                                    let wide = first.width > 1;
+                                                    div()
+                                                        .absolute()
+                                                        .left(cell.width * first.column as f32)
+                                                        .top_0()
+                                                        .w(cell.width
+                                                            * (last.column + last.width
+                                                                - first.column)
+                                                                as f32)
+                                                        .h(cell.height)
+                                                        .when(wide, |el| {
+                                                            el.text_center().bg(terminal_style(
+                                                                first,
+                                                                selection_color,
+                                                            )
+                                                            .background_color
+                                                            .unwrap())
+                                                        })
+                                                        .child(
+                                                            StyledText::new(
+                                                                line.text[start..last.range.end]
+                                                                    .to_owned(),
+                                                            )
+                                                            .with_highlights(spans.iter().map(
+                                                                |span| {
+                                                                    let mut style = terminal_style(
+                                                                        span,
+                                                                        selection_color,
+                                                                    );
+                                                                    if wide {
+                                                                        style.background_color =
+                                                                            None;
+                                                                    }
+                                                                    (
+                                                                        span.range.start - start
+                                                                            ..span.range.end
+                                                                                - start,
+                                                                        style,
+                                                                    )
+                                                                },
+                                                            )),
                                                         )
-                                                    }),
-                                                ),
-                                            )
+                                                },
+                                            ))
                                     })),
                             )
                             .when(!self.composition.is_empty(), |el| {
@@ -404,6 +569,43 @@ impl Render for TerminalView {
             .when_some(self.error.clone(), |el, error| {
                 el.child(div().text_xs().text_color(cx.theme().danger).child(error))
             })
+    }
+}
+
+// ASCII stays in runs; wide glyphs get their own two-column box. Font fallback
+// advances do not necessarily equal Alacritty's cell width on macOS.
+fn grid_runs(spans: &[ScreenSpan]) -> Vec<&[ScreenSpan]> {
+    if spans.is_empty() {
+        return vec![];
+    }
+    let mut runs = vec![];
+    let mut start = 0;
+    for index in 1..spans.len() {
+        let previous = &spans[index - 1];
+        let current = &spans[index];
+        if previous.width != 1 || current.width != 1 || current.column != previous.column + 1 {
+            runs.push(&spans[start..index]);
+            start = index;
+        }
+    }
+    runs.push(&spans[start..]);
+    runs
+}
+
+fn terminal_style(span: &ScreenSpan, selection_color: Hsla) -> HighlightStyle {
+    let mut foreground = terminal_color(span.foreground);
+    let mut background = terminal_color(span.background);
+    if span.inverse {
+        std::mem::swap(&mut foreground, &mut background);
+    }
+    if span.selected {
+        background = selection_color;
+    }
+    HighlightStyle {
+        color: Some(foreground),
+        background_color: Some(background),
+        font_weight: span.bold.then_some(FontWeight::BOLD),
+        ..Default::default()
     }
 }
 
@@ -439,4 +641,36 @@ fn ansi_color(index: usize) -> Hsla {
         return rgb(c << 16 | c << 8 | c).into();
     }
     rgb(DEFAULT_FOREGROUND).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grid_position;
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn pointer_coordinates_follow_the_padded_viewport_and_cell_edges() {
+        let bounds = Bounds::new(point(px(116.), px(212.)), size(px(800.), px(360.)));
+        let cell = size(px(8.), px(18.));
+        assert_eq!(
+            grid_position(bounds, cell, point(px(116.), px(212.))),
+            Some((0, 0, false))
+        );
+        assert_eq!(
+            grid_position(bounds, cell, point(px(128.), px(230.))),
+            Some((1, 1, true))
+        );
+        assert_eq!(
+            grid_position(bounds, cell, point(px(1000.), px(800.))),
+            Some((19, 99, true))
+        );
+        assert_eq!(
+            grid_position(bounds, cell, point(px(0.), px(0.))),
+            Some((0, 0, false))
+        );
+        assert_eq!(
+            grid_position(Bounds::default(), cell, point(px(0.), px(0.))),
+            None
+        );
+    }
 }

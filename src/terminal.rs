@@ -1,6 +1,8 @@
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
     term::{Config, Term, TermMode, cell::Flags},
     vte::ansi::{Color, CursorShape, Processor, Rgb},
 };
@@ -25,10 +27,13 @@ pub const DEFAULT_BACKGROUND: u32 = 0x18181b;
 #[non_exhaustive]
 pub struct ScreenSpan {
     pub range: std::ops::Range<usize>,
+    pub column: usize,
+    pub width: usize,
     pub foreground: Color,
     pub background: Color,
     pub bold: bool,
     pub inverse: bool,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -220,7 +225,11 @@ impl Terminal {
             .contains(TermMode::APP_CURSOR)
     }
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
-        self.term.lock().unwrap().scroll_display(Scroll::Bottom);
+        let mut term = self.term.lock().unwrap();
+        term.selection = None;
+        term.scroll_display(Scroll::Bottom);
+        drop(term);
+        self.dirty.store(true, Ordering::Release);
         self.writer.send(bytes.to_vec()).context("终端已关闭")
     }
     pub fn paste(&self, text: &str) -> Result<()> {
@@ -278,6 +287,97 @@ impl Terminal {
             .map(|line| line.text)
             .collect()
     }
+    /// Start a selection using a cell and half-cell in the current visible viewport.
+    pub fn start_selection(&self, row: usize, col: usize, right_half: bool) {
+        let mut term = self.term.lock().unwrap();
+        let point = viewport_point(&term, row, col);
+        term.selection = Some(Selection::new(
+            SelectionType::Simple,
+            point,
+            if right_half { Side::Right } else { Side::Left },
+        ));
+        self.dirty.store(true, Ordering::Release);
+    }
+    pub fn update_selection(&self, row: usize, col: usize, right_half: bool) {
+        let mut term = self.term.lock().unwrap();
+        let point = viewport_point(&term, row, col);
+        if let Some(selection) = term.selection.as_mut() {
+            selection.update(point, if right_half { Side::Right } else { Side::Left });
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+    pub fn clear_selection(&self) {
+        if self.term.lock().unwrap().selection.take().is_some() {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.lock().unwrap().selection_to_string()
+    }
+    /// Return an HTTP(S) link under a visible cell, without opening it.
+    pub fn link_at(&self, row: usize, col: usize) -> Option<String> {
+        let term = self.term.lock().unwrap();
+        if row >= term.screen_lines() || col >= term.columns() {
+            return None;
+        }
+        let mut point = viewport_point(&term, row, col);
+        let grid = term.grid();
+        if grid[point].flags.contains(Flags::WIDE_CHAR_SPACER) && point.column.0 > 0 {
+            point.column -= 1;
+        }
+        let cell = &grid[point];
+        if cell.flags.contains(Flags::HIDDEN) {
+            return None;
+        }
+        if let Some(link) = cell.hyperlink() {
+            return http_link(link.uri()).then(|| link.uri().to_owned());
+        }
+
+        // A URL may span soft-wrapped rows. Keep byte offsets tied to grid cells so
+        // wide characters before a URL do not shift the clickable area.
+        let mut first = point.line;
+        while first > term.topmost_line()
+            && grid[first - 1i32][term.last_column()]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            first -= 1;
+        }
+        let mut last = point.line;
+        while last < term.bottommost_line()
+            && grid[last][term.last_column()]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            last += 1;
+        }
+        let mut text = String::new();
+        let mut hit = None;
+        for line in first.0..=last.0 {
+            for column in 0..term.columns() {
+                let current = Point::new(Line(line), Column(column));
+                let cell = &grid[current];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                if current == point {
+                    hit = Some(text.len());
+                }
+                text.push(if cell.flags.contains(Flags::HIDDEN) {
+                    ' '
+                } else {
+                    cell.c
+                });
+                if let Some(chars) = cell.zerowidth() {
+                    text.extend(chars);
+                }
+            }
+        }
+        plain_link_at(&text, hit?)
+    }
     pub fn styled_screen(&self) -> Vec<ScreenLine> {
         let term = self.term.lock().unwrap();
         let content = term.renderable_content();
@@ -286,7 +386,10 @@ impl Terminal {
             let row = cell.point.line.0 + content.display_offset as i32;
             if row >= 0
                 && (row as usize) < rows.len()
-                && !cell.cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                && !cell
+                    .cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
             {
                 let line = &mut rows[row as usize];
                 let start = line.text.len();
@@ -302,15 +405,122 @@ impl Terminal {
                     && content.cursor.point == cell.point;
                 line.spans.push(ScreenSpan {
                     range: start..line.text.len(),
+                    column: cell.point.column.0,
+                    width: if cell.cell.flags.contains(Flags::WIDE_CHAR) {
+                        2
+                    } else {
+                        1
+                    },
                     foreground: cell.cell.fg,
                     background: cell.cell.bg,
                     bold: cell.cell.flags.contains(Flags::BOLD),
                     inverse: cell.cell.flags.contains(Flags::INVERSE) ^ cursor,
+                    selected: content.selection.is_some_and(|selection| {
+                        selection.contains_cell(&cell, content.cursor.point, content.cursor.shape)
+                    }),
                 });
             }
         }
         rows
     }
+}
+
+fn viewport_point(term: &Term<Listener>, row: usize, col: usize) -> Point {
+    Point::new(
+        Line(row.min(term.screen_lines() - 1) as i32 - term.grid().display_offset() as i32),
+        Column(col.min(term.columns() - 1)),
+    )
+}
+
+fn http_link(uri: &str) -> bool {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !uri
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        && !rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .is_empty()
+}
+
+fn plain_link_at(text: &str, hit: usize) -> Option<String> {
+    for (start, _) in text.char_indices() {
+        let tail = &text[start..];
+        if !tail
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            && !tail
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
+            continue;
+        }
+        // Do not treat the HTTP portion of another scheme as a separate link.
+        if text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-'))
+        {
+            continue;
+        }
+        let end = tail
+            .char_indices()
+            .find(|(_, c)| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '<' | '>'
+                            | '"'
+                            | '\''
+                            | '`'
+                            | '\\'
+                            | '，'
+                            | '。'
+                            | '；'
+                            | '！'
+                            | '？'
+                            | '、'
+                            | '“'
+                            | '”'
+                            | '‘'
+                            | '’'
+                            | '〈'
+                            | '〉'
+                            | '《'
+                            | '》'
+                            | '「'
+                            | '」'
+                            | '『'
+                            | '』'
+                    )
+            })
+            .map_or(tail.len(), |(offset, _)| offset);
+        let mut link = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        while let Some(last) = link.chars().next_back() {
+            let opening = match last {
+                ')' => '(',
+                ']' => '[',
+                '}' => '{',
+                _ => break,
+            };
+            if link.chars().filter(|c| *c == last).count()
+                <= link.chars().filter(|c| *c == opening).count()
+            {
+                break;
+            }
+            link = link[..link.len() - last.len_utf8()]
+                .trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        }
+        if (start..start + link.len()).contains(&hit) && http_link(link) {
+            return Some(link.to_owned());
+        }
+    }
+    None
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
@@ -321,6 +531,188 @@ impl Drop for Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen_fixture(rows: u16, cols: u16, text: &str) -> Terminal {
+        let terminal = Terminal::spawn(CommandBuilder::new("/usr/bin/true")).unwrap();
+        terminal.shutdown();
+        while !terminal.closed() {
+            thread::yield_now();
+        }
+        terminal.resize(rows, cols).unwrap();
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *terminal.term.lock().unwrap(), text.as_bytes());
+        terminal
+    }
+
+    #[test]
+    fn selection_copies_only_dragged_text_in_both_directions() {
+        let terminal = screen_fixture(4, 40, "before selected after");
+        terminal.start_selection(0, 7, false);
+        assert_eq!(
+            terminal.selection_text(),
+            None,
+            "click alone has no selection"
+        );
+        terminal.update_selection(0, 14, true);
+        assert_eq!(terminal.selection_text().as_deref(), Some("selected"));
+        let line = &terminal.styled_screen()[0];
+        let selected: String = line
+            .spans
+            .iter()
+            .filter(|span| span.selected)
+            .map(|span| &line.text[span.range.clone()])
+            .collect();
+        assert_eq!(selected, "selected");
+        terminal.start_selection(0, 14, true);
+        terminal.update_selection(0, 7, false);
+        assert_eq!(terminal.selection_text().as_deref(), Some("selected"));
+        terminal.clear_selection();
+        assert_eq!(terminal.selection_text(), None);
+    }
+
+    #[test]
+    fn selection_preserves_hard_newlines_but_joins_soft_wraps() {
+        let terminal = screen_fixture(4, 10, "abcdefghijklm\r\nnext line");
+        terminal.start_selection(0, 7, false);
+        terminal.update_selection(2, 3, true);
+        assert_eq!(terminal.selection_text().as_deref(), Some("hijklm\nnext"));
+    }
+
+    #[test]
+    fn selection_and_links_use_scrolled_viewport_coordinates() {
+        let terminal = screen_fixture(
+            3,
+            40,
+            "old https://example.com/first\r\nsecond\r\nthird\r\nfourth",
+        );
+        terminal.scroll(1);
+        terminal.start_selection(0, 4, false);
+        terminal.update_selection(0, 28, true);
+        assert_eq!(
+            terminal.selection_text().as_deref(),
+            Some("https://example.com/first")
+        );
+        assert_eq!(
+            terminal.link_at(0, 12).as_deref(),
+            Some("https://example.com/first")
+        );
+        assert_eq!(terminal.link_at(1, 12), None);
+    }
+
+    #[test]
+    fn selection_keeps_chinese_emoji_and_combining_characters_intact() {
+        let terminal = screen_fixture(4, 40, "A中文🙂e\u{301}Z");
+        terminal.start_selection(0, 2, false);
+        terminal.update_selection(0, 7, true);
+        assert_eq!(terminal.selection_text().as_deref(), Some("中文🙂e\u{301}"));
+        let line = &terminal.styled_screen()[0];
+        assert_eq!(
+            line.spans
+                .iter()
+                .take(6)
+                .map(|span| (&line.text[span.range.clone()], span.column, span.width))
+                .collect::<Vec<_>>(),
+            vec![
+                ("A", 0, 1),
+                ("中", 1, 2),
+                ("文", 3, 2),
+                ("🙂", 5, 2),
+                ("e\u{301}", 7, 1),
+                ("Z", 8, 1),
+            ]
+        );
+        let selected: String = line
+            .spans
+            .iter()
+            .filter(|span| span.selected)
+            .map(|span| &line.text[span.range.clone()])
+            .collect();
+        assert_eq!(selected, "中文🙂e\u{301}");
+    }
+
+    #[test]
+    fn typing_and_paste_clear_selection_and_request_redraw() {
+        let terminal = screen_fixture(4, 40, "selection");
+        terminal.changed();
+        terminal.start_selection(0, 0, false);
+        assert!(terminal.changed());
+        terminal.update_selection(0, 8, true);
+        assert!(terminal.changed());
+        let _ = terminal.write(b"a");
+        assert_eq!(terminal.selection_text(), None);
+        assert!(terminal.changed());
+        terminal.start_selection(0, 0, false);
+        terminal.update_selection(0, 8, true);
+        let _ = terminal.paste("text");
+        assert_eq!(terminal.selection_text(), None);
+    }
+
+    #[test]
+    fn plain_links_are_hit_tested_and_trim_sentence_punctuation() {
+        let terminal = screen_fixture(
+            5,
+            100,
+            "MR: https://example.com/mr/3327。 next\r\n(https://example.com/a_(b)).",
+        );
+        assert_eq!(
+            terminal.link_at(0, 12).as_deref(),
+            Some("https://example.com/mr/3327")
+        );
+        assert_eq!(terminal.link_at(0, 0), None);
+        assert_eq!(
+            terminal.link_at(0, 31),
+            None,
+            "punctuation is not clickable"
+        );
+        assert_eq!(
+            terminal.link_at(1, 15).as_deref(),
+            Some("https://example.com/a_(b)")
+        );
+    }
+
+    #[test]
+    fn plain_links_join_soft_wraps_and_keep_wide_prefix_offsets() {
+        let terminal = screen_fixture(5, 20, "中文 https://example.com/long/path");
+        assert_eq!(
+            terminal.link_at(0, 10).as_deref(),
+            Some("https://example.com/long/path")
+        );
+        assert_eq!(
+            terminal.link_at(1, 4).as_deref(),
+            Some("https://example.com/long/path")
+        );
+        assert_eq!(terminal.link_at(0, 1), None);
+        assert_eq!(terminal.link_at(4, 19), None);
+    }
+
+    #[test]
+    fn osc8_links_accept_http_and_https_and_reject_other_schemes() {
+        let terminal = screen_fixture(
+            5,
+            80,
+            "\x1b]8;;https://example.com/target\x1b\\中文 link\x1b]8;;\x1b\\\r\n\x1b]8;;file:///tmp/a\x1b\\https://example.com/display\x1b]8;;\x1b\\\r\nmailto:a@example.com ftp://example.com javascript:alert(1)\r\n\x1b]8;;http://localhost:8080/test\x1b\\local\x1b]8;;\x1b\\ HTTP://example.com/plain",
+        );
+        assert_eq!(
+            terminal.link_at(0, 1).as_deref(),
+            Some("https://example.com/target")
+        );
+        assert_eq!(
+            terminal.link_at(0, 6).as_deref(),
+            Some("https://example.com/target")
+        );
+        assert_eq!(terminal.link_at(1, 10), None);
+        assert_eq!(terminal.link_at(2, 25), None);
+        assert_eq!(
+            terminal.link_at(3, 1).as_deref(),
+            Some("http://localhost:8080/test")
+        );
+        assert_eq!(
+            terminal.link_at(3, 15).as_deref(),
+            Some("HTTP://example.com/plain")
+        );
+        assert_eq!(terminal.link_at(100, 100), None);
+    }
+
     #[test]
     fn pty_uses_worktree_and_accepts_unicode_and_resize() {
         let dir = tempfile::tempdir().unwrap();
