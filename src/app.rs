@@ -1,7 +1,10 @@
 use crate::{
-    CloseSearch, NewTask, Quit, SaveFile, SearchConversations,
+    CloseConversationTab, CloseSearch, NewTask, NextConversationTab, PreviousConversationTab, Quit,
+    SaveFile, SearchConversations,
+    notifications::{self, Ticket},
     ui::{
         brand::{self, PuppyIllustration},
+        conversation_tabs::ConversationTabs,
         terminal::TerminalView,
     },
 };
@@ -24,7 +27,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
@@ -60,6 +63,10 @@ pub struct Workspace {
     events: async_channel::Sender<Envelope>,
     tasks: Vec<TaskView>,
     selected: Option<String>,
+    tabs: ConversationTabs,
+    tab_scroll: ScrollHandle,
+    worktree_filter: Option<PathBuf>,
+    expanded_projects: BTreeSet<PathBuf>,
     show_form: bool,
     new_options_open: bool,
     inbox: bool,
@@ -86,6 +93,7 @@ pub struct Workspace {
     focus: FocusHandle,
     puppy: Entity<PuppyIllustration>,
     _subscriptions: Vec<Subscription>,
+    notification_retries: Vec<Ticket>,
 }
 
 impl Workspace {
@@ -156,6 +164,10 @@ impl Workspace {
             events,
             tasks: vec![],
             selected: None,
+            tabs: ConversationTabs::default(),
+            tab_scroll: ScrollHandle::new(),
+            worktree_filter: None,
+            expanded_projects: BTreeSet::new(),
             show_form: false,
             new_options_open: false,
             inbox: false,
@@ -195,10 +207,19 @@ impl Workspace {
             focus: cx.focus_handle(),
             puppy: cx.new(PuppyIllustration::new),
             _subscriptions: vec![],
+            notification_retries: vec![],
         };
         for task in tasks {
             this.add_view(task, window, cx);
         }
+        this._subscriptions
+            .push(cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    for ticket in std::mem::take(&mut this.notification_retries) {
+                        this.send_completion_notice(ticket, cx);
+                    }
+                }
+            }));
         this._subscriptions.push(cx.subscribe_in(
             &this.search_query,
             window,
@@ -221,6 +242,181 @@ impl Workspace {
         self.selected
             .as_ref()
             .and_then(|id| self.tasks.iter().position(|v| v.task.id() == id))
+    }
+
+    fn ordered_tasks(&self) -> Vec<usize> {
+        let mut indices: Vec<_> = (0..self.tasks.len()).collect();
+        indices.sort_by_key(|ix| std::cmp::Reverse(self.tasks[*ix].task.last_activity_ms()));
+        indices
+    }
+
+    fn switch_worktree(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.tabs.switch(
+            &path,
+            self.ordered_tasks()
+                .into_iter()
+                .map(|ix| &self.tasks[ix].task),
+            self.archived,
+        );
+        self.worktree_filter = Some(path);
+        if let Some(id) = selected {
+            self.open_conversation(id, window, cx);
+        } else {
+            self.selected = None;
+            self.show_form = false;
+            self.searching = false;
+            self.inbox = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.tabs.close(id);
+        if self.selected.as_deref() == Some(id) {
+            if self.show_form || self.searching || self.inbox {
+                self.selected = next;
+                cx.notify();
+                return;
+            }
+            if let Some(next) = next {
+                // Closing a tab never launches a CLI in an automatically selected neighbour.
+                let show_form = self.show_form;
+                let searching = self.searching;
+                let inbox = self.inbox;
+                self.select(next, window, cx);
+                self.show_form = show_form;
+                self.searching = searching;
+                self.inbox = inbox;
+            } else {
+                self.selected = None;
+                self.focus.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn cycle_tab(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.tabs.adjacent(backwards) {
+            self.open_conversation(id, window, cx);
+        }
+    }
+
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> TitleBar {
+        let visible: Vec<_> = self
+            .tabs
+            .ids()
+            .iter()
+            .filter_map(|id| self.tasks.iter().find(|view| view.task.id() == id))
+            .filter(|view| Some(view.task.checkout()) == self.tabs.current())
+            .collect();
+        let selected = visible
+            .iter()
+            .position(|view| self.selected.as_deref() == Some(view.task.id()));
+        let tab_ids: Vec<_> = visible
+            .iter()
+            .map(|view| view.task.id().to_owned())
+            .collect();
+        let group_label = self.tabs.current().map(|path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        });
+        let tabs = tab::TabBar::new(SharedString::from(format!(
+            "conversation-tabs-{}",
+            self.tabs.current().unwrap_or(Path::new("")).display()
+        )))
+        .small()
+        .flex_1()
+        .min_w_0()
+        .menu(true)
+        .max_width(cx.theme().font_size * 16.)
+        .track_scroll(&self.tab_scroll)
+        .on_click(cx.listener(move |this, index: &usize, window, cx| {
+            if let Some(id) = tab_ids.get(*index) {
+                this.open_conversation(id.clone(), window, cx);
+            }
+        }))
+        .when(!self.show_form && !self.searching && !self.inbox, |bar| {
+            bar.when_some(selected, |bar, index| bar.selected_index(index))
+        })
+        .children(visible.iter().map(|view| {
+            let id = view.task.id().to_owned();
+            let close_id = id.clone();
+            let name = view.task.title().to_owned();
+            tab::Tab::new()
+                .label(name.clone())
+                .aria_label(format!(
+                    "会话标签：{name}，{}{}",
+                    view.task.status().label(),
+                    if view.task.is_unread() {
+                        "，未读"
+                    } else {
+                        ""
+                    }
+                ))
+                .prefix(div().flex_shrink_0().when(view.task.is_unread(), |el| {
+                    el.child(div().size_1p5().rounded_full().bg(cx.theme().danger))
+                }))
+                .suffix(
+                    Button::new(SharedString::from(format!("close-tab-{id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .accessibility_label(format!("关闭会话标签：{name}，后台任务继续运行"))
+                        .tooltip("关闭标签 · ⌘W，后台任务继续运行")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(&close_id, window, cx);
+                        })),
+                )
+        }))
+        .suffix(
+            Button::new("new-tab")
+                .ghost()
+                .small()
+                .icon(IconName::Plus)
+                .accessibility_label("新会话标签")
+                .tooltip("在当前项目新建会话 · ⌘N")
+                .on_click(cx.listener(|this, _, window, cx| this.new_conversation(window, cx))),
+        );
+        TitleBar::new()
+            .w_full()
+            .pl_0()
+            .bg(cx.theme().sidebar)
+            .child(
+                h_flex()
+                    .w_72()
+                    .h_full()
+                    .flex_shrink_0()
+                    .pl_20()
+                    .pr_3()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Fay"),
+            )
+            .child(
+                h_flex()
+                    // The SDK title bar's inner flex row does not shrink to its viewport.
+                    // Bound this row so long tab groups retain their scroll/menu controls.
+                    .w((window.viewport_size().width - window.rem_size() * 18.).max(px(0.)))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .h_full()
+                    .when_some(group_label, |el, name| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .max_w(rems(12.))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(name),
+                        )
+                    })
+                    .child(tabs),
+            )
     }
     fn save_task(&self, ix: usize) {
         let _ = self
@@ -278,6 +474,60 @@ impl Workspace {
         });
     }
 
+    fn send_completion_notice(&mut self, ticket: Ticket, cx: &mut Context<Self>) {
+        if !self.tasks.iter().any(|view| ticket.current(&view.task)) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = match notifications::authorize().await {
+                Ok(()) => {
+                    let current = this
+                        .update(cx, |this, _| {
+                            this.tasks.iter().any(|view| ticket.current(&view.task))
+                        })
+                        .unwrap_or(false);
+                    if !current {
+                        return;
+                    }
+                    notifications::submit(&ticket.notice()).await
+                }
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |this, cx| {
+                let task = this
+                    .tasks
+                    .iter()
+                    .find(|view| view.task.id() == ticket.id)
+                    .map(|view| &view.task);
+                if !task.is_some_and(|task| ticket.current(task)) {
+                    // A read/archive racing with submission must not leave a stale notification.
+                    // Never dismiss a newer turn's notification sharing the same conversation tag.
+                    if task.is_some_and(|task| ticket.same_turn(task)) {
+                        cx.dismiss_system_notification(&ticket.notice().tag);
+                    }
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if this
+                            .error
+                            .as_ref()
+                            .is_some_and(|error| error.starts_with("无法发送系统通知："))
+                        {
+                            this.error = None;
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("无法发送系统通知：{error}"));
+                        this.notification_retries.push(ticket);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn receive(&mut self, envelope: Envelope, window: &mut Window, cx: &mut Context<Self>) {
         if envelope.task_id.is_empty() {
             if let Event::Failed(error) = envelope.event {
@@ -299,6 +549,9 @@ impl Workspace {
             Event::Completed | Event::Failed(_) | Event::Exited(_)
         );
         let refresh_preview = refresh || matches!(envelope.event, Event::Waiting);
+        let before = self.tasks[ix].task.status();
+        let running = matches!(envelope.event, Event::Running);
+        let mut completed = false;
         match envelope.event {
             Event::Running => self.tasks[ix].task.transition(Status::Running),
             Event::Waiting => {
@@ -308,16 +561,7 @@ impl Workspace {
             }
             Event::Session(id) => self.tasks[ix].task.set_session(id),
             Event::Completed => {
-                if self.tasks[ix].task.complete() {
-                    let task = &self.tasks[ix].task;
-                    cx.show_system_notification(SystemNotification {
-                        tag: format!("fay-task-{}", task.id()).into(),
-                        title: format!("{} · 已完成", task.title()).into(),
-                        body: format!("{} 已完成本轮任务，点击返回会话。", task.agent().label())
-                            .into(),
-                        actions: vec![],
-                    });
-                }
+                completed = self.tasks[ix].task.complete();
             }
             Event::Failed(error) => {
                 self.tasks[ix].task.transition(Status::Failed);
@@ -335,6 +579,12 @@ impl Workspace {
                     });
                 }
             }
+        }
+        if running || self.tasks[ix].task.status() != before {
+            self.tasks[ix].task.record_activity_now();
+        }
+        if completed {
+            self.send_completion_notice(Ticket::completed(&self.tasks[ix].task), cx);
         }
         self.save_task(ix);
         if refresh {
@@ -425,7 +675,7 @@ impl Workspace {
             let result = smol::unblock(move || -> anyhow::Result<AgentTask> {
                 let path = worktree::create(&repository, &base, task.branch(), &root, task.id())?;
                 task.set_worktree(path);
-                task.set_repository(history::repository_for(task.worktree()));
+                history::resolve_locations(std::slice::from_mut(&mut task));
                 Ok(task)
             })
             .await;
@@ -433,8 +683,9 @@ impl Workspace {
                 this.creating = false;
                 match result {
                     Ok(task) => {
-                        this.selected = Some(task.id().to_owned());
+                        let id = task.id().to_owned();
                         this.add_view(task, window, cx);
+                        this.select(id, window, cx);
                         this.show_form = false;
                         this.inbox = false;
                         this.archived = false;
@@ -508,6 +759,24 @@ impl Workspace {
     }
 
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(task) = self
+            .tasks
+            .iter()
+            .find(|view| view.task.id() == id)
+            .map(|view| view.task.clone())
+        {
+            self.archived = task.is_archived();
+            self.tabs
+                .open(&task, self.tasks.iter().map(|view| &view.task));
+            self.worktree_filter = Some(task.checkout().to_path_buf());
+            self.project_filter = task.repository().map(Path::to_path_buf);
+            if let Some(project) = &self.project_filter {
+                self.expanded_projects.insert(project.clone());
+            }
+            if let Some(index) = self.tabs.ids().iter().position(|tab| tab == &id) {
+                self.tab_scroll.scroll_to_item(index);
+            }
+        }
         cx.dismiss_system_notification(&format!("fay-task-{id}"));
         self.searching = false;
         self.selected = Some(id);
@@ -533,7 +802,6 @@ impl Workspace {
 
     fn open_conversation(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.inbox = false;
-        self.project_filter = None;
         self.archived = self
             .tasks
             .iter()
@@ -551,6 +819,7 @@ impl Workspace {
     }
 
     fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.worktree_filter = None;
         self.inbox = true;
         self.archived = false;
         self.project_filter = None;
@@ -799,6 +1068,7 @@ impl Workspace {
         }
         self.searching = false;
         self.show_form = true;
+        self.worktree_filter = None;
         self.inbox = false;
         self.archived = false;
         self.error = None;
@@ -821,7 +1091,9 @@ impl Workspace {
             let result = smol::unblock(move || -> anyhow::Result<_> {
                 let discovered = history::discover()?;
                 let added = store.import_conversations(discovered.sessions())?;
-                Ok((store.load()?, added, discovered.skipped()))
+                let mut tasks = store.load()?;
+                history::resolve_locations(&mut tasks);
+                Ok((tasks, added, discovered.skipped()))
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -838,14 +1110,37 @@ impl Workspace {
                                     .tasks
                                     .iter_mut()
                                     .find(|view| view.task.id() == task.id())
+                                && view
+                                    .agent_terminal
+                                    .as_ref()
+                                    .is_none_or(|terminal| terminal.read(cx).terminal().closed())
                             {
                                 view.task.refresh_history_metadata(task);
+                                view.task.sync_history_activity(task);
+                            } else if let Some(view) = this
+                                .tasks
+                                .iter_mut()
+                                .find(|view| view.task.id() == task.id())
+                            {
+                                view.task.sync_history_activity(task);
                             }
                         }
                         let order: BTreeMap<_, _> =
                             tasks.iter().enumerate().map(|(i, t)| (t.id(), i)).collect();
                         this.tasks
                             .sort_by_key(|v| order.get(v.task.id()).copied().unwrap_or(usize::MAX));
+                        if !this.show_form
+                            && !this.searching
+                            && !this.inbox
+                            && let Some(task) = this.index().map(|ix| this.tasks[ix].task.clone())
+                        {
+                            this.tabs
+                                .open(&task, this.tasks.iter().map(|view| &view.task));
+                            if this.worktree_filter.is_some() {
+                                this.worktree_filter = Some(task.checkout().to_path_buf());
+                            }
+                            this.project_filter = task.repository().map(PathBuf::from);
+                        }
                         this.history_status = Some(if skipped == 0 {
                             format!("本机会话已同步 · 新增 {added} 个")
                         } else {
@@ -1676,31 +1971,39 @@ impl Workspace {
             .filter(|v| v.task.needs_attention())
             .count();
         let unread = self.tasks.iter().filter(|v| v.task.is_unread()).count();
-        let mut projects = BTreeMap::<PathBuf, usize>::new();
-        for view in &self.tasks {
-            if let Some(repository) = view.task.repository() {
-                let count = projects.entry(repository.to_path_buf()).or_default();
-                if view.task.is_archived() == self.archived {
-                    *count += 1;
+        let ordered = self.ordered_tasks();
+        let mut projects = Vec::new();
+        let mut project_counts = BTreeMap::<PathBuf, usize>::new();
+        for ix in &ordered {
+            let task = &self.tasks[*ix].task;
+            if task.is_archived() == self.archived
+                && let Some(repository) = task.repository()
+            {
+                if !project_counts.contains_key(repository) {
+                    projects.push(repository.to_path_buf());
                 }
+                *project_counts.entry(repository.to_path_buf()).or_default() += 1;
             }
         }
-        let visible: Vec<_> = self
-            .tasks
+        let visible: Vec<_> = ordered
             .iter()
-            .enumerate()
-            .filter(|(_, view)| {
+            .copied()
+            .filter(|ix| {
+                let view = &self.tasks[*ix];
                 view.task.is_archived() == self.archived
                     && (!self.inbox || view.task.needs_attention())
                     && self
                         .project_filter
                         .as_ref()
                         .is_none_or(|project| view.task.repository() == Some(project.as_path()))
+                    && self
+                        .worktree_filter
+                        .as_ref()
+                        .is_none_or(|path| view.task.checkout() == path)
             })
-            .map(|(ix, _)| ix)
             .collect();
         let empty = visible.is_empty();
-        let scope = self
+        let mut scope = self
             .project_filter
             .as_deref()
             .map(|path| {
@@ -1710,9 +2013,14 @@ impl Workspace {
                     .into_owned()
             })
             .unwrap_or_else(|| "所有项目".into());
+        if let Some(path) = &self.worktree_filter {
+            scope.push_str(" / ");
+            scope.push_str(&checkout_name(path, self.project_filter.as_deref()));
+        }
         let scope_path = self
-            .project_filter
+            .worktree_filter
             .as_ref()
+            .or(self.project_filter.as_ref())
             .map(|path| path.to_string_lossy().into_owned());
         let list_label = if self.inbox {
             "待处理"
@@ -1724,57 +2032,185 @@ impl Workspace {
         let project_rows = v_flex()
             .w_full()
             .id("project-list")
-            .max_h(rems(13.))
+            .max_h(rems(16.))
             .overflow_y_scroll()
             .pl_4()
             .gap_1()
-            .children(projects.iter().map(|(path, count)| {
+            .children(projects.iter().map(|path| {
                 let project = path.clone();
+                let toggle_project = project.clone();
+                let count = project_counts.get(path).copied().unwrap_or(0);
+                let expanded = self.expanded_projects.contains(path);
                 let label = path
                     .file_name()
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy()
                     .into_owned();
-                Button::new(SharedString::from(format!("project-{}", path.display())))
-                    .ghost()
-                    .w_full()
-                    .disabled(self.creating)
-                    .selected(self.project_filter.as_ref() == Some(path))
-                    .accessibility_label(format!("项目 {label}"))
-                    .tooltip(format!(
-                        "{}\n{count} 个{}会话 · 点击新建会话",
-                        path.display(),
-                        if self.archived {
-                            "已归档"
-                        } else {
-                            "未归档"
-                        }
-                    ))
+                let mut seen = BTreeSet::new();
+                let checkouts: Vec<_> = ordered
+                    .iter()
+                    .copied()
+                    .filter(|ix| {
+                        let task = &self.tasks[*ix].task;
+                        task.repository() == Some(path.as_path())
+                            && task.is_archived() == self.archived
+                            && seen.insert(task.checkout().to_path_buf())
+                    })
+                    .collect();
+                let first_checkout = checkouts
+                    .first()
+                    .map(|ix| self.tasks[*ix].task.checkout().to_path_buf());
+                let project_button =
+                    Button::new(SharedString::from(format!("project-{}", path.display())))
+                        .ghost()
+                        .flex_1()
+                        .min_w_0()
+                        .disabled(self.creating)
+                        .selected(self.project_filter.as_ref() == Some(path))
+                        .accessibility_label(format!("项目 {label}"))
+                        .tooltip(format!(
+                            "{}\n{count} 个{}会话 · 点击新建会话",
+                            path.display(),
+                            if self.archived {
+                                "已归档"
+                            } else {
+                                "未归档"
+                            }
+                        ))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::FolderClosed)
+                                        .size_4()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(div().flex_1().min_w_0().text_left().truncate().child(label))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(count.to_string()),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.creating {
+                                return;
+                            }
+                            this.project_filter = Some(project.clone());
+                            this.expanded_projects.insert(project.clone());
+                            if let Some(path) = &first_checkout {
+                                this.tabs.switch(
+                                    path,
+                                    this.tasks.iter().map(|view| &view.task),
+                                    false,
+                                );
+                            }
+                            this.new_conversation(window, cx);
+                        }));
+                gpui_kit::component::collapsible::Collapsible::new()
+                    .open(expanded)
                     .child(
                         h_flex()
                             .w_full()
                             .min_w_0()
-                            .gap_2()
                             .child(
-                                Icon::new(IconName::FolderClosed)
-                                    .size_4()
-                                    .text_color(cx.theme().muted_foreground),
+                                Button::new(SharedString::from(format!(
+                                    "expand-project-{}",
+                                    path.display()
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .accessibility_label(format!(
+                                    "{}项目 {} 的 worktree",
+                                    if expanded { "收起" } else { "展开" },
+                                    path.file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy()
+                                ))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if !this.expanded_projects.remove(&toggle_project) {
+                                            this.expanded_projects.insert(toggle_project.clone());
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                            .child(div().flex_1().min_w_0().text_left().truncate().child(label))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(count.to_string()),
-                            ),
+                            .child(project_button),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.creating {
-                            return;
-                        }
-                        this.project_filter = Some(project.clone());
-                        this.new_conversation(window, cx);
-                    }))
+                    .content(
+                        v_flex()
+                            .pl_6()
+                            .gap_1()
+                            .children(checkouts.into_iter().map(|ix| {
+                                let checkout = self.tasks[ix].task.checkout().to_path_buf();
+                                let name = checkout_name(&checkout, Some(path));
+                                let count = self
+                                    .tasks
+                                    .iter()
+                                    .filter(|view| {
+                                        view.task.checkout() == checkout
+                                            && view.task.is_archived() == self.archived
+                                    })
+                                    .count();
+                                Button::new(SharedString::from(format!(
+                                    "worktree-{}",
+                                    checkout.display()
+                                )))
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .selected(self.worktree_filter.as_ref() == Some(&checkout))
+                                .accessibility_label(format!(
+                                    "Worktree {name}，项目 {}，{count} 个会话",
+                                    path.file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy()
+                                ))
+                                .tooltip(format!(
+                                    "{}\n{count} 个会话 · 点击切换会话标签组",
+                                    checkout.display()
+                                ))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::Folder)
+                                                .size_3p5()
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_left()
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(count.to_string()),
+                                        ),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.switch_worktree(checkout.clone(), window, cx)
+                                    },
+                                ))
+                            })),
+                    )
             }))
             .when(projects.is_empty(), |el| {
                 el.child(
@@ -2004,6 +2440,7 @@ impl Workspace {
                                         ))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.project_filter = None;
+                                            this.worktree_filter = None;
                                             cx.notify();
                                         })),
                                 )
@@ -2165,7 +2602,11 @@ impl Workspace {
                                 .child("名称默认取任务第一行。worktree 不包含原目录未提交的修改。")))))
                     .child(h_flex().justify_end().gap_2()
                         .child(Button::new("cancel-new").ghost().label("取消").disabled(self.creating)
-                            .on_click(cx.listener(|this, _, _, cx| { this.show_form = false; cx.notify(); })))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_form = false;
+                                if let Some(id) = this.selected.clone() { this.select(id, window, cx); }
+                                cx.notify();
+                            })))
                         .child(Button::new("create-task").primary()
                             .label(if self.creating { "正在创建 worktree…" } else { "开始任务" })
                             .disabled(self.creating)
@@ -2466,7 +2907,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content_key = if self.searching {
             "search".to_owned()
         } else if self.show_form {
@@ -2528,7 +2969,7 @@ impl Render for Workspace {
                 )
                 .into_any_element()
         };
-        h_flex()
+        v_flex()
             .items_stretch()
             .size_full()
             .bg(cx.theme().background)
@@ -2539,6 +2980,25 @@ impl Render for Workspace {
                 cx.listener(|this, _: &NewTask, window, cx| this.new_conversation(window, cx)),
             )
             .on_action(cx.listener(Self::save_file))
+            .on_action(cx.listener(|this, _: &CloseConversationTab, window, cx| {
+                if !this.show_form
+                    && !this.searching
+                    && !this.inbox
+                    && let Some(id) = this.selected.clone()
+                {
+                    this.close_tab(&id, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextConversationTab, window, cx| {
+                this.cycle_tab(false, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &PreviousConversationTab, window, cx| {
+                    this.cycle_tab(true, window, cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &SearchConversations, window, cx| {
                     this.open_search(window, cx)
@@ -2552,34 +3012,52 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
-            .child(div().w_72().flex_shrink_0().child(self.sidebar(cx)))
+            .child(self.title_bar(window, cx))
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
-                    .min_w_0()
                     .min_h_0()
-                    .when_some(self.error.clone(), |el, error| {
-                        el.child(
-                            h_flex()
-                                .p_3()
-                                .gap_2()
-                                .bg(cx.theme().muted)
-                                .text_color(cx.theme().danger)
-                                .child(div().flex_1().child(error))
-                                .child(
-                                    Button::new("dismiss-error")
-                                        .ghost()
-                                        .small()
-                                        .label("关闭")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.error = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(div().flex_1().min_h_0().child(content)),
+                    .items_stretch()
+                    .child(div().w_72().flex_shrink_0().child(self.sidebar(cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .when_some(self.error.clone(), |el, error| {
+                                el.child(
+                                    h_flex()
+                                        .p_3()
+                                        .gap_2()
+                                        .bg(cx.theme().muted)
+                                        .text_color(cx.theme().danger)
+                                        .child(div().flex_1().child(error))
+                                        .child(
+                                            Button::new("dismiss-error")
+                                                .ghost()
+                                                .small()
+                                                .label("关闭")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.error = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(div().flex_1().min_h_0().child(content)),
+                    ),
             )
+    }
+}
+
+fn checkout_name(path: &Path, repository: Option<&Path>) -> String {
+    if repository == Some(path) {
+        "主工作区".into()
+    } else {
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
     }
 }
 

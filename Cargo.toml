@@ -9,7 +9,7 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui-kit", "dep:smol"]
+desktop = ["dep:gpui-kit", "dep:smol", "dep:rust-embed", "dep:objc2", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2"]
 
 [[bin]]
 name = "fay"
@@ -28,6 +28,14 @@ libc = "0.2"
 async-channel = "2"
 smol = { version = "2", optional = true }
 gpui-kit = { version = "=0.7.3", features = ["tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-toml", "tree-sitter-markdown"], optional = true }
+# GPUI icons must remain bundled in the packaged development build, too.
+rust-embed = { version = "8", features = ["debug-embed"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL"], optional = true }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest"], optional = true }
+block2 = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
