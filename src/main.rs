@@ -1,14 +1,24 @@
 mod app;
+mod notifications;
 mod ui;
 
 use fay::store::Store;
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 use std::{path::PathBuf, sync::Arc};
 
 actions!(
     fay,
-    [NewTask, SaveFile, Quit, SearchConversations, CloseSearch]
+    [
+        NewTask,
+        SaveFile,
+        Quit,
+        SearchConversations,
+        CloseSearch,
+        CloseConversationTab,
+        NextConversationTab,
+        PreviousConversationTab
+    ]
 );
 
 fn main() -> anyhow::Result<()> {
@@ -43,6 +53,9 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("cmd-s", SaveFile, None),
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-k", SearchConversations, None),
+                KeyBinding::new("cmd-w", CloseConversationTab, None),
+                KeyBinding::new("ctrl-tab", NextConversationTab, None),
+                KeyBinding::new("ctrl-shift-tab", PreviousConversationTab, None),
                 KeyBinding::new("escape", CloseSearch, Some("ConversationSearch")),
             ]);
             cx.set_menus(vec![Menu {
@@ -52,6 +65,9 @@ fn main() -> anyhow::Result<()> {
                     MenuItem::action("新会话", NewTask),
                     MenuItem::action("保存文件", SaveFile),
                     MenuItem::action("搜索会话…", SearchConversations),
+                    MenuItem::action("关闭会话标签", CloseConversationTab),
+                    MenuItem::action("下一个会话标签", NextConversationTab),
+                    MenuItem::action("上一个会话标签", PreviousConversationTab),
                     MenuItem::separator(),
                     MenuItem::action("退出", Quit),
                 ],
@@ -61,11 +77,7 @@ fn main() -> anyhow::Result<()> {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1080.), px(720.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("fay".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
+                    ..TitleBar::window_options()
                 },
                 cx,
                 |window, cx| {

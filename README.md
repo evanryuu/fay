@@ -42,6 +42,12 @@ Click a project in the sidebar to open a new conversation with that repository s
 
 Use “高级设置” for an optional custom name, starting Git ref (default `HEAD`), or executable path. Names default to the first nonempty task line, shortened to 40 characters when needed; the complete task is still sent to the CLI. If the project is not listed, use “添加项目…” to select a local Git repository. Selecting a project only prepares the conversation; the worktree and CLI are created when “开始任务” is clicked.
 
+## Worktree conversation tabs
+
+Expand a sidebar project to see its worktrees. Clicking a worktree switches the top title bar to that worktree's conversations and restores its last selected tab. Conversations launched from subdirectories share the containing checkout's tab group while retaining their original CLI working directory. Project and worktree lists follow their most recently active conversation; reading or archiving a conversation does not move it to the top.
+
+Open a conversation from the sidebar, search or pending inbox to select its tab. A notification switches to the corresponding worktree and exact conversation, reopening a closed tab when necessary. Long groups can scroll horizontally and have a full-label menu. Tabs show unread dots. Closing a tab only closes the view; its CLI continues in the background, and its conversation remains available in the sidebar. Command-W closes the current tab; Control-Tab and Control-Shift-Tab cycle through its worktree's tabs. Use archive or completion to stop and archive a task.
+
 ## CLI requirements
 
 The UI finds common executable locations; an absolute executable path can also be entered. Sign-in, models and permission handling stay inside the installed CLI. Validated local versions and remaining manual checks are documented in `outputs/README.md`.
@@ -52,11 +58,11 @@ The app must stay open for tasks to run. Closing it stops its terminal processes
 
 ## Notifications and search
 
-Launch the packaged `fay.app` for native notifications; `cargo run` is not an application bundle. Allow Fay notifications in macOS System Settings when prompted. Banner visibility follows the system notification, Focus, and screen-sharing settings. Each task has one notification that is replaced on the next completed turn and dismissed when the conversation is opened.
+Launch the packaged `fay.app` from a permanent directory, such as Applications; `cargo run` is not an application bundle, and macOS can reject notifications from temporary app locations. Fay registers its current bundle path and waits for notification authorization before submitting the completed task. Authorization and submission failures appear in the app. After allowing notifications in macOS System Settings, return to Fay to retry unread completed tasks. History metadata updates do not cancel these retries, and notices from previous task turns are discarded. Banner visibility follows the system notification, Focus, and screen-sharing settings. Each task has one notification that is replaced on the next completed turn and dismissed when the conversation is opened.
 
 Use the sidebar search button or Command-K to search across all conversations. Search is case-insensitive; multiple whitespace-separated terms must all match. Click a result or press Enter to open the first result, and use Escape to return from the search input. Unarchived historical sessions use the CLI's native resume command. Archived results open saved text without launching a CLI. Results include a matching excerpt and are limited to 100 conversations.
 
-Fay imports primary conversations from Claude Code's local `projects` transcripts and Codex's `state_*.sqlite`, `sessions`, and `archived_sessions`. It imports on startup and when the sidebar sync button is clicked. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored. Imported sessions keep their native IDs, remain separate even when they share a directory, and are deduplicated against existing Fay tasks. Clicking an imported conversation resumes the original CLI; it does not create a worktree or attach to another application's running terminal.
+Fay imports primary conversations from Claude Code's local `projects` transcripts and Codex's `state_*.sqlite`, `sessions`, and `archived_sessions`. It imports on startup and when the sidebar sync button is clicked. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored. Imported sessions keep their native IDs, remain separate even when they share a directory, and are deduplicated against existing Fay tasks. Claude resumes from the last primary user/assistant message's working directory, so initialization or exit metadata cannot reset a project conversation to its original startup directory. Clicking an imported conversation resumes the original CLI; it does not create a worktree or attach to another application's running terminal.
 
 Projects follow Git's shared repository metadata: worktrees and their subdirectories appear under the main repository. Plain directories do not create projects; their conversations remain in the full list and global search. A removed worktree can still be grouped when its Git registration remains available. Independent repositories are not merged by directory name.
 

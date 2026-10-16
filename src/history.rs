@@ -148,6 +148,7 @@ fn native_task(
     task.branch = "历史会话".into();
     task.status = Status::Ready;
     task.imported = true;
+    task.last_activity_ms = 0;
     task.transcript = Some(transcript.to_path_buf());
     task.agent_home = Some(home.to_path_buf());
     task
@@ -174,6 +175,7 @@ pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
             continue;
         };
         let mut cwd = None;
+        let mut conversation_cwd = None;
         let mut prompt = String::new();
         let mut custom_title = None;
         let mut ai_title = None;
@@ -203,12 +205,20 @@ pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
                 if cwd.is_none() {
                     cwd = value["cwd"].as_str().map(str::to_owned);
                 }
+                if matches!(value["type"].as_str(), Some("user" | "assistant"))
+                    && value["isMeta"] != true
+                    && let Some(path) = value["cwd"].as_str().filter(|path| !path.is_empty())
+                {
+                    // Resume startup records may contain the wrong launch directory.
+                    // Only actual primary dialogue can supersede the original fallback.
+                    conversation_cwd = Some(path.to_owned());
+                }
                 if prompt.is_empty() && value["type"] == "user" && value["isMeta"] != true {
                     prompt = message(&value["message"]["content"]);
                 }
             }
         }
-        let Some(cwd) = cwd else {
+        let Some(cwd) = conversation_cwd.or(cwd) else {
             discovery.skipped += 1;
             continue;
         };
@@ -412,21 +422,41 @@ fn assign_projects(sessions: &mut [(Task, i64)]) {
         .iter()
         .map(|(task, _)| task.worktree.clone())
         .collect();
-    let repositories = project_repositories(&directories);
-    for (task, _) in sessions {
-        task.repository = repositories.get(&task.worktree).cloned().flatten();
+    let locations = project_locations(&directories);
+    for (task, updated) in sessions {
+        task.last_activity_ms = updated.saturating_mul(1000);
+        if let Some(Some((repository, checkout))) = locations.get(&task.worktree) {
+            task.repository = Some(repository.clone());
+            task.checkout = Some(checkout.clone());
+        }
+    }
+}
+
+/// Cache Git identities away from rendering; known repositories also resolve missing worktrees.
+pub fn resolve_locations(tasks: &mut [Task]) {
+    let directories: Vec<_> = tasks
+        .iter()
+        .flat_map(|task| std::iter::once(task.worktree.clone()).chain(task.repository.clone()))
+        .collect();
+    let locations = project_locations(&directories);
+    for task in tasks {
+        if let Some(Some((repository, checkout))) = locations.get(&task.worktree) {
+            task.repository = Some(repository.clone());
+            task.checkout = Some(checkout.clone());
+        }
     }
 }
 
 /// Resolve a newly created task to the same project used by imported conversations.
 pub fn repository_for(directory: &Path) -> Option<PathBuf> {
-    project_repositories(&[directory.to_path_buf()])
+    project_locations(&[directory.to_path_buf()])
         .remove(directory)
         .flatten()
+        .map(|location| location.0)
 }
 
-fn project_repositories(directories: &[PathBuf]) -> BTreeMap<PathBuf, Option<PathBuf>> {
-    let mut repositories = BTreeMap::<PathBuf, Option<PathBuf>>::new();
+fn project_locations(directories: &[PathBuf]) -> BTreeMap<PathBuf, Option<(PathBuf, PathBuf)>> {
+    let mut repositories = BTreeMap::new();
     let mut common_roots = BTreeMap::<PathBuf, PathBuf>::new();
     let mut registered = Vec::<(PathBuf, PathBuf)>::new();
     for directory in directories {
@@ -449,7 +479,7 @@ fn project_repositories(directories: &[PathBuf]) -> BTreeMap<PathBuf, Option<Pat
             let common = PathBuf::from(lines.next()?);
             let common = fs::canonicalize(&common).unwrap_or(common);
             if let Some(root) = common_roots.get(&common) {
-                return Some(root.clone());
+                return Some((root.clone(), checkout));
             }
             let worktrees: Vec<PathBuf> =
                 git_output(&checkout, &["worktree", "list", "--porcelain", "-z"])
@@ -463,25 +493,44 @@ fn project_repositories(directories: &[PathBuf]) -> BTreeMap<PathBuf, Option<Pat
                 if common.file_name().is_some_and(|name| name == ".git") {
                     common.parent().unwrap_or(&checkout).to_path_buf()
                 } else {
-                    checkout
+                    checkout.clone()
                 }
             });
             registered.extend(worktrees.into_iter().map(|path| (path, root.clone())));
             common_roots.insert(common, root.clone());
-            Some(root)
+            Some((root, checkout))
         })();
         repositories.insert(directory.clone(), repository);
     }
     for (directory, repository) in &mut repositories {
         if repository.is_none() {
+            let normalized = normalized_directory(directory);
             *repository = registered
                 .iter()
-                .filter(|(checkout, _)| directory.starts_with(checkout))
+                .filter(|(checkout, _)| normalized.starts_with(normalized_directory(checkout)))
                 .max_by_key(|(checkout, _)| checkout.components().count())
-                .map(|(_, root)| root.clone());
+                .map(|(checkout, root)| (root.clone(), checkout.clone()));
         }
     }
     repositories
+}
+
+fn normalized_directory(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(mut resolved) = ancestor.canonicalize() {
+            for component in path.strip_prefix(ancestor).unwrap().components() {
+                match component {
+                    std::path::Component::Normal(name) => resolved.push(name),
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    _ => {}
+                }
+            }
+            return resolved;
+        }
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]
@@ -595,6 +644,9 @@ mod tests {
             );
         }
         assert_eq!(task_for(&discovery, &ids[2]).worktree(), nested);
+        assert_eq!(task_for(&discovery, &ids[0]).checkout(), main);
+        assert_eq!(task_for(&discovery, &ids[1]).checkout(), checkout);
+        assert_eq!(task_for(&discovery, &ids[2]).checkout(), checkout);
         assert_eq!(repository_for(&nested), Some(main));
     }
 
