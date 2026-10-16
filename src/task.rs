@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentKind {
     #[default]
@@ -67,6 +74,12 @@ pub struct Task {
     #[serde(default)]
     pub(crate) repository: Option<PathBuf>,
     pub(crate) worktree: PathBuf,
+    #[serde(default)]
+    pub(crate) checkout: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) last_activity_ms: i64,
+    #[serde(default)]
+    pub(crate) activity_inferred: bool,
     pub(crate) branch: String,
     pub(crate) agent: AgentKind,
     pub(crate) executable: PathBuf,
@@ -76,6 +89,9 @@ pub struct Task {
     #[serde(default)]
     pub(crate) read: bool,
     pub(crate) run: u64,
+    // A CLI process can complete multiple turns; transcript metadata is independent.
+    #[serde(default)]
+    completion_epoch: u64,
     #[serde(default)]
     pub(crate) imported: bool,
     #[serde(default)]
@@ -102,6 +118,9 @@ impl Task {
             prompt,
             repository: Some(repository),
             worktree: PathBuf::new(),
+            checkout: None,
+            last_activity_ms: now_ms(),
+            activity_inferred: false,
             agent,
             executable,
             session: None,
@@ -109,6 +128,7 @@ impl Task {
             attention: false,
             read: false,
             run: 0,
+            completion_epoch: 0,
             imported: false,
             transcript: None,
             agent_home: None,
@@ -123,6 +143,30 @@ impl Task {
     }
     pub fn repository(&self) -> Option<&std::path::Path> {
         self.repository.as_deref()
+    }
+    /// The Git checkout containing the CLI cwd; the cwd itself remains unchanged.
+    pub fn checkout(&self) -> &std::path::Path {
+        self.checkout.as_deref().unwrap_or(&self.worktree)
+    }
+    pub fn last_activity_ms(&self) -> i64 {
+        self.last_activity_ms
+    }
+    pub fn record_activity(&mut self, at_ms: i64) {
+        self.last_activity_ms = self.last_activity_ms.max(at_ms);
+        if at_ms > 0 {
+            self.activity_inferred = false;
+        }
+    }
+    pub fn sync_history_activity(&mut self, source: &Self) {
+        if self.activity_inferred && source.last_activity_ms > 0 {
+            self.last_activity_ms = source.last_activity_ms;
+            self.activity_inferred = source.activity_inferred;
+        } else {
+            self.record_activity(source.last_activity_ms);
+        }
+    }
+    pub fn record_activity_now(&mut self) {
+        self.record_activity(now_ms());
     }
     pub fn imported(&self) -> bool {
         self.imported
@@ -201,6 +245,10 @@ impl Task {
             self.prompt = source.prompt.clone();
             self.transcript = source.transcript.clone();
             self.repository = source.repository.clone();
+            self.checkout = source.checkout.clone();
+            self.worktree = source.worktree.clone();
+            self.branch = source.branch.clone();
+            self.agent_home = source.agent_home.clone();
         }
     }
     pub fn start(&mut self) {
@@ -208,6 +256,7 @@ impl Task {
             return;
         }
         self.run += 1;
+        self.record_activity(now_ms());
         self.status = Status::Running;
         self.attention = false;
         self.read = false;
@@ -215,6 +264,9 @@ impl Task {
     pub fn transition(&mut self, status: Status) {
         if self.is_archived() {
             return;
+        }
+        if status == Status::Completed && self.status != Status::Completed {
+            self.completion_epoch = self.completion_epoch.saturating_add(1);
         }
         self.status = status;
         self.attention = matches!(
@@ -232,6 +284,9 @@ impl Task {
         }
         self.transition(Status::Completed);
         true
+    }
+    pub fn completion_epoch(&self) -> u64 {
+        self.completion_epoch
     }
     pub fn acknowledge(&mut self) {
         self.read = true;
@@ -253,6 +308,52 @@ mod tests {
             AgentKind::Claude,
             "claude".into(),
         )
+    }
+
+    #[test]
+    fn completion_identity_changes_per_turn_in_the_same_cli_run() {
+        let mut task = task();
+        task.start();
+        let run = task.run();
+        assert!(task.complete());
+        let first = task.completion_epoch();
+        assert!(!task.complete());
+        task.transition(Status::Completed);
+        task.record_activity_now();
+        assert_eq!(task.completion_epoch(), first);
+        task.transition(Status::Running);
+        assert!(task.complete());
+        assert_eq!(task.run(), run);
+        assert_eq!(task.completion_epoch(), first + 1);
+    }
+
+    #[test]
+    fn completion_identity_defaults_for_old_tasks_and_survives_reload() {
+        let mut original = task();
+        original.complete();
+        let json = serde_json::to_value(&original).unwrap();
+        let restored: Task = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(restored.completion_epoch(), original.completion_epoch());
+        let mut legacy = json;
+        legacy.as_object_mut().unwrap().remove("completion_epoch");
+        let restored: Task = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.completion_epoch(), 0);
+        assert!(restored.is_unread());
+    }
+
+    #[test]
+    fn native_history_replaces_an_inferred_legacy_save_time() {
+        let mut legacy = task();
+        legacy.last_activity_ms = 9000;
+        legacy.activity_inferred = true;
+        let mut native = legacy.clone();
+        native.last_activity_ms = 1000;
+        native.activity_inferred = false;
+        legacy.sync_history_activity(&native);
+        assert_eq!(legacy.last_activity_ms(), 1000);
+        legacy.record_activity(3000);
+        legacy.sync_history_activity(&native);
+        assert_eq!(legacy.last_activity_ms(), 3000);
     }
 
     #[test]

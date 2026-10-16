@@ -37,11 +37,18 @@ impl Store {
     pub fn load(&self) -> Result<Vec<Task>> {
         let connection = self.connection.lock().unwrap();
         let mut statement =
-            connection.prepare("SELECT body FROM tasks ORDER BY updated DESC, rowid DESC")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            connection.prepare("SELECT body,updated FROM tasks ORDER BY COALESCE(NULLIF(json_extract(body,'$.last_activity_ms'),0),updated*1000) DESC, rowid DESC")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
         rows.map(|row| {
+            let (body, updated) = row?;
             let mut task: Task =
-                serde_json::from_str(&row?).context("任务数据库包含无法读取的记录")?;
+                serde_json::from_str(&body).context("任务数据库包含无法读取的记录")?;
+            if task.last_activity_ms == 0 {
+                task.last_activity_ms = updated.saturating_mul(1000);
+                task.activity_inferred = true;
+            }
             if task.status().active() {
                 let read = task.read;
                 task.transition(Status::Interrupted);
@@ -87,30 +94,48 @@ impl Store {
         };
         let mut inserted = 0;
         for (session, updated) in sessions {
+            let mut session = session.clone();
+            session.last_activity_ms = updated.saturating_mul(1000);
             if let Some(task) = existing.iter_mut().find(|task| {
                 task.agent() == session.agent()
                     && task.session() == session.session()
                     && (!task.imported() || task.agent_home() == session.agent_home())
             }) {
+                let before_activity = (task.last_activity_ms, task.activity_inferred);
+                task.sync_history_activity(&session);
+                let activity_changed =
+                    before_activity != (task.last_activity_ms, task.activity_inferred);
                 if task.imported() {
-                    task.title = session.title.clone();
-                    task.prompt = session.prompt.clone();
-                    task.transcript = session.transcript.clone();
-                    task.agent_home = session.agent_home.clone();
-                    task.repository = session.repository.clone();
-                    task.worktree = session.worktree.clone();
-                    task.branch = session.branch.clone();
+                    // A missing native directory cannot disprove its saved Git identity.
+                    // Existing plain directories, however, must lose stale project grouping.
+                    if session.repository.is_none()
+                        && session.worktree.try_exists().is_ok_and(|exists| !exists)
+                        && (session.worktree == task.worktree
+                            || session.worktree.starts_with(task.checkout()))
+                    {
+                        if task.checkout.is_none() {
+                            crate::history::resolve_locations(std::slice::from_mut(task));
+                        }
+                        session.repository = task.repository.clone();
+                        session.checkout = task.checkout.clone();
+                    }
+                    task.refresh_history_metadata(&session);
                     transaction.execute(
                         "UPDATE tasks SET body=?2,updated=MAX(updated,?3) WHERE id=?1",
                         params![task.id(), serde_json::to_string(task)?, updated],
+                    )?;
+                } else if activity_changed {
+                    transaction.execute(
+                        "UPDATE tasks SET body=?2 WHERE id=?1",
+                        params![task.id(), serde_json::to_string(task)?],
                     )?;
                 }
             } else {
                 transaction.execute(
                     "INSERT INTO tasks(id,body,updated) VALUES(?1,?2,?3)",
-                    params![session.id(), serde_json::to_string(session)?, updated],
+                    params![session.id(), serde_json::to_string(&session)?, updated],
                 )?;
-                existing.push(session.clone());
+                existing.push(session);
                 inserted += 1;
             }
         }
@@ -141,7 +166,7 @@ impl Store {
         }
         let connection = self.connection.lock().unwrap();
         let mut statement = connection.prepare(
-            "SELECT tasks.body,COALESCE(conversations.text,'') FROM tasks LEFT JOIN conversations ON tasks.id=conversations.task_id ORDER BY tasks.updated DESC,tasks.rowid DESC",
+            "SELECT tasks.body,COALESCE(conversations.text,'') FROM tasks LEFT JOIN conversations ON tasks.id=conversations.task_id ORDER BY COALESCE(NULLIF(json_extract(tasks.body,'$.last_activity_ms'),0),tasks.updated*1000) DESC,tasks.rowid DESC",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -187,6 +212,73 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_and_archiving_do_not_promote_an_older_conversation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let mut older = Task::new(
+            "older".into(),
+            "task".into(),
+            "/older".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        let mut newer = Task::new(
+            "newer".into(),
+            "task".into(),
+            "/newer".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        older.last_activity_ms = 1000;
+        newer.last_activity_ms = 2000;
+        store.save(&older).unwrap();
+        store.save(&newer).unwrap();
+        older.acknowledge();
+        older.archive(crate::task::Closure::Archived);
+        store.save(&older).unwrap();
+        assert_eq!(store.load().unwrap()[0].id(), newer.id());
+        assert_eq!(store.search("task").unwrap()[0].0.id(), newer.id());
+        older.unarchive();
+        older.record_activity(3000);
+        store.save(&older).unwrap();
+        assert_eq!(store.load().unwrap()[0].id(), older.id());
+    }
+
+    #[test]
+    fn legacy_records_keep_their_cwd_and_can_load_without_grouping_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let mut task = Task::new(
+            "legacy".into(),
+            "task".into(),
+            "/project".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        task.set_worktree("/project/frontend".into());
+        let mut value = serde_json::to_value(&task).unwrap();
+        value.as_object_mut().unwrap().remove("checkout");
+        value.as_object_mut().unwrap().remove("last_activity_ms");
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO tasks(id,body,updated) VALUES(?1,?2,100)",
+                params![task.id(), value.to_string()],
+            )
+            .unwrap();
+        let loaded = store.load().unwrap().remove(0);
+        assert_eq!(loaded.worktree(), std::path::Path::new("/project/frontend"));
+        assert_eq!(loaded.checkout(), loaded.worktree());
+        assert_eq!(loaded.last_activity_ms(), 100_000);
+        let mut loaded = loaded;
+        loaded.acknowledge();
+        store.save(&loaded).unwrap();
+        assert_eq!(store.load().unwrap()[0].last_activity_ms(), 100_000);
+    }
     use crate::task::{AgentKind, Closure};
 
     fn imported_task(directory: &Path, session: &str) -> Task {
@@ -240,6 +332,98 @@ mod tests {
             store.search("更新后的历史需求").unwrap()[0].0.id(),
             first.id()
         );
+    }
+
+    #[test]
+    fn a_missing_worktree_keeps_its_known_project_during_native_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let checkout = dir.path().join("linked");
+        fs::create_dir_all(&main).unwrap();
+        for args in [
+            vec!["init"],
+            vec![
+                "-c",
+                "user.name=QA",
+                "-c",
+                "user.email=qa@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+            vec![
+                "worktree",
+                "add",
+                "--detach",
+                checkout.to_str().unwrap(),
+                "HEAD",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&main)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let store = Store::open(&dir.path().join("data")).unwrap();
+        let mut known = imported_task(&checkout, &uuid::Uuid::new_v4().to_string());
+        known.repository = Some(main.canonicalize().unwrap());
+        // An old record has the repository but no cached checkout identity yet.
+        known.checkout = None;
+        store.save(&known).unwrap();
+        let canonical_checkout = checkout.canonicalize().unwrap();
+        fs::rename(&checkout, dir.path().join("moved")).unwrap();
+        let mut source = known.clone();
+        source.repository = None;
+        source.checkout = None;
+        store.import_conversations(&[(source, 100)]).unwrap();
+        let loaded = store.load().unwrap().remove(0);
+        assert_eq!(loaded.repository(), known.repository());
+        assert_eq!(loaded.checkout(), canonical_checkout);
+        assert_eq!(loaded.worktree(), checkout);
+    }
+
+    #[test]
+    fn an_existing_plain_directory_drops_stale_worktree_grouping() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("data")).unwrap();
+        let mut known = imported_task(dir.path(), &uuid::Uuid::new_v4().to_string());
+        known.checkout = Some(dir.path().to_path_buf());
+        store.save(&known).unwrap();
+        let mut source = known.clone();
+        source.repository = None;
+        source.checkout = None;
+        store.import_conversations(&[(source, 100)]).unwrap();
+        assert_eq!(store.load().unwrap()[0].repository(), None);
+    }
+
+    #[test]
+    fn native_activity_corrects_a_legacy_timestamp_even_after_reading_and_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let source = imported_task(dir.path(), &uuid::Uuid::new_v4().to_string());
+        let mut json = serde_json::to_value(&source).unwrap();
+        json.as_object_mut().unwrap().remove("last_activity_ms");
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO tasks VALUES(?1,?2,900)",
+                params![source.id(), json.to_string()],
+            )
+            .unwrap();
+        let mut loaded = store.load().unwrap().remove(0);
+        loaded.acknowledge();
+        store.save(&loaded).unwrap();
+        store.import_conversations(&[(source, 100)]).unwrap();
+        assert_eq!(store.load().unwrap()[0].last_activity_ms(), 100_000);
     }
 
     #[test]
