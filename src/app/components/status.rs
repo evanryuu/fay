@@ -30,9 +30,10 @@ pub(crate) fn status(status: Status, theme: &Theme) -> Div {
             .size_3()
             .with_animation(
                 "running-indicator",
+                // 每帧重建会话列表和它的祖先视图，内容页是缓存视图会直接复用（见 workspace::Part），所以 60 帧的开销可以接受
                 Animation::new(std::time::Duration::from_millis(800))
                     .repeat_synced()
-                    .with_max_fps(15.)
+                    .with_max_fps(60.)
                     .with_easing(|phase| phase),
                 |icon, phase| icon.transform(Transformation::rotate(percentage(phase))),
             )
