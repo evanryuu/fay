@@ -19,7 +19,7 @@ pub fn mark() -> Arc<Image> {
     MARK.get_or_init(|| {
         Arc::new(Image::from_bytes(
             ImageFormat::Png,
-            include_bytes!("../../assets/brand/fay-mark.png").to_vec(),
+            include_bytes!("../../../assets/brand/fay-mark.png").to_vec(),
         ))
     })
     .clone()
@@ -43,7 +43,7 @@ impl PuppyIllustration {
             .get_or_init(|| {
                 Arc::new(Image::from_bytes(
                     ImageFormat::Png,
-                    include_bytes!("../../assets/brand/fay-welcome-atlas.png").to_vec(),
+                    include_bytes!("../../../assets/brand/fay-welcome-atlas.png").to_vec(),
                 ))
             })
             .clone();

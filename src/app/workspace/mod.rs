@@ -1,12 +1,14 @@
 use crate::{
-    CloseConversationTab, CloseSearch, ExternalClaudeSync, NewTask, NextConversationTab,
-    PreviousConversationTab, Quit, SaveFile, SearchConversations,
-    notifications::{self, Ticket},
-    ui::{
-        brand::{self, PuppyIllustration},
-        conversation,
-        terminal::TerminalView,
+    actions::{
+        CloseConversationTab, CloseSearch, ExternalClaudeSync, NewTask, NextConversationTab,
+        PreviousConversationTab, Quit, SaveFile, SearchConversations,
     },
+    components::{
+        brand::{self, PuppyIllustration},
+        status,
+        terminal_view::TerminalView,
+    },
+    notifications::{self, Ticket},
 };
 use fay::{
     agent::{self, Envelope, Event},
@@ -1061,7 +1063,7 @@ impl Workspace {
             &task,
             self.store.root(),
             self.events.clone(),
-            crate::ui::terminal::palette(cx.theme()),
+            crate::components::terminal_view::palette(cx.theme()),
         ) {
             Ok(terminal) => {
                 let view = cx.new(|cx| TerminalView::new(terminal, window, cx));
@@ -1070,7 +1072,7 @@ impl Workspace {
                 let run = task.run();
                 self._subscriptions.push(cx.subscribe(
                     &view,
-                    move |this, _, _: &crate::ui::terminal::Submitted, cx| {
+                    move |this, _, _: &crate::components::terminal_view::Submitted, cx| {
                         if let Some(ix) = this.tasks.iter().position(|v| {
                             v.task.id() == id
                                 && v.task.accepts_events(run)
@@ -1336,8 +1338,8 @@ impl Workspace {
                         } else {
                             &view.inbox_preview
                         };
-                        let updated = conversation::local_time(task.last_activity_ms());
-                        let waiting = conversation::waiting_time(task.attention_since_ms(), now_ms);
+                        let updated = status::local_time(task.last_activity_ms());
+                        let waiting = status::waiting_time(task.attention_since_ms(), now_ms);
                         let details = format!(
                             "{}\n最新回复：{reply}\n会话目录：{}\nWorktree：{}\n最后更新：{updated}\n{waiting}",
                             task.title(),
@@ -1405,7 +1407,7 @@ impl Workspace {
                                                     .py_1()
                                                     .rounded_md()
                                                     .bg(cx.theme().muted)
-                                                    .child(conversation::status(task.status(), cx.theme())),
+                                                    .child(status::status(task.status(), cx.theme())),
                                             )
                                             .child(
                                                 Icon::new(IconName::ChevronRight)
@@ -1839,7 +1841,7 @@ impl Workspace {
                                     .child(format!(
                                         "{project} · {} · 更新于 {}",
                                         task.branch(),
-                                        conversation::local_time(task.last_activity_ms())
+                                        status::local_time(task.last_activity_ms())
                                     )),
                             )
                     }))
@@ -2022,7 +2024,10 @@ impl Workspace {
             return;
         }
         let path = self.tasks[ix].task.worktree().to_path_buf();
-        match fay::terminal::Terminal::open(&path, crate::ui::terminal::palette(cx.theme())) {
+        match fay::terminal::Terminal::open(
+            &path,
+            crate::components::terminal_view::palette(cx.theme()),
+        ) {
             Ok(terminal) => {
                 self.tasks[ix].terminal =
                     Some(cx.new(|cx| TerminalView::new(Arc::new(terminal), window, cx)))
@@ -2456,7 +2461,7 @@ impl Workspace {
                                     div()
                                         .flex_shrink_0()
                                         .text_xs()
-                                        .child(conversation::status(status, cx.theme())),
+                                        .child(status::status(status, cx.theme())),
                                 )
                             }),
                     )
