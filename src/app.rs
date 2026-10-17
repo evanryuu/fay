@@ -99,8 +99,23 @@ pub struct Workspace {
     agent: AgentKind,
     focus: FocusHandle,
     puppy: Entity<PuppyIllustration>,
+    sidebar: Entity<Sidebar>,
     _subscriptions: Vec<Subscription>,
     notification_retries: Vec<Ticket>,
+}
+
+/// GPUI re-renders every ancestor of a refreshed terminal, so the sidebar rebuilds only when Workspace itself notifies.
+struct Sidebar {
+    workspace: WeakEntity<Workspace>,
+    _workspace_changed: Subscription,
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace
+            .update(cx, |workspace, cx| workspace.sidebar(cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
 }
 
 impl Workspace {
@@ -170,6 +185,11 @@ impl Workspace {
             }
         })
         .detach();
+        let workspace = cx.entity();
+        let sidebar = cx.new(|cx| Sidebar {
+            workspace: workspace.downgrade(),
+            _workspace_changed: cx.observe(&workspace, |_, _, cx| cx.notify()),
+        });
         let mut this = Self {
             store,
             persist,
@@ -222,6 +242,7 @@ impl Workspace {
             agent: AgentKind::Claude,
             focus: cx.focus_handle(),
             puppy: cx.new(PuppyIllustration::new),
+            sidebar,
             _subscriptions: vec![],
             notification_retries: vec![],
         };
@@ -3653,7 +3674,9 @@ impl Render for Workspace {
         let motion = cx.theme().motion_tokens();
         let easing = motion.easing_enter.clone();
         let content = div().size_full().child(content);
-        let content = if cx.reduce_motion() {
+        // GPUI reuses a cached view's paint at the opacity it was drawn with, so a fading page would leave terminal rows invisible.
+        let shows_terminal = terminal_page && self.index().is_some();
+        let content = if cx.reduce_motion() || shows_terminal {
             content.into_any_element()
         } else {
             content
@@ -3717,7 +3740,13 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .items_stretch()
-                    .child(div().w_72().flex_shrink_0().child(self.sidebar(cx)))
+                    .child(
+                        div().w_72().flex_shrink_0().child(
+                            self.sidebar
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
