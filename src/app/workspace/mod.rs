@@ -113,21 +113,38 @@ pub struct Workspace {
     agent: AgentKind,
     focus: FocusHandle,
     puppy: Entity<PuppyIllustration>,
-    sidebar: Entity<Sidebar>,
+    sidebar: Entity<Part>,
+    conversation_list: Entity<Part>,
+    page: Entity<Part>,
     _subscriptions: Vec<Subscription>,
     notification_retries: Vec<Ticket>,
 }
 
-/// GPUI re-renders every ancestor of a refreshed terminal, so the sidebar rebuilds only when Workspace itself notifies.
-struct Sidebar {
+/// GPUI 会连带重画所有祖先视图，缓存后的区域只在 Workspace 通知或自身动画时重建；缓存视图的尺寸只看样式，所以只能用在由父级撑开的区域
+struct Part {
     workspace: WeakEntity<Workspace>,
+    render: fn(&mut Workspace, &mut Context<Workspace>) -> AnyElement,
     _workspace_changed: Subscription,
 }
 
-impl Render for Sidebar {
+impl Part {
+    fn new(
+        workspace: &Entity<Workspace>,
+        render: fn(&mut Workspace, &mut Context<Workspace>) -> AnyElement,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|cx| Self {
+            workspace: workspace.downgrade(),
+            render,
+            _workspace_changed: cx.observe(workspace, |_, _, cx| cx.notify()),
+        })
+    }
+}
+
+impl Render for Part {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.workspace
-            .update(cx, |workspace, cx| workspace.sidebar(cx))
+            .update(cx, self.render)
             .unwrap_or_else(|_| div().into_any_element())
     }
 }
@@ -200,10 +217,9 @@ impl Workspace {
         })
         .detach();
         let workspace = cx.entity();
-        let sidebar = cx.new(|cx| Sidebar {
-            workspace: workspace.downgrade(),
-            _workspace_changed: cx.observe(&workspace, |_, _, cx| cx.notify()),
-        });
+        let sidebar = Part::new(&workspace, |this, cx| this.sidebar(cx), cx);
+        let conversation_list = Part::new(&workspace, |this, cx| this.conversation_list(cx), cx);
+        let page = Part::new(&workspace, |this, cx| this.page(cx), cx);
         let mut this = Self {
             store,
             persist,
@@ -257,6 +273,8 @@ impl Workspace {
             focus: cx.focus_handle(),
             puppy: cx.new(PuppyIllustration::new),
             sidebar,
+            conversation_list,
+            page,
             _subscriptions: vec![],
             notification_retries: vec![],
         };
@@ -372,69 +390,6 @@ impl Render for Workspace {
                 terminal.update(cx, |terminal, cx| terminal.set_visible(visible, cx));
             }
         }
-        let content_key = if self.searching {
-            "search".to_owned()
-        } else if self.show_form {
-            "new".to_owned()
-        } else if self.inbox {
-            "inbox".to_owned()
-        } else {
-            self.selected.clone().unwrap_or_else(|| "welcome".into())
-        };
-        let content = if self.searching {
-            self.search_content(cx)
-        } else if self.show_form {
-            self.form(cx)
-        } else if self.inbox {
-            self.inbox_content(cx)
-        } else if let Some(ix) = self.index() {
-            self.task_content(ix, cx)
-        } else {
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_4()
-                .child(self.puppy.clone())
-                .child(
-                    div()
-                        .text_2xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("让 Agent 在独立 worktree 中工作"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("创建任务，复用本机 CLI，随时查看代码和运行结果。"),
-                )
-                .child(
-                    Button::new("first-task")
-                        .primary()
-                        .label("新会话")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
-                        ),
-                )
-                .into_any_element()
-        };
-        let motion = cx.theme().motion_tokens();
-        let easing = motion.easing_enter.clone();
-        let content = div().size_full().child(content);
-        // GPUI reuses a cached view's paint at the opacity it was drawn with, so a fading page would leave terminal rows invisible.
-        let shows_terminal = terminal_page && self.index().is_some();
-        let content = if cx.reduce_motion() || shows_terminal {
-            content.into_any_element()
-        } else {
-            content
-                .with_animation(
-                    SharedString::from(format!("page-{content_key}")),
-                    Animation::new(motion.duration_normal)
-                        .with_easing(move |delta| easing.sample(delta)),
-                    |el, delta| el.opacity(delta),
-                )
-                .into_any_element()
-        };
         v_flex()
             .items_stretch()
             .size_full()
@@ -519,8 +474,83 @@ impl Render for Workspace {
                                         ),
                                 )
                             })
-                            .child(div().flex_1().min_h_0().child(content)),
+                            .child(
+                                div().flex_1().min_h_0().child(
+                                    self.page
+                                        .clone()
+                                        .cached(StyleRefinement::default().size_full()),
+                                ),
+                            ),
                     ),
             )
+    }
+}
+
+impl Workspace {
+    fn page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let terminal_page = !self.show_form && !self.searching && !self.inbox;
+        let content_key = if self.searching {
+            "search".to_owned()
+        } else if self.show_form {
+            "new".to_owned()
+        } else if self.inbox {
+            "inbox".to_owned()
+        } else {
+            self.selected.clone().unwrap_or_else(|| "welcome".into())
+        };
+        let content = if self.searching {
+            self.search_content(cx)
+        } else if self.show_form {
+            self.form(cx)
+        } else if self.inbox {
+            self.inbox_content(cx)
+        } else if let Some(ix) = self.index() {
+            self.task_content(ix, cx)
+        } else {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .child(self.puppy.clone())
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("让 Agent 在独立 worktree 中工作"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("创建任务，复用本机 CLI，随时查看代码和运行结果。"),
+                )
+                .child(
+                    Button::new("first-task")
+                        .primary()
+                        .label("新会话")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
+                        ),
+                )
+                .into_any_element()
+        };
+        let motion = cx.theme().motion_tokens();
+        let easing = motion.easing_enter.clone();
+        let content = div().size_full().child(content);
+        // GPUI reuses a cached view's paint at the opacity it was drawn with, so a fading page would leave terminal rows invisible.
+        let shows_terminal = terminal_page && self.index().is_some();
+        if cx.reduce_motion() || shows_terminal {
+            content.into_any_element()
+        } else {
+            content
+                .with_animation(
+                    SharedString::from(format!("page-{content_key}")),
+                    Animation::new(motion.duration_normal)
+                        .with_easing(move |delta| easing.sample(delta)),
+                    |el, delta| el.opacity(delta),
+                )
+                .into_any_element()
+        }
     }
 }

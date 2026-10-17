@@ -32,50 +32,6 @@ impl Workspace {
                 *checkout_counts.entry(checkout).or_default() += 1;
             }
         }
-        let visible: Vec<_> = ordered
-            .iter()
-            .copied()
-            .filter(|ix| {
-                let view = &self.tasks[*ix];
-                view.task.is_archived() == self.archived
-                    && (!self.inbox || view.task.needs_attention())
-                    && self
-                        .project_filter
-                        .as_ref()
-                        .is_none_or(|project| view.task.repository() == Some(project.as_path()))
-                    && self
-                        .worktree_filter
-                        .as_ref()
-                        .is_none_or(|path| view.task.checkout() == path)
-            })
-            .collect();
-        let empty = visible.is_empty();
-        let mut scope = self
-            .project_filter
-            .as_deref()
-            .map(|path| {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_else(|| "所有项目".into());
-        if let Some(path) = &self.worktree_filter {
-            scope.push_str(" / ");
-            scope.push_str(&checkout_name(path, self.project_filter.as_deref()));
-        }
-        let scope_path = self
-            .worktree_filter
-            .as_ref()
-            .or(self.project_filter.as_ref())
-            .map(|path| path.to_string_lossy().into_owned());
-        let list_label = if self.inbox {
-            "待处理"
-        } else if self.archived {
-            "已归档"
-        } else {
-            "未归档"
-        };
         let project_rows =
             v_flex()
                 .w_full()
@@ -440,6 +396,98 @@ impl Workspace {
                     ),
             )
             .child(
+                self.conversation_list
+                    .clone()
+                    .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
+            )
+            .child(
+                v_flex()
+                    .px_3()
+                    .py_3()
+                    .gap_1()
+                    .child(
+                        Button::new("external-claude-settings")
+                            .ghost()
+                            .xsmall()
+                            .label(if self.external_changing {
+                                "外部 Claude：正在连接…"
+                            } else if self.external_enabled {
+                                "外部 Claude：已开启"
+                            } else {
+                                "外部 Claude：未启用"
+                            })
+                            .tooltip(self.external_status.clone())
+                            .disabled(self.external_changing)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.external_settings(window, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if self.history_importing {
+                                "正在导入本机会话…".to_owned()
+                            } else if self.search_indexing {
+                                "正在准备历史正文搜索…".to_owned()
+                            } else {
+                                self.history_status.clone().unwrap_or_default()
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn conversation_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ordered = self.ordered_tasks();
+        let visible: Vec<_> = ordered
+            .iter()
+            .copied()
+            .filter(|ix| {
+                let view = &self.tasks[*ix];
+                view.task.is_archived() == self.archived
+                    && (!self.inbox || view.task.needs_attention())
+                    && self
+                        .project_filter
+                        .as_ref()
+                        .is_none_or(|project| view.task.repository() == Some(project.as_path()))
+                    && self
+                        .worktree_filter
+                        .as_ref()
+                        .is_none_or(|path| view.task.checkout() == path)
+            })
+            .collect();
+        let empty = visible.is_empty();
+        let mut scope = self
+            .project_filter
+            .as_deref()
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| "所有项目".into());
+        if let Some(path) = &self.worktree_filter {
+            scope.push_str(" / ");
+            scope.push_str(&checkout_name(path, self.project_filter.as_deref()));
+        }
+        let scope_path = self
+            .worktree_filter
+            .as_ref()
+            .or(self.project_filter.as_ref())
+            .map(|path| path.to_string_lossy().into_owned());
+        let list_label = if self.inbox {
+            "待处理"
+        } else if self.archived {
+            "已归档"
+        } else {
+            "未归档"
+        };
+        v_flex()
+            .size_full()
+            .child(
                 v_flex()
                     .px_3()
                     .pt_4()
@@ -579,42 +627,6 @@ impl Workspace {
                         .child(format!("暂无{list_label}会话")),
                 )
             })
-            .child(
-                v_flex()
-                    .px_3()
-                    .py_3()
-                    .gap_1()
-                    .child(
-                        Button::new("external-claude-settings")
-                            .ghost()
-                            .xsmall()
-                            .label(if self.external_changing {
-                                "外部 Claude：正在连接…"
-                            } else if self.external_enabled {
-                                "外部 Claude：已开启"
-                            } else {
-                                "外部 Claude：未启用"
-                            })
-                            .tooltip(self.external_status.clone())
-                            .disabled(self.external_changing)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.external_settings(window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if self.history_importing {
-                                "正在导入本机会话…".to_owned()
-                            } else if self.search_indexing {
-                                "正在准备历史正文搜索…".to_owned()
-                            } else {
-                                self.history_status.clone().unwrap_or_default()
-                            }),
-                    ),
-            )
             .into_any_element()
     }
 
