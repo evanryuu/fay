@@ -1,0 +1,590 @@
+use super::*;
+
+impl Workspace {
+    pub(crate) fn pick_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let result = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 Git 仓库".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = result.await
+                && let Some(path) = paths.first()
+            {
+                let path = path.clone();
+                let path =
+                    smol::unblock(move || history::repository_for(&path).unwrap_or(path)).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.project_filter = Some(path.clone());
+                    this.repository.update(cx, |state, cx| {
+                        state.set_value(path.to_string_lossy().into_owned(), window, cx)
+                    });
+                    this.error = None;
+                    this.prompt.read(cx).focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn create_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating || self.tasks.iter().any(|view| view.archiving) {
+            return;
+        }
+        let repository = PathBuf::from(self.repository.read(cx).value().trim());
+        let prompt = self.prompt.read(cx).value().trim().to_owned();
+        let title = conversation_title(&self.title.read(cx).value(), &prompt);
+        let executable = PathBuf::from(self.executable.read(cx).value().trim());
+        let base = self.base.read(cx).value().trim().to_owned();
+        let base = if base.is_empty() {
+            "HEAD".to_owned()
+        } else {
+            base
+        };
+        if prompt.is_empty() || repository.as_os_str().is_empty() {
+            self.error = Some(
+                if repository.as_os_str().is_empty() {
+                    "从左侧选择项目，或添加本地仓库。"
+                } else {
+                    "写下这次想让 Agent 完成的任务。"
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if !agent::executable(&executable) {
+            self.new_options_open = true;
+            self.error = Some(format!(
+                "没有找到可执行的 {}，请先安装或填写正确路径。",
+                self.agent.label()
+            ));
+            cx.notify();
+            return;
+        }
+        self.creating = true;
+        self.error = None;
+        let mut task = AgentTask::new(title, prompt, repository.clone(), self.agent, executable);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = smol::unblock(move || -> anyhow::Result<AgentTask> {
+                let path =
+                    worktree::create(&repository, &base, task.branch(), &worktree::default_root())?;
+                task.set_worktree(path);
+                history::resolve_locations(std::slice::from_mut(&mut task));
+                Ok(task)
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.creating = false;
+                match result {
+                    Ok(task) => {
+                        let id = task.id().to_owned();
+                        this.add_view(task, window, cx);
+                        this.select(id, window, cx);
+                        this.show_form = false;
+                        this.inbox = false;
+                        this.archived = false;
+                        let ix = this.tasks.len() - 1;
+                        this.save_task(ix);
+                        this.run(ix, window, cx);
+                        this.title.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.prompt.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn new_directory_conversation(
+        &mut self,
+        directory: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.creating || self.tasks.iter().any(|view| view.archiving) {
+            return;
+        }
+        let executable = PathBuf::from(self.executable.read(cx).value().trim());
+        if !agent::executable(&executable) {
+            self.error = Some(format!(
+                "没有找到可执行的 {}，请在新会话的高级设置中填写正确路径。",
+                self.agent.label()
+            ));
+            cx.notify();
+            return;
+        }
+        self.creating = true;
+        self.error = None;
+        let agent = self.agent;
+        cx.spawn_in(window, async move |this, cx| {
+            let result =
+                smol::unblock(move || directory_conversation(&directory, agent, executable)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.creating = false;
+                match result {
+                    Ok(task) => {
+                        let id = task.id().to_owned();
+                        this.add_view(task, window, cx);
+                        this.select(id.clone(), window, cx);
+                        this.inbox = false;
+                        this.show_form = false;
+                        this.searching = false;
+                        this.archived = false;
+                        if let Some(ix) = this.tasks.iter().position(|view| view.task.id() == id) {
+                            this.save_task(ix);
+                            this.run(ix, window, cx);
+                        }
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn run(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks[ix].task.is_archived() || self.tasks[ix].archiving {
+            return;
+        }
+        if self.tasks[ix]
+            .agent_terminal
+            .as_ref()
+            .is_some_and(|view| !view.read(cx).terminal().closed())
+        {
+            return;
+        }
+        if self.tasks[ix].task.imported()
+            && self.tasks[ix].task.agent() == AgentKind::Claude
+            && self.tasks[ix].task.transcript().is_some_and(|path| {
+                std::fs::metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+        {
+            self.error = Some(
+                "原 Claude Code 会话文件已不存在，无法恢复 CLI；已保存的正文仍可查看。".into(),
+            );
+            self.load_archive(ix, window, cx);
+            cx.notify();
+            return;
+        }
+        self.tasks[ix].terminal_run = None;
+        self.tasks[ix].task.start();
+        self.save_task(ix);
+        let task = self.tasks[ix].task.clone();
+        match agent::launch(
+            &task,
+            self.store.root(),
+            self.events.clone(),
+            crate::components::terminal_view::palette(cx.theme()),
+        ) {
+            Ok(terminal) => {
+                let view = cx.new(|cx| TerminalView::new(terminal, window, cx));
+                // A return key goes straight to the CLI; this only updates the sidebar's activity state.
+                let id = task.id().to_owned();
+                let run = task.run();
+                self._subscriptions.push(cx.subscribe(
+                    &view,
+                    move |this, _, _: &crate::components::terminal_view::Submitted, cx| {
+                        if let Some(ix) = this.tasks.iter().position(|v| {
+                            v.task.id() == id
+                                && v.task.accepts_events(run)
+                                && v.terminal_run == Some(run)
+                                && !v.archiving
+                        }) {
+                            this.tasks[ix].task.record_input();
+                            this.save_task(ix);
+                            cx.notify();
+                        }
+                    },
+                ));
+                view.read(cx).focus_handle().focus(window, cx);
+                self.tasks[ix].terminal_run = Some(task.run());
+                self.tasks[ix].agent_terminal = Some(view);
+            }
+            Err(error) => {
+                self.tasks[ix].task.transition(Status::Failed);
+                self.error = Some(error.to_string());
+                self.save_task(ix);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_pending(&mut self, id: &str, pending: bool, cx: &mut Context<Self>) {
+        let Some(ix) = self
+            .tasks
+            .iter()
+            .position(|view| view.task.id() == id && !view.archiving)
+        else {
+            return;
+        };
+        if pending {
+            self.tasks[ix].task.mark_pending();
+        } else {
+            self.tasks[ix].task.mark_handled();
+            cx.dismiss_system_notification(&format!("fay-task-{id}"));
+        }
+        self.save_task(ix);
+        cx.notify();
+    }
+
+    pub(crate) fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.index() else {
+            return;
+        };
+        if self.tasks[ix].terminal.is_some()
+            || self.tasks[ix].archiving
+            || self.tasks[ix].task.is_archived()
+        {
+            return;
+        }
+        let path = self.tasks[ix].task.worktree().to_path_buf();
+        match fay::terminal::Terminal::open(
+            &path,
+            crate::components::terminal_view::palette(cx.theme()),
+        ) {
+            Ok(terminal) => {
+                self.tasks[ix].terminal =
+                    Some(cx.new(|cx| TerminalView::new(Arc::new(terminal), window, cx)))
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks.iter().any(|v| v.archiving) {
+            self.error = Some("正在归档会话，请完成后再退出。".into());
+            cx.notify();
+            return;
+        }
+        let active = self.tasks.iter().any(|v| {
+            [&v.agent_terminal, &v.terminal]
+                .into_iter()
+                .flatten()
+                .any(|t| !t.read(cx).terminal().closed())
+        });
+        let dirty = self.tasks.iter().any(|v| v.dirty);
+        if !active && !dirty {
+            self.finish_quit(cx);
+            return;
+        }
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog.confirm().title("退出 fay？")
+                .child("正在运行的 Agent 和终端会停止，未保存的编辑会丢失。任务、会话记录和 worktree 会保留。")
+                .ok_text("停止任务并退出").cancel_text("继续工作")
+                .on_ok(move |_, _, cx| { let _ = view.update(cx, |this, cx| this.finish_quit(cx)); true })
+        });
+    }
+
+    pub(crate) fn finish_quit(&mut self, cx: &mut Context<Self>) {
+        for ix in 0..self.tasks.len() {
+            if self.tasks[ix].task.status().active() && !self.tasks[ix].task.is_external() {
+                self.tasks[ix].task.transition(Status::Interrupted);
+            }
+            self.save_task(ix);
+        }
+        let terminals: Vec<_> = self
+            .tasks
+            .iter()
+            .flat_map(|view| [&view.terminal, &view.agent_terminal])
+            .flatten()
+            .map(|view| view.read(cx).terminal())
+            .collect();
+        let (done, wait) = mpsc::channel();
+        let _ = self.persist.send(Persist::Flush(done));
+        cx.spawn(async move |_, cx| {
+            let _ = smol::unblock(move || {
+                for terminal in terminals {
+                    terminal.shutdown();
+                }
+                wait.recv_timeout(std::time::Duration::from_secs(3))
+            })
+            .await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
+    pub(crate) fn request_archive(
+        &mut self,
+        closure: Closure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.index() else {
+            return;
+        };
+        if self.tasks[ix].task.is_archived() || self.tasks.iter().any(|v| v.archiving) {
+            return;
+        }
+        if closure == Closure::Completed && !self.tasks[ix].task.imported() {
+            let id = self.tasks[ix].task.id().to_owned();
+            let title = self.tasks[ix].task.title().to_owned();
+            let path = self.tasks[ix].task.worktree().display().to_string();
+            let message = if self.tasks[ix].task.uses_existing_directory() {
+                format!(
+                    "{title}\n\nFay 会停止这个会话的终端，并归档会话。原目录、文件和 Git 分支都会保留：\n{path}"
+                )
+            } else {
+                format!(
+                    "{title}\n\nFay 会停止这个会话的终端，并清理其独占 worktree：\n{path}\n\n对话记录和 Git 分支会保留。共享目录不会删除；未提交或被忽略的文件会阻止清理。"
+                )
+            };
+            let owner = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |dialog, _, _| {
+                let owner = owner.clone();
+                let id = id.clone();
+                dialog
+                    .confirm()
+                    .title("完成并归档会话？")
+                    .child(message.clone())
+                    .ok_text("完成并归档")
+                    .cancel_text("取消")
+                    .on_ok(move |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.archive_conversation(id.clone(), closure, window, cx)
+                        });
+                        true
+                    })
+            });
+        } else {
+            self.archive_conversation(self.tasks[ix].task.id().to_owned(), closure, window, cx);
+        }
+    }
+
+    pub(crate) fn archive_conversation(
+        &mut self,
+        id: String,
+        closure: Closure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.tasks.iter().position(|v| v.task.id() == id) else {
+            return;
+        };
+        if self.tasks[ix].task.is_archived() || self.tasks.iter().any(|v| v.archiving) {
+            return;
+        }
+        if self.history_importing || self.creating {
+            self.error = Some("请等待会话同步或创建完成后再归档。".into());
+            cx.notify();
+            return;
+        }
+        if self.tasks[ix].dirty || self.tasks[ix].saving || self.tasks[ix].file_loading {
+            self.error = Some("请先保存或放弃当前编辑，并等待文件操作完成后再归档。".into());
+            cx.notify();
+            return;
+        }
+        self.tasks[ix].archiving = true;
+        self.error = None;
+        self.history_status = None;
+        let terminals: Vec<_> = [&self.tasks[ix].agent_terminal, &self.tasks[ix].terminal]
+            .into_iter()
+            .flatten()
+            .map(|view| view.read(cx).terminal())
+            .collect();
+        let task = self.tasks[ix].task.clone();
+        let peers: Vec<_> = self.tasks.iter().map(|v| v.task.clone()).collect();
+        let store = self.store.clone();
+        let (done, wait) = mpsc::channel();
+        let _ = self.persist.send(Persist::Flush(done));
+        cx.dismiss_system_notification(&format!("fay-task-{id}"));
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, final_task) = smol::unblock(move || {
+                let mut task = task;
+                let result = (|| -> anyhow::Result<(bool, Option<String>)> {
+                    // Flush old saves and reject late process events while the conversation closes.
+                    wait.recv_timeout(std::time::Duration::from_secs(5))?;
+                    for terminal in terminals {
+                        terminal.shutdown();
+                        anyhow::ensure!(
+                            terminal.exit_success().is_some(),
+                            "终端尚未停止，worktree 已保留。"
+                        );
+                    }
+                    search::capture_session(store.root(), &mut task)?;
+                    // A missing native file must not erase previously indexed messages.
+                    let _ = search::index_task(&store, &task);
+                    task.archive(closure);
+                    // Persist first: a crash during cleanup must never reopen a removed directory.
+                    if let Err(error) = store.save(&task) {
+                        task.unarchive();
+                        return Err(error);
+                    }
+                    let removed = if closure == Closure::Completed {
+                        match worktree::remove_for_completion(
+                            &task,
+                            &peers,
+                            &worktree::default_root(),
+                            &store.root().join("worktrees"),
+                        ) {
+                            Ok(removed) => removed,
+                            Err(error) => {
+                                if std::fs::symlink_metadata(task.worktree()).is_err_and(|error| {
+                                    error.kind() == std::io::ErrorKind::NotFound
+                                }) {
+                                    return Ok((
+                                        true,
+                                        Some(format!(
+                                            "会话已归档，目录已移除，但 Git 清理报告错误：{error}"
+                                        )),
+                                    ));
+                                }
+                                task.unarchive();
+                                task.transition(Status::Interrupted);
+                                store.save(&task)?;
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    Ok((removed, None))
+                })();
+                (result, task)
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(ix) = this.tasks.iter().position(|v| v.task.id() == id) {
+                    this.tasks[ix].archiving = false;
+                    this.tasks[ix].task = final_task;
+                    match result {
+                        Ok((removed, warning)) => {
+                            this.error = warning;
+                            this.tasks[ix].terminal_run = None;
+                            this.tasks[ix].agent_terminal = None;
+                            this.tasks[ix].terminal = None;
+                            this.tasks[ix].document = None;
+                            this.tasks[ix].show_code = false;
+                            this.tasks[ix].archive_preview = None;
+                            this.history_status = Some(
+                                if removed {
+                                    "会话已完成并归档，worktree 已删除，Git 分支已保留。"
+                                } else {
+                                    "会话已归档，原目录已保留。"
+                                }
+                                .into(),
+                            );
+                            if this.selected.as_deref() == Some(id.as_str()) {
+                                this.archived = true;
+                                this.inbox = false;
+                                this.project_filter = None;
+                                this.focus.focus(window, cx);
+                                this.load_archive(ix, window, cx);
+                            }
+                            if this.searching {
+                                this.query_search(window, cx);
+                            }
+                        }
+                        Err(error) => {
+                            this.tasks[ix].task.transition(Status::Interrupted);
+                            this.error = Some(format!("未能归档：{error}"));
+                            this.save_task(ix);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn load_archive(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks[ix].archive_preview.is_some() {
+            return;
+        }
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(false)
+                .soft_wrap(true)
+        });
+        editor.update(cx, |state, cx| {
+            state.set_value("正在读取已保存的对话…", window, cx)
+        });
+        self.tasks[ix].archive_preview = Some(editor.clone());
+        let store = self.store.clone();
+        let task = self.tasks[ix].task.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = smol::unblock(move || {
+                if task.is_external() {
+                    let _ = search::index_task(&store, &task);
+                }
+                store.conversation_text(task.id()).map(|text| {
+                    text.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                        format!(
+                            "{}\n\n{}",
+                            task.prompt(),
+                            task.external_preview().unwrap_or("暂无保存的对话正文。")
+                        )
+                    })
+                })
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(text) => editor.update(cx, |state, cx| state.set_value(text, window, cx)),
+                    Err(error) => {
+                        editor.update(cx, |state, cx| {
+                            state.set_value("无法读取已保存的对话。", window, cx)
+                        });
+                        this.error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn unarchive_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.index() else {
+            return;
+        };
+        if !self.tasks[ix].task.is_archived() {
+            return;
+        }
+        if !self.tasks[ix].task.worktree().is_dir() {
+            self.error =
+                Some("原 worktree 已删除。已归档的对话仍可查看和搜索；请新建会话继续工作。".into());
+            cx.notify();
+            return;
+        }
+        self.tasks[ix].task.unarchive();
+        self.save_task(ix);
+        self.archived = false;
+        self.error = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn resume_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.index() else {
+            return;
+        };
+        let id = self.tasks[ix].task.id().to_owned();
+        let owner = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let owner = owner.clone(); let id = id.clone();
+            dialog.confirm().title("在 Fay 中继续此会话？")
+                .child("请先在原应用中停止同一会话，避免两个 Agent 同时修改文件。Fay 会在原目录恢复 Claude Code。")
+                .ok_text("在 Fay 中继续").cancel_text("取消")
+                .on_ok(move |_, window, cx| {
+                    let _ = owner.update(cx, |this, cx| {
+                        if let Some(ix) = this.tasks.iter().position(|v| v.task.id() == id) { this.run(ix, window, cx); }
+                    }); true
+                })
+        });
+    }
+}
