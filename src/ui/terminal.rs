@@ -11,6 +11,10 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder, *};
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
+actions!(terminal, [SendTab, SendBackTab]);
+/// The window root binds Tab to focus navigation; bindings in this deeper context win, so the CLI receives Tab.
+pub const KEY_CONTEXT: &str = "Terminal";
+
 pub struct Submitted;
 pub struct TerminalView {
     terminal: Arc<Terminal>,
@@ -81,13 +85,7 @@ impl TerminalView {
                     screen.styled_screen()
                 })
                 .await;
-                if this
-                    .update(cx, |this, cx| {
-                        this.rows = rows;
-                        cx.notify();
-                    })
-                    .is_err()
-                {
+                if this.update(cx, |this, cx| this.set_rows(rows, cx)).is_err() {
                     break;
                 }
                 terminal.wait_for_change().await;
@@ -95,6 +93,19 @@ impl TerminalView {
                 smol::Timer::after(Duration::from_millis(16)).await;
             }
         }));
+    }
+    /// Row entities must be notified here, outside a frame: GPUI drops a notify issued while drawing, and the cached row stays stale.
+    fn set_rows(&mut self, rows: Vec<ScreenLine>, cx: &mut Context<Self>) {
+        for (row, line) in self.row_views.iter().zip(&rows) {
+            if row.read(cx).line != *line {
+                row.update(cx, |row, cx| {
+                    row.line = line.clone();
+                    cx.notify();
+                });
+            }
+        }
+        self.rows = rows;
+        cx.notify();
     }
     fn write(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let error = self.terminal.write(bytes).err().map(|e| e.to_string());
@@ -111,13 +122,19 @@ impl TerminalView {
         }
     }
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
             self.error = self
                 .terminal
                 .paste(&text)
                 .err()
                 .map(|error| error.to_string());
             cx.notify();
+        } else if has_image(&item) {
+            // Claude Code and Codex read an image from the system clipboard when they receive Ctrl-V.
+            self.write(&[0x16], cx);
         }
     }
     fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -142,6 +159,9 @@ impl TerminalView {
                 vec![key.key.as_bytes()[0] & 0x1f]
             } else {
                 match key.key.as_str() {
+                    name if key.modifiers.alt && option_edit(name).is_some() => {
+                        option_edit(name).unwrap_or_default().to_vec()
+                    }
                     "enter" => {
                         cx.emit(Submitted);
                         if key.modifiers.shift || key.modifiers.alt {
@@ -152,13 +172,6 @@ impl TerminalView {
                     }
                     "backspace" => vec![127],
                     "escape" => vec![27],
-                    "tab" => {
-                        if key.modifiers.shift {
-                            b"\x1b[Z".to_vec()
-                        } else {
-                            vec![9]
-                        }
-                    }
                     "up" => {
                         if app {
                             b"\x1bOA".to_vec()
@@ -284,6 +297,22 @@ impl TerminalView {
         {
             cx.open_url(&url);
         }
+    }
+}
+
+fn has_image(item: &ClipboardItem) -> bool {
+    item.entries()
+        .iter()
+        .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
+}
+
+/// Option word editing as macOS Terminal and iTerm send it by default, which readline and Claude Code understand.
+fn option_edit(key: &str) -> Option<&'static [u8]> {
+    match key {
+        "left" => Some(b"\x1bb"),
+        "right" => Some(b"\x1bf"),
+        "backspace" => Some(b"\x1b\x7f"),
+        _ => None,
     }
 }
 
@@ -452,22 +481,20 @@ impl Render for TerminalView {
             selection_color,
             palette,
         };
+        // New entities have no cached frame, so appearance changes take effect in this same draw.
+        if self
+            .row_views
+            .first()
+            .is_some_and(|row| row.read(cx).appearance != appearance)
+        {
+            self.row_views.clear();
+        }
         self.row_views.truncate(self.rows.len());
-        for (index, line) in self.rows.iter().enumerate() {
-            if let Some(row) = self.row_views.get(index) {
-                if row.read(cx).line != *line || row.read(cx).appearance != appearance {
-                    row.update(cx, |row, cx| {
-                        row.line = line.clone();
-                        row.appearance = appearance.clone();
-                        cx.notify();
-                    });
-                }
-            } else {
-                self.row_views.push(cx.new(|_| TerminalRow {
-                    line: line.clone(),
-                    appearance: appearance.clone(),
-                }));
-            }
+        for line in &self.rows[self.row_views.len()..] {
+            self.row_views.push(cx.new(|_| TerminalRow {
+                line: line.clone(),
+                appearance: appearance.clone(),
+            }));
         }
         let background = rgb(palette.color(Color::Named(NamedColor::Background)));
         let foreground = rgb(palette.color(Color::Named(NamedColor::Foreground)));
@@ -535,6 +562,11 @@ impl Render for TerminalView {
                     .py_3()
                     .overflow_hidden()
                     .track_focus(&self.focus)
+                    .key_context(KEY_CONTEXT)
+                    .on_action(cx.listener(|this, _: &SendTab, _, cx| this.write(b"\t", cx)))
+                    .on_action(
+                        cx.listener(|this, _: &SendBackTab, _, cx| this.write(b"\x1b[Z", cx)),
+                    )
                     .on_key_down(cx.listener(Self::key))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         focus.focus(window, cx)
@@ -575,8 +607,7 @@ impl Render for TerminalView {
                             .unwrap_or(false);
                         let can_paste = cx
                             .read_from_clipboard()
-                            .and_then(|item| item.text())
-                            .is_some();
+                            .is_some_and(|item| item.text().is_some() || has_image(&item));
                         let copy_view = menu_view.clone();
                         let paste_view = menu_view.clone();
                         let select_view = menu_view.clone();
@@ -907,7 +938,9 @@ pub fn palette(theme: &Theme) -> TerminalPalette {
 
 #[cfg(test)]
 mod tests {
-    use super::{background_runs, grid_position, palette, scroll_lines, selection_kind};
+    use super::{
+        background_runs, grid_position, option_edit, palette, scroll_lines, selection_kind,
+    };
     use alacritty_terminal::selection::SelectionType;
     use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
     use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
@@ -1050,6 +1083,15 @@ mod tests {
                 .any(|(range, color)| *color == selection && *range == (1..9)),
             "the selected mixed-width text uses a continuous background"
         );
+    }
+
+    #[test]
+    fn option_arrows_and_backspace_edit_by_word_like_native_terminals() {
+        assert_eq!(option_edit("left"), Some(&b"\x1bb"[..]));
+        assert_eq!(option_edit("right"), Some(&b"\x1bf"[..]));
+        assert_eq!(option_edit("backspace"), Some(&b"\x1b\x7f"[..]));
+        assert_eq!(option_edit("up"), None);
+        assert_eq!(option_edit("a"), None);
     }
 
     #[test]

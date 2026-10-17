@@ -102,6 +102,16 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("ctrl-tab", NextConversationTab, None),
                 KeyBinding::new("ctrl-shift-tab", PreviousConversationTab, None),
                 KeyBinding::new("escape", CloseSearch, Some("ConversationSearch")),
+                KeyBinding::new(
+                    "tab",
+                    ui::terminal::SendTab,
+                    Some(ui::terminal::KEY_CONTEXT),
+                ),
+                KeyBinding::new(
+                    "shift-tab",
+                    ui::terminal::SendBackTab,
+                    Some(ui::terminal::KEY_CONTEXT),
+                ),
             ]);
             cx.set_menus(vec![Menu {
                 disabled: false,
