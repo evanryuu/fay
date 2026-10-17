@@ -173,10 +173,18 @@ impl Store {
                     && task.session() == session.session()
                     && (!task.imported() || task.agent_home() == session.agent_home())
             }) {
-                let before_activity = (task.last_activity_ms, task.activity_inferred);
+                let before = (
+                    task.last_activity_ms,
+                    task.activity_inferred,
+                    task.title.clone(),
+                );
                 task.sync_history_activity(&session);
-                let activity_changed =
-                    before_activity != (task.last_activity_ms, task.activity_inferred);
+                let changed = before
+                    != (
+                        task.last_activity_ms,
+                        task.activity_inferred,
+                        task.title.clone(),
+                    );
                 if task.imported() {
                     // A missing native directory cannot disprove its saved Git identity.
                     // Existing plain directories, however, must lose stale project grouping.
@@ -196,7 +204,7 @@ impl Store {
                         "UPDATE tasks SET body=?2,updated=MAX(updated,?3) WHERE id=?1",
                         params![task.id(), serde_json::to_string(task)?, updated],
                     )?;
-                } else if activity_changed {
+                } else if changed {
                     transaction.execute(
                         "UPDATE tasks SET body=?2 WHERE id=?1",
                         params![task.id(), serde_json::to_string(task)?],

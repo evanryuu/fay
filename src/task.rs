@@ -133,6 +133,9 @@ pub struct Task {
     pub(crate) closure: Option<Closure>,
     #[serde(default)]
     external: Option<ExternalState>,
+    /// 占位名称会跟随原生会话的标题，用户在 Fay 里起的名字不会被覆盖
+    #[serde(default)]
+    placeholder_title: bool,
 }
 
 impl Task {
@@ -169,6 +172,7 @@ impl Task {
             agent_home: None,
             closure: None,
             external: None,
+            placeholder_title: false,
         }
     }
     pub fn in_directory(
@@ -183,6 +187,9 @@ impl Task {
         task.branch = branch;
         task.existing_directory = true;
         task
+    }
+    pub fn use_history_title(&mut self) {
+        self.placeholder_title = true;
     }
     pub fn uses_existing_directory(&self) -> bool {
         self.existing_directory
@@ -212,6 +219,13 @@ impl Task {
     }
     pub fn sync_history_activity(&mut self, source: &Self) {
         self.restore_attention_time();
+        // 原生会话还没有对话时，标题只是「Claude · 会话 ID」这种兜底名，不比占位名更有用
+        if self.placeholder_title
+            && self.session == source.session
+            && !source.prompt.trim().is_empty()
+        {
+            self.title = source.title.clone();
+        }
         if self.activity_inferred && source.last_activity_ms > 0 {
             self.last_activity_ms = source.last_activity_ms;
             self.activity_inferred = source.activity_inferred;
@@ -620,6 +634,38 @@ mod tests {
             AgentKind::Claude,
             "claude".into(),
         )
+    }
+
+    #[test]
+    fn blank_conversation_takes_the_native_title_but_named_ones_keep_theirs() {
+        let mut blank = Task::in_directory(
+            "新会话".into(),
+            ".".into(),
+            "main".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        blank.use_history_title();
+        blank.set_session(blank.id().to_owned());
+        let mut history = blank.clone();
+        history.title = "Claude · 12345678".into();
+        blank.sync_history_activity(&history);
+        assert_eq!(blank.title(), "新会话", "没有对话时不换成兜底名");
+
+        history.prompt = "看下 DUO 适配的 bug".into();
+        history.title = "看下 DUO 适配的 bug".into();
+        blank.sync_history_activity(&history);
+        assert_eq!(blank.title(), "看下 DUO 适配的 bug");
+        history.title = "Review DUO adaptation bugs".into();
+        blank.sync_history_activity(&history);
+        assert_eq!(blank.title(), "Review DUO adaptation bugs");
+
+        let mut named = task();
+        named.set_session("named".into());
+        let mut history = named.clone();
+        history.title = "原生标题".into();
+        named.sync_history_activity(&history);
+        assert_eq!(named.title(), "task");
     }
 
     #[test]
