@@ -943,10 +943,10 @@ impl Workspace {
         self.creating = true;
         self.error = None;
         let mut task = AgentTask::new(title, prompt, repository.clone(), self.agent, executable);
-        let root = self.store.root().join("worktrees");
         cx.spawn_in(window, async move |this, cx| {
             let result = smol::unblock(move || -> anyhow::Result<AgentTask> {
-                let path = worktree::create(&repository, &base, task.branch(), &root, task.id())?;
+                let path =
+                    worktree::create(&repository, &base, task.branch(), &worktree::default_root())?;
                 task.set_worktree(path);
                 history::resolve_locations(std::slice::from_mut(&mut task));
                 Ok(task)
@@ -2188,7 +2188,12 @@ impl Workspace {
                         return Err(error);
                     }
                     let removed = if closure == Closure::Completed {
-                        match worktree::remove_for_completion(&task, &peers, store.root()) {
+                        match worktree::remove_for_completion(
+                            &task,
+                            &peers,
+                            &worktree::default_root(),
+                            &store.root().join("worktrees"),
+                        ) {
                             Ok(removed) => removed,
                             Err(error) => {
                                 if std::fs::symlink_metadata(task.worktree()).is_err_and(|error| {

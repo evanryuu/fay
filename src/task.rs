@@ -8,6 +8,27 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Branch `fay/<ASCII words of the title>-<first 4 id digits>`, which also names the worktree directory.
+fn branch_name(title: &str, id: &str) -> String {
+    let mut slug = String::new();
+    for word in title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        if !slug.is_empty() && slug.len() + 1 + word.len() > 32 {
+            break;
+        }
+        if !slug.is_empty() {
+            slug.push('-');
+        }
+        slug.extend(word.chars().take(32).map(|c| c.to_ascii_lowercase()));
+    }
+    if slug.is_empty() {
+        slug.push_str("task");
+    }
+    format!("fay/{slug}-{}", &id[..4])
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentKind {
     #[default]
@@ -124,7 +145,7 @@ impl Task {
     ) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
         Self {
-            branch: format!("agent/{}", &id[..12]),
+            branch: branch_name(&title, &id),
             id,
             title,
             prompt,
@@ -430,6 +451,26 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_names_read_like_the_task_title_and_stay_short() {
+        let id = "0cd4bd30-4d72-4402-bb12-449067a8c459";
+        assert_eq!(
+            branch_name("Fix login page tests", id),
+            "fay/fix-login-page-tests-0cd4"
+        );
+        assert_eq!(
+            branch_name("项目中的终端太卡了，没有原生 Claude Code 流畅", id),
+            "fay/claude-code-0cd4"
+        );
+        assert_eq!(branch_name("为登录页添加测试", id), "fay/task-0cd4");
+        let long = branch_name(&"word ".repeat(20), id);
+        assert!(long.len() <= "fay/".len() + 32 + "-0cd4".len());
+        assert_eq!(
+            branch_name(&"a".repeat(80), id),
+            format!("fay/{}-0cd4", "a".repeat(32))
+        );
+    }
 
     #[test]
     fn directory_conversations_keep_their_mode_and_independent_identity() {
