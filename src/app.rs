@@ -3811,6 +3811,7 @@ fn directory_conversation(
     anyhow::ensure!(output.status.success(), "项目不是有效的 Git 工作目录");
     let branch = String::from_utf8(output.stdout)?.trim().to_owned();
     let mut task = AgentTask::in_directory("新会话".into(), directory, branch, agent, executable);
+    task.use_history_title();
     history::resolve_locations(std::slice::from_mut(&mut task));
     Ok(task)
 }
