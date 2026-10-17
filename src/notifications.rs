@@ -1,5 +1,5 @@
 //! Await macOS authorization and report submission errors; GPUI retains the click delegate.
-use fay::task::{Status, Task};
+use fay::session::task::{Status, Task};
 use gpui_kit::SystemNotification;
 
 #[derive(Clone)]
@@ -184,7 +184,7 @@ mod tests {
             "通知目标".into(),
             "任务".into(),
             "/worktree".into(),
-            fay::task::AgentKind::Claude,
+            fay::session::task::AgentKind::Claude,
             "claude".into(),
         );
         task.start();
@@ -198,7 +198,7 @@ mod tests {
         assert!(ticket.current(&task));
         task.acknowledge();
         assert!(!ticket.current(&task));
-        task.archive(fay::task::Closure::Archived);
+        task.archive(fay::session::task::Closure::Archived);
         assert!(!ticket.current(&task));
     }
     #[test]
@@ -261,7 +261,7 @@ mod tests {
         task.transition(Status::Waiting);
         let newest = Ticket::waiting(&task);
         assert!(newest.current(&task));
-        task.archive(fay::task::Closure::Archived);
+        task.archive(fay::session::task::Closure::Archived);
         assert!(!newest.current(&task));
     }
 

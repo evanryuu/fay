@@ -1,7 +1,7 @@
 //! Index user and assistant text from native conversations, verifying session identity.
 use crate::{
-    store::Store,
-    task::{AgentKind, Task},
+    session::task::{AgentKind, Task},
+    storage::store::Store,
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
@@ -339,7 +339,7 @@ fn read_transcript(
                     && value["payload"]["id"].as_str() == Some(session)
                     && value["payload"]["source"]
                         .as_str()
-                        .is_some_and(crate::history::primary_codex_source)
+                        .is_some_and(crate::session::history::primary_codex_source)
             }
             AgentKind::Pi => value["type"] == "session",
         };

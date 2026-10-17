@@ -11,6 +11,10 @@ publish = false
 default = ["desktop"]
 desktop = ["dep:gpui-kit", "dep:smol", "dep:chrono", "dep:rust-embed", "dep:objc2", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2"]
 
+[lib]
+name = "fay"
+path = "src/core/lib.rs"
+
 [[bin]]
 name = "fay"
 path = "src/main.rs"

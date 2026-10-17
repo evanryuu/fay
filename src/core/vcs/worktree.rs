@@ -1,4 +1,4 @@
-use crate::task::Task;
+use crate::session::task::Task;
 use anyhow::{Context, Result, bail};
 use std::{
     path::{Path, PathBuf},
@@ -292,7 +292,7 @@ fn resolve_existing_ancestor(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::AgentKind;
+    use crate::session::task::AgentKind;
 
     fn managed_task() -> (tempfile::TempDir, PathBuf, Task) {
         let temp = tempfile::tempdir().unwrap();

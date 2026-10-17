@@ -1,6 +1,6 @@
 use fay::{
     agent::{self, Event},
-    task::{AgentKind, Task},
+    session::task::{AgentKind, Task},
 };
 use std::{
     path::PathBuf,

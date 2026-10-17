@@ -1,8 +1,8 @@
 //! Local Claude hooks enqueue status only; the desktop owns task and unread state.
 use crate::{
-    history, search,
-    store::Store,
-    task::{AgentKind, Status, Task},
+    session::task::{AgentKind, Status, Task},
+    session::{history, search},
+    storage::store::Store,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -290,7 +290,7 @@ impl ClaudeEvent {
             search::brief(value["last_assistant_message"].as_str().unwrap_or_default())
         };
         Ok(Some(Self {
-            at_ms: crate::task::now_ms(),
+            at_ms: crate::session::task::now_ms(),
             sequence: 0,
             session: session.to_owned(),
             home,

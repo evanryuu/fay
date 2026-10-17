@@ -1,4 +1,4 @@
-use fay::task::Task;
+use crate::session::task::Task;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -6,14 +6,14 @@ use std::{
 
 /// View navigation only: tab operations never own or stop a CLI process.
 #[derive(Default)]
-pub(crate) struct ConversationTabs {
+pub struct ConversationTabs {
     ids: Vec<String>,
     selected: Option<String>,
     last_selected: BTreeMap<PathBuf, String>,
 }
 
 impl ConversationTabs {
-    pub(crate) fn sync<'a>(&mut self, tasks: impl Iterator<Item = &'a Task>) {
+    pub fn sync<'a>(&mut self, tasks: impl Iterator<Item = &'a Task>) {
         let tasks: Vec<_> = tasks.collect();
         // Keep opened identities even when history refresh changes their checkout path.
         self.ids
@@ -28,7 +28,7 @@ impl ConversationTabs {
         }
     }
 
-    pub(crate) fn open<'a>(&mut self, task: &Task, tasks: impl Iterator<Item = &'a Task>) {
+    pub fn open<'a>(&mut self, task: &Task, tasks: impl Iterator<Item = &'a Task>) {
         self.sync(tasks);
         if !self.ids.iter().any(|id| id == task.id()) {
             self.ids.push(task.id().to_owned());
@@ -38,7 +38,7 @@ impl ConversationTabs {
             .insert(task.checkout().to_path_buf(), task.id().to_owned());
     }
 
-    pub(crate) fn switch<'a>(
+    pub fn switch<'a>(
         &mut self,
         path: &Path,
         tasks: impl Iterator<Item = &'a Task>,
@@ -63,15 +63,15 @@ impl ConversationTabs {
         self.selected.clone()
     }
 
-    pub(crate) fn ids(&self) -> &[String] {
+    pub fn ids(&self) -> &[String] {
         &self.ids
     }
 
-    pub(crate) fn selected(&self) -> Option<&str> {
+    pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
     }
 
-    pub(crate) fn close(&mut self, id: &str) -> Option<String> {
+    pub fn close(&mut self, id: &str) -> Option<String> {
         if let Some(index) = self.ids.iter().position(|item| item == id) {
             self.ids.remove(index);
             self.last_selected.retain(|_, selected| selected != id);
@@ -86,7 +86,7 @@ impl ConversationTabs {
         self.selected.clone()
     }
 
-    pub(crate) fn adjacent(&self, backwards: bool) -> Option<String> {
+    pub fn adjacent(&self, backwards: bool) -> Option<String> {
         let ids = self.ids();
         if ids.is_empty() {
             return None;
@@ -107,7 +107,7 @@ impl ConversationTabs {
 #[cfg(test)]
 mod tests {
     use super::ConversationTabs;
-    use fay::task::{AgentKind, Task};
+    use crate::session::task::{AgentKind, Task};
 
     fn task(path: &str) -> Task {
         let mut task = Task::new(
@@ -168,7 +168,7 @@ mod tests {
     fn closing_a_tab_keeps_its_running_task_and_does_not_reopen_it_on_group_switch() {
         let mut tasks = [task("/project"), task("/project")];
         tasks[0].start();
-        tasks[0].transition(fay::task::Status::Running);
+        tasks[0].transition(crate::session::task::Status::Running);
         let run = tasks[0].run();
         let mut tabs = ConversationTabs::default();
         tabs.open(&tasks[1], tasks.iter());
@@ -187,7 +187,7 @@ mod tests {
         let mut tabs = ConversationTabs::default();
         tabs.open(&tasks[1], tasks.iter());
         tabs.open(&tasks[0], tasks.iter());
-        tasks[0].archive(fay::task::Closure::Archived);
+        tasks[0].archive(crate::session::task::Closure::Archived);
         assert_eq!(
             tabs.switch(tasks[0].checkout(), tasks.iter(), false)
                 .as_deref(),
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn refreshing_history_or_archive_filters_does_not_open_conversations() {
         let mut tasks = [task("/project"), task("/project"), task("/project")];
-        tasks[2].archive(fay::task::Closure::Archived);
+        tasks[2].archive(crate::session::task::Closure::Archived);
         let mut tabs = ConversationTabs::default();
         tabs.open(&tasks[0], tasks[..1].iter());
         tabs.switch(tasks[0].checkout(), tasks.iter(), false);

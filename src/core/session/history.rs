@@ -1,7 +1,7 @@
 //! Discover local primary conversations without modifying native CLI history.
 use crate::{
     agent,
-    task::{AgentKind, Status, Task},
+    session::task::{AgentKind, Status, Task},
 };
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};

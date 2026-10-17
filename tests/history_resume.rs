@@ -28,7 +28,7 @@ fn resume_uses_the_last_primary_conversation_directory_not_startup_metadata() {
             .join("\n"),
     )
     .unwrap();
-    let discovery = fay::history::discover_in(&home, &root.join("empty-codex")).unwrap();
+    let discovery = fay::session::history::discover_in(&home, &root.join("empty-codex")).unwrap();
     let task = &discovery.sessions()[0].0;
     assert_eq!(task.worktree(), cwd);
     let mut stale = task.clone();
@@ -43,6 +43,6 @@ fn resume_uses_the_last_primary_conversation_directory_not_startup_metadata() {
         json!({"type":"user","sessionId":id,"cwd":root,"message":{"content":"work here now"}})
     ));
     fs::write(&transcript, text).unwrap();
-    let discovery = fay::history::discover_in(&home, &root.join("empty-codex")).unwrap();
+    let discovery = fay::session::history::discover_in(&home, &root.join("empty-codex")).unwrap();
     assert_eq!(discovery.sessions()[0].0.worktree(), root);
 }

@@ -1,4 +1,4 @@
-use fay::task::Status;
+use fay::session::task::Status;
 use gpui_kit::{
     Animation, AnimationExt, Div, Hsla, IntoElement, ParentElement, Styled, Transformation,
     assets::IconName,

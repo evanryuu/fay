@@ -2,7 +2,7 @@ mod app;
 mod notifications;
 mod ui;
 
-use fay::store::Store;
+use fay::storage::store::Store;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 use std::{path::PathBuf, sync::Arc};
@@ -58,7 +58,7 @@ fn main() -> anyhow::Result<()> {
                 .read_to_string(&mut payload)
                 .is_ok()
             {
-                let _ = fay::external::record(
+                let _ = fay::integrations::external::record(
                     std::path::Path::new(&args[2]),
                     std::path::Path::new(&args[3]),
                     &payload,

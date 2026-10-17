@@ -1,7 +1,7 @@
 use fay::{
-    external::{self, ClaudeEvent, Monitor},
-    store::Store,
-    task::{Closure, Status},
+    integrations::external::{self, ClaudeEvent, Monitor},
+    session::task::{Closure, Status},
+    storage::store::Store,
 };
 use serde_json::{Value, json};
 use std::{
@@ -303,7 +303,7 @@ fn resume_uses_the_last_primary_conversation_directory_not_startup_metadata() {
             .join("\n"),
     )
     .unwrap();
-    let tasks = fay::history::discover_in(&f.home, &initial.join("empty-codex")).unwrap();
+    let tasks = fay::session::history::discover_in(&f.home, &initial.join("empty-codex")).unwrap();
     assert_eq!(tasks.sessions()[0].0.worktree(), f.cwd);
     let mut stale = tasks.sessions()[0].0.clone();
     stale.set_worktree(initial.to_path_buf());
@@ -320,7 +320,7 @@ fn resume_uses_the_last_primary_conversation_directory_not_startup_metadata() {
         json!({"type":"user","sessionId":f.id,"cwd":initial,"message":{"content":"work here now"}})
     ));
     fs::write(&f.transcript, text).unwrap();
-    let tasks = fay::history::discover_in(&f.home, &initial.join("empty-codex")).unwrap();
+    let tasks = fay::session::history::discover_in(&f.home, &initial.join("empty-codex")).unwrap();
     assert_eq!(tasks.sessions()[0].0.worktree(), initial);
 }
 

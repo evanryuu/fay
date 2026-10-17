@@ -5,18 +5,20 @@ use crate::{
     ui::{
         brand::{self, PuppyIllustration},
         conversation,
-        conversation_tabs::ConversationTabs,
         terminal::TerminalView,
     },
 };
 use fay::{
     agent::{self, Envelope, Event},
-    editor::Document,
-    external::{self, ClaudeEvent, Monitor},
-    history, search,
-    store::Store,
-    task::{AgentKind, Closure, Status, Task as AgentTask},
-    worktree,
+    document::Document,
+    integrations::external::{self, ClaudeEvent, Monitor},
+    session::{
+        history, search,
+        tabs::ConversationTabs,
+        task::{AgentKind, Closure, Status, Task as AgentTask},
+    },
+    storage::store::Store,
+    vcs::worktree,
 };
 use gpui_kit::component::{
     button::*,
@@ -3863,7 +3865,7 @@ fn conversation_title(custom: &str, prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{conversation_title, directory_conversation};
-    use fay::task::AgentKind;
+    use fay::session::task::AgentKind;
 
     #[test]
     fn direct_conversation_preserves_checkout_subdirectory_and_git_state() {
