@@ -80,6 +80,13 @@ pub fn launch(
         "原会话目录不存在，无法恢复：{}",
         task.worktree().display()
     );
+    if task.agent() == AgentKind::Codex
+        && task.uses_existing_directory()
+        && task.run() > 1
+        && task.session().is_none()
+    {
+        bail!("尚未取得原会话 ID，无法安全恢复");
+    }
     let run_root = data_root.join("sessions").join(task.id());
     fs::create_dir_all(&run_root)?;
     let event_file = run_root.join(format!("events-{}.jsonl", task.run()));
@@ -128,7 +135,10 @@ pub fn launch(
             if let Some(session) = task.session() {
                 command.args(["--resume", session]);
             } else {
-                command.args(["--session-id", task.id(), "--", task.prompt()]);
+                command.args(["--session-id", task.id()]);
+                if !task.prompt().is_empty() {
+                    command.args(["--", task.prompt()]);
+                }
             }
         }
         AgentKind::Codex => {
@@ -169,7 +179,7 @@ pub fn launch(
                 } else {
                     command.arg("--last");
                 }
-            } else {
+            } else if !task.prompt().is_empty() {
                 command.arg("--");
                 command.arg(task.prompt());
             }
@@ -190,7 +200,7 @@ export default function (pi: any) {
             command.arg(extension);
             command.arg("--session");
             command.arg(run_root.join("pi-session.jsonl"));
-            if task.run() == 1 {
+            if task.run() == 1 && !task.prompt().is_empty() {
                 command.arg("--");
                 command.arg(task.prompt());
             }

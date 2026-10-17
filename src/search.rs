@@ -16,7 +16,11 @@ use std::{
 
 /// Recover a first-turn Codex identity after its process stops but before archiving.
 pub fn capture_session(root: &Path, task: &mut Task) -> Result<()> {
-    if task.agent() != AgentKind::Codex || task.imported() || task.session().is_some() {
+    if task.agent() != AgentKind::Codex
+        || task.imported()
+        || task.session().is_some()
+        || task.uses_existing_directory()
+    {
         return Ok(());
     }
     let Some(connection) = codex_database(root, task)? else {
@@ -171,6 +175,13 @@ fn codex_database(root: &Path, task: &Task) -> Result<Option<Connection>> {
 }
 
 fn conversation(root: &Path, task: &Task, include_text: bool) -> Result<Option<Conversation>> {
+    // Multiple native threads can share an existing directory. Wait for this task's ID.
+    if task.agent() == AgentKind::Codex
+        && task.uses_existing_directory()
+        && task.session().is_none()
+    {
+        return Ok(None);
+    }
     if let Some(path) = task.transcript() {
         if !path.is_file() {
             anyhow::bail!("原始会话记录缺失");
@@ -381,7 +392,16 @@ fn read_transcript(
             _ => {}
         }
         let preview = brief(&text);
-        if !preview.is_empty() {
+        let assistant = match kind {
+            AgentKind::Claude => value["type"] == "assistant",
+            AgentKind::Pi => value["message"]["role"] == "assistant",
+            AgentKind::Codex => {
+                value["payload"]["type"] == "agent_message"
+                    || (value["payload"]["type"] == "item_completed"
+                        && value["payload"]["item"]["type"] == "AgentMessage")
+            }
+        };
+        if assistant && !preview.is_empty() {
             result.preview = Some(preview);
         }
         if include_text {
@@ -473,6 +493,76 @@ mod tests {
         )
         .unwrap();
         id
+    }
+
+    #[test]
+    fn existing_directory_codex_does_not_claim_old_sessions_before_identity() {
+        for count in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let (task, db) = pending_codex_task(dir.path());
+            let mut value = serde_json::to_value(task).unwrap();
+            value["existing_directory"] = json!(true);
+            let mut task: Task = serde_json::from_value(value).unwrap();
+            for _ in 0..count {
+                add_codex_session(&db, &task, "cli", "user");
+            }
+            capture_session(dir.path(), &mut task).unwrap();
+            assert!(
+                task.session().is_none(),
+                "must not claim any of {count} old threads"
+            );
+            index_task(&store, &task).unwrap();
+            assert!(store.conversation_text(task.id()).unwrap().is_none());
+            assert!(preview_task(dir.path(), &task).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn existing_directory_codex_without_identity_does_not_scan_shared_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (task, db) = pending_codex_task(dir.path());
+        let mut value = serde_json::to_value(task).unwrap();
+        value["existing_directory"] = json!(true);
+        let task: Task = serde_json::from_value(value).unwrap();
+        // No identity means the shared history must not be queried at all.
+        db.execute_batch("DROP TABLE threads").unwrap();
+        index_task(&store, &task).unwrap();
+        assert!(store.conversation_text(task.id()).unwrap().is_none());
+        assert!(preview_task(dir.path(), &task).unwrap().is_none());
+    }
+
+    #[test]
+    fn existing_directory_codex_indexes_only_its_explicit_native_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (task, db) = pending_codex_task(dir.path());
+        let mut value = serde_json::to_value(task).unwrap();
+        value["existing_directory"] = json!(true);
+        let mut task: Task = serde_json::from_value(value).unwrap();
+        let old = add_codex_session(&db, &task, "cli", "user");
+        let current = add_codex_session(&db, &task, "cli", "user");
+        for (id, body) in [
+            (&old, "other conversation only"),
+            (&current, "this conversation only"),
+        ] {
+            fs::write(task.worktree().join(format!("{id}.jsonl")), format!("{}\n{}\n",
+                json!({"type":"session_meta","payload":{"id":id,"source":"cli","cwd":task.worktree()}}),
+                json!({"type":"event_msg","payload":{"type":"agent_message","message":body}}))).unwrap();
+        }
+        task.set_session(current.clone());
+        capture_session(dir.path(), &mut task).unwrap();
+        assert_eq!(task.session(), Some(current.as_str()));
+        index_task(&store, &task).unwrap();
+        assert_eq!(
+            store.conversation_text(task.id()).unwrap().as_deref(),
+            Some("this conversation only\n\n")
+        );
+        assert_eq!(
+            preview_task(dir.path(), &task).unwrap().as_deref(),
+            Some("this conversation only")
+        );
     }
 
     #[test]
@@ -781,6 +871,51 @@ mod tests {
     }
 
     #[test]
+    fn latest_reply_ignores_later_user_messages_without_losing_search_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        let session = uuid::Uuid::new_v4().to_string();
+        for kind in AgentKind::ALL {
+            let (header, reply, user) = match kind {
+                AgentKind::Claude => (
+                    json!({"type":"user","sessionId":session,"cwd":cwd,"message":{"role":"user","content":"开始任务"}}),
+                    json!({"type":"assistant","sessionId":session,"message":{"role":"assistant","content":"已完成测试，等待你检查。"}}),
+                    json!({"type":"user","sessionId":session,"message":{"role":"user","content":"用户的新问题"}}),
+                ),
+                AgentKind::Codex => (
+                    json!({"type":"session_meta","payload":{"id":session,"cwd":cwd,"source":"cli"}}),
+                    json!({"type":"event_msg","payload":{"type":"agent_message","message":"已完成测试，等待你检查。"}}),
+                    json!({"type":"event_msg","payload":{"type":"user_message","message":"用户的新问题"}}),
+                ),
+                AgentKind::Pi => (
+                    json!({"type":"session","cwd":cwd}),
+                    json!({"type":"message","message":{"role":"assistant","content":"已完成测试，等待你检查。"}}),
+                    json!({"type":"message","message":{"role":"user","content":"用户的新问题"}}),
+                ),
+            };
+            let path = cwd.join(format!("{kind:?}.jsonl"));
+            fs::write(&path, format!("{header}\n{reply}\n{user}\n")).unwrap();
+            let body = read_transcript(&path, kind, Some(cwd), &session, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                body.preview.as_deref(),
+                Some("已完成测试，等待你检查。"),
+                "{kind:?}"
+            );
+            assert!(body.text.contains("用户的新问题"));
+            fs::write(&path, format!("{header}\n{user}\n")).unwrap();
+            assert!(
+                read_transcript(&path, kind, Some(cwd), &session, false)
+                    .unwrap()
+                    .unwrap()
+                    .preview
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn brief_compacts_visible_text_without_breaking_chinese() {
         assert_eq!(
             brief("## 已修复登录\n\n- 沿用本机配置。"),
@@ -795,16 +930,18 @@ mod tests {
     fn preview_changes_when_the_native_conversation_receives_a_new_message() {
         let dir = tempfile::tempdir().unwrap();
         let task = imported_task(dir.path(), AgentKind::Claude, "旧回复");
-        assert_eq!(
-            preview_task(dir.path(), &task).unwrap().as_deref(),
-            Some("旧回复")
-        );
-        let record = json!({"type":"assistant","sessionId":task.session(),"message":{"role":"assistant","content":"请确认是否保留未提交的文件。"}});
         use std::io::Write;
         let mut file = fs::OpenOptions::new()
             .append(true)
             .open(task.transcript().unwrap())
             .unwrap();
+        let previous = json!({"type":"assistant","sessionId":task.session(),"message":{"role":"assistant","content":"旧回复"}});
+        writeln!(file, "{previous}").unwrap();
+        assert_eq!(
+            preview_task(dir.path(), &task).unwrap().as_deref(),
+            Some("旧回复")
+        );
+        let record = json!({"type":"assistant","sessionId":task.session(),"message":{"role":"assistant","content":"请确认是否保留未提交的文件。"}});
         writeln!(file, "{record}").unwrap();
         assert_eq!(
             preview_task(dir.path(), &task).unwrap().as_deref(),

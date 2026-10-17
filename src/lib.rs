@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod editor;
+pub mod external;
 pub mod history;
 pub mod search;
 pub mod store;

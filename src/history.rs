@@ -154,6 +154,43 @@ fn native_task(
     task
 }
 
+/// A hook identifies one native conversation; sample metadata without scanning every project.
+pub fn claude_event_task(home: &Path, id: &str, transcript: &Path, cwd: &Path) -> Task {
+    let mut prompt = String::new();
+    let mut title = None;
+    let mut ai_title = None;
+    for value in metadata_lines(transcript).unwrap_or_default() {
+        if value["isSidechain"] == true || value["sessionId"].as_str().is_some_and(|s| s != id) {
+            continue;
+        }
+        if let Some(name) = value["customTitle"].as_str() {
+            title = Some(name.to_owned());
+        }
+        if let Some(name) = value["aiTitle"].as_str() {
+            ai_title = Some(name.to_owned());
+        }
+        if prompt.is_empty()
+            && value["sessionId"] == id
+            && value["type"] == "user"
+            && value["isMeta"] != true
+        {
+            prompt = message(&value["message"]["content"]);
+        }
+    }
+    let mut task = native_task(
+        AgentKind::Claude,
+        id,
+        cwd,
+        title.as_deref().or(ai_title.as_deref()).unwrap_or(&prompt),
+        &prompt,
+        transcript,
+        home,
+    );
+    task.last_activity_ms = modified(transcript).saturating_mul(1000);
+    resolve_locations(std::slice::from_mut(&mut task));
+    task
+}
+
 pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
     let mut discovery = Discovery {
         sessions: vec![],
@@ -176,6 +213,7 @@ pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
         };
         let mut cwd = None;
         let mut conversation_cwd = None;
+        let mut has_dialogue = false;
         let mut prompt = String::new();
         let mut custom_title = None;
         let mut ai_title = None;
@@ -202,6 +240,14 @@ pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
                 ai_title = Some(title.to_owned());
             }
             if value["sessionId"] == id {
+                let content = &value["message"]["content"];
+                if matches!(value["type"].as_str(), Some("user" | "assistant"))
+                    && value["isMeta"] != true
+                    && (content.as_str().is_some_and(|text| !text.trim().is_empty())
+                        || content.as_array().is_some_and(|parts| !parts.is_empty()))
+                {
+                    has_dialogue = true;
+                }
                 if cwd.is_none() {
                     cwd = value["cwd"].as_str().map(str::to_owned);
                 }
@@ -217,6 +263,10 @@ pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
                     prompt = message(&value["message"]["content"]);
                 }
             }
+        }
+        // Startup metadata and abandoned CLI sessions cannot be resumed as conversations.
+        if !has_dialogue {
+            continue;
         }
         let Some(cwd) = conversation_cwd.or(cwd) else {
             discovery.skipped += 1;
@@ -730,6 +780,47 @@ mod tests {
             task_for(&discovery, &id).repository(),
             Some(inner.as_path())
         );
+    }
+
+    #[test]
+    fn claude_discovery_ignores_empty_startup_and_auxiliary_records() {
+        let root = tempfile::tempdir().unwrap();
+        let claude = root.path().join("claude");
+        let project = claude.join("projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        for record in [
+            json!({"type":"attachment"}),
+            json!({"type":"user","isSidechain":true,"message":{"content":"child"}}),
+            json!({"type":"user","isMeta":true,"message":{"content":"startup"}}),
+        ] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut record = record;
+            record["sessionId"] = json!(id);
+            record["cwd"] = json!(root.path());
+            fs::write(project.join(format!("{id}.jsonl")), record.to_string()).unwrap();
+        }
+        let discovery = discover_in(&claude, &root.path().join("codex")).unwrap();
+        assert!(discovery.sessions().is_empty());
+    }
+
+    #[test]
+    fn claude_discovery_keeps_primary_user_and_assistant_only_conversations() {
+        let root = tempfile::tempdir().unwrap();
+        let claude = root.path().join("claude");
+        let project = claude.join("projects/fixture");
+        fs::create_dir_all(&project).unwrap();
+        let mut ids = vec![];
+        for role in ["user", "assistant"] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let record = json!({"type":role,"sessionId":id,"cwd":root.path(),"message":{"role":role,"content":"actual conversation"}});
+            fs::write(project.join(format!("{id}.jsonl")), record.to_string()).unwrap();
+            ids.push(id);
+        }
+        let discovery = discover_in(&claude, &root.path().join("codex")).unwrap();
+        assert_eq!(discovery.sessions().len(), 2);
+        for id in ids {
+            assert_eq!(task_for(&discovery, &id).session(), Some(id.as_str()));
+        }
     }
 
     #[test]

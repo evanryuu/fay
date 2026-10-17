@@ -92,7 +92,10 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
 /// Remove only an exclusive linked worktree created under Fay's managed directory.
 /// The caller must stop terminals and finish file saves before calling this function.
 pub fn remove_for_completion(task: &Task, peers: &[Task], data_root: &Path) -> Result<bool> {
-    if task.imported() || uuid::Uuid::parse_str(task.id()).is_err() {
+    if task.imported()
+        || task.uses_existing_directory()
+        || uuid::Uuid::parse_str(task.id()).is_err()
+    {
         return Ok(false);
     }
     let Some(repository) = task.repository() else {
@@ -310,6 +313,44 @@ mod tests {
             .unwrap(),
         );
         (temp, data, task)
+    }
+
+    #[test]
+    fn completion_preserves_original_directory_sessions_even_in_managed_locations() {
+        let (_temp, data, managed) = managed_task();
+        let repository = managed.repository().unwrap();
+        let before = git(
+            repository,
+            &["worktree".as_ref(), "list".as_ref(), "--porcelain".as_ref()],
+        )
+        .unwrap();
+        for directory in [
+            repository.to_path_buf(),
+            managed.worktree().to_path_buf(),
+            managed.worktree().join("client"),
+        ] {
+            std::fs::create_dir_all(&directory).unwrap();
+            let dirty = directory.join("keep-uncommitted.txt");
+            std::fs::write(&dirty, "user work").unwrap();
+            let task = Task::in_directory(
+                "direct".into(),
+                directory.clone(),
+                managed.branch().into(),
+                AgentKind::Claude,
+                "claude".into(),
+            );
+            assert!(!remove_for_completion(&task, &[], &data).unwrap());
+            assert_eq!(std::fs::read_to_string(dirty).unwrap(), "user work");
+            assert!(directory.is_dir());
+        }
+        assert_eq!(
+            git(
+                repository,
+                &["worktree".as_ref(), "list".as_ref(), "--porcelain".as_ref()]
+            )
+            .unwrap(),
+            before
+        );
     }
 
     #[test]

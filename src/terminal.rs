@@ -63,7 +63,7 @@ impl TerminalPalette {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ScreenSpan {
     pub range: std::ops::Range<usize>,
@@ -76,7 +76,7 @@ pub struct ScreenSpan {
     pub selected: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct ScreenLine {
     pub text: String,
@@ -145,6 +145,8 @@ pub struct Terminal {
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     dirty: Arc<AtomicBool>,
+    changes: async_channel::Receiver<()>,
+    changed_signal: async_channel::Sender<()>,
     closed: Arc<AtomicBool>,
     size: Arc<Mutex<Size>>,
     bell: Arc<AtomicBool>,
@@ -191,6 +193,8 @@ impl Terminal {
             },
         )));
         let dirty = Arc::new(AtomicBool::new(true));
+        // One pending redraw is enough, even while the view is hidden.
+        let (changed_signal, changes) = async_channel::bounded(1);
         let closed = Arc::new(AtomicBool::new(false));
         thread::spawn(move || {
             for bytes in rx {
@@ -204,6 +208,7 @@ impl Terminal {
             }
         });
         let (screen, changed, ended) = (term.clone(), dirty.clone(), closed.clone());
+        let screen_signal = changed_signal.clone();
         thread::spawn(move || {
             let mut parser: Processor = Processor::new();
             let mut buffer = [0u8; 8192];
@@ -213,11 +218,13 @@ impl Terminal {
                     Ok(n) => {
                         parser.advance(&mut *screen.lock().unwrap(), &buffer[..n]);
                         changed.store(true, Ordering::Release);
+                        let _ = screen_signal.try_send(());
                     }
                 }
             }
             ended.store(true, Ordering::Release);
             changed.store(true, Ordering::Release);
+            let _ = screen_signal.try_send(());
         });
         Ok(Self {
             term,
@@ -225,6 +232,8 @@ impl Terminal {
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
             dirty,
+            changes,
+            changed_signal,
             closed,
             size: shared_size,
             bell,
@@ -238,7 +247,7 @@ impl Terminal {
         let mut current = self.palette.lock().unwrap();
         if *current != palette {
             *current = palette;
-            self.dirty.store(true, Ordering::Release);
+            self.mark_changed();
         }
     }
     pub fn take_bell(&self) -> bool {
@@ -277,10 +286,12 @@ impl Terminal {
     }
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
         let mut term = self.term.lock().unwrap();
-        term.selection = None;
+        let redraw = term.selection.take().is_some() || term.grid().display_offset() != 0;
         term.scroll_display(Scroll::Bottom);
         drop(term);
-        self.dirty.store(true, Ordering::Release);
+        if redraw {
+            self.mark_changed();
+        }
         self.writer.send(bytes.to_vec()).context("终端已关闭")
     }
     pub fn paste(&self, text: &str) -> Result<()> {
@@ -299,6 +310,20 @@ impl Terminal {
     }
     pub fn changed(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
+    }
+    fn mark_changed(&self) {
+        self.dirty.store(true, Ordering::Release);
+        let _ = self.changed_signal.try_send(());
+    }
+    /// Wait without polling; hidden and exited terminals do not require a timer.
+    pub async fn wait_for_change(&self) {
+        loop {
+            while self.changes.try_recv().is_ok() {}
+            if self.dirty.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = self.changes.recv().await;
+        }
     }
     pub fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -322,7 +347,7 @@ impl Terminal {
         let dimensions = *size;
         drop(size);
         self.term.lock().unwrap().resize(dimensions);
-        self.dirty.store(true, Ordering::Release);
+        self.mark_changed();
         Ok(())
     }
     pub fn scroll(&self, lines: i32) {
@@ -330,7 +355,7 @@ impl Terminal {
             .lock()
             .unwrap()
             .scroll_display(Scroll::Delta(lines));
-        self.dirty.store(true, Ordering::Release);
+        self.mark_changed();
     }
     /// Scroll terminal history or report the wheel to the application at a viewport cell.
     pub fn scroll_wheel(
@@ -377,7 +402,7 @@ impl Terminal {
             vec![27, prefix, if lines > 0 { b'A' } else { b'B' }]
         } else {
             term.scroll_display(Scroll::Delta(lines));
-            self.dirty.store(true, Ordering::Release);
+            self.mark_changed();
             return Ok(());
         };
         drop(term);
@@ -401,14 +426,14 @@ impl Terminal {
             point,
             if right_half { Side::Right } else { Side::Left },
         ));
-        self.dirty.store(true, Ordering::Release);
+        self.mark_changed();
     }
     pub fn update_selection(&self, row: usize, col: usize, right_half: bool) -> bool {
         let mut term = self.term.lock().unwrap();
         let point = viewport_point(&term, row, col);
         if let Some(selection) = term.selection.as_mut() {
             selection.update(point, if right_half { Side::Right } else { Side::Left });
-            self.dirty.store(true, Ordering::Release);
+            self.mark_changed();
             return true;
         }
         false
@@ -426,11 +451,11 @@ impl Terminal {
             Side::Right,
         );
         term.selection = Some(selection);
-        self.dirty.store(true, Ordering::Release);
+        self.mark_changed();
     }
     pub fn clear_selection(&self) {
         if self.term.lock().unwrap().selection.take().is_some() {
-            self.dirty.store(true, Ordering::Release);
+            self.mark_changed();
         }
     }
     pub fn selection_text(&self) -> Option<String> {
@@ -671,6 +696,40 @@ mod tests {
     }
 
     #[test]
+    fn screen_changes_sleep_when_idle_and_wake_for_interactions_after_exit() {
+        use std::{future::Future, task::Context};
+
+        let terminal = screen_fixture(4, 40, "one two\r\nthree four");
+        terminal.changed();
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        let mut change = Box::pin(terminal.wait_for_change());
+        assert!(change.as_mut().poll(&mut context).is_pending());
+        terminal.start_selection(0, 0, false, SelectionType::Semantic);
+        assert!(change.as_mut().poll(&mut context).is_ready());
+        assert_eq!(terminal.selection_text().as_deref(), Some("one"));
+        drop(change);
+        terminal.changed();
+        let mut change = Box::pin(terminal.wait_for_change());
+        assert!(change.as_mut().poll(&mut context).is_pending());
+        terminal.clear_selection();
+        assert!(change.as_mut().poll(&mut context).is_ready());
+        assert!(terminal.selection_text().is_none());
+    }
+
+    #[test]
+    fn hidden_terminal_changes_remain_bounded_and_latest_content_is_available() {
+        let terminal = screen_fixture(4, 40, "latest output");
+        terminal.changed();
+        for _ in 0..10_000 {
+            terminal.scroll(1);
+        }
+        assert_eq!(terminal.changes.len(), 1);
+        assert!(terminal.changed());
+        assert!(terminal.screen().join("\n").contains("latest output"));
+        assert!(terminal.closed());
+    }
+
+    #[test]
     fn selection_copies_only_dragged_text_in_both_directions() {
         let terminal = screen_fixture(4, 40, "before selected after");
         terminal.start_selection(0, 7, false, SelectionType::Simple);
@@ -899,6 +958,30 @@ mod tests {
             .map(|span| &line.text[span.range.clone()])
             .collect();
         assert_eq!(selected, "中文🙂e\u{301}");
+    }
+
+    #[test]
+    fn ordinary_input_waits_for_echo_instead_of_redrawing_unchanged_content() {
+        let terminal = screen_fixture(4, 40, "中文输入");
+        terminal.changed();
+        let before = terminal.screen();
+        let _ = terminal.write(b"a");
+        assert_eq!(terminal.screen(), before);
+        assert!(
+            !terminal.changed(),
+            "unchanged screen must wait for PTY echo"
+        );
+
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *terminal.term.lock().unwrap(), b"\r\n1\r\n2\r\n3\r\n4");
+        terminal.scroll(2);
+        terminal.changed();
+        let _ = terminal.write(b"b");
+        assert_eq!(terminal.term.lock().unwrap().grid().display_offset(), 0);
+        assert!(
+            terminal.changed(),
+            "typing must still redraw when returning to bottom"
+        );
     }
 
     #[test]

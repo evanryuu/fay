@@ -16,6 +16,7 @@ pub struct TerminalView {
     terminal: Arc<Terminal>,
     focus: FocusHandle,
     rows: Vec<ScreenLine>,
+    row_views: Vec<Entity<TerminalRow>>,
     error: Option<String>,
     composition: String,
     selection: Range<usize>,
@@ -25,6 +26,8 @@ pub struct TerminalView {
     pressed_link: Option<(String, Point<Pixels>)>,
     link_hovered: bool,
     scroll_remainder: f32,
+    visible: bool,
+    refresh_task: Option<Task<()>>,
     _theme_subscription: Subscription,
 }
 impl EventEmitter<Submitted> for TerminalView {}
@@ -34,25 +37,9 @@ impl TerminalView {
             this.terminal.set_palette(palette(cx.theme()));
             cx.notify();
         });
-        cx.spawn(async move |this, cx| {
-            loop {
-                smol::Timer::after(Duration::from_millis(50)).await;
-                if this
-                    .update(cx, |this, cx| {
-                        if this.terminal.changed() {
-                            this.rows = this.terminal.styled_screen();
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
         Self {
-            rows: terminal.styled_screen(),
+            rows: Vec::new(),
+            row_views: Vec::new(),
             terminal,
             focus: cx.focus_handle().tab_stop(true),
             error: None,
@@ -64,6 +51,8 @@ impl TerminalView {
             pressed_link: None,
             link_hovered: false,
             scroll_remainder: 0.,
+            visible: false,
+            refresh_task: None,
             _theme_subscription: theme_subscription,
         }
     }
@@ -73,9 +62,46 @@ impl TerminalView {
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
     }
+    /// Visibility controls painting only; the native CLI keeps running in its PTY.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        self.refresh_task = None;
+        if !visible {
+            return;
+        }
+        let terminal = self.terminal.clone();
+        self.refresh_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let screen = terminal.clone();
+                let rows = smol::unblock(move || {
+                    screen.changed();
+                    screen.styled_screen()
+                })
+                .await;
+                if this
+                    .update(cx, |this, cx| {
+                        this.rows = rows;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                terminal.wait_for_change().await;
+                // Coalesce bursts of PTY output into one frame, off the UI thread.
+                smol::Timer::after(Duration::from_millis(16)).await;
+            }
+        }));
+    }
     fn write(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.error = self.terminal.write(bytes).err().map(|e| e.to_string());
-        cx.notify();
+        let error = self.terminal.write(bytes).err().map(|e| e.to_string());
+        if self.error != error {
+            self.error = error;
+            cx.notify();
+        }
     }
     fn copy_selection(&self, cx: &mut Context<Self>) {
         if let Some(text) = self.terminal.selection_text()
@@ -91,13 +117,11 @@ impl TerminalView {
                 .paste(&text)
                 .err()
                 .map(|error| error.to_string());
-            self.rows = self.terminal.styled_screen();
             cx.notify();
         }
     }
     fn select_all(&mut self, cx: &mut Context<Self>) {
         self.terminal.select_all();
-        self.rows = self.terminal.styled_screen();
         cx.notify();
     }
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -192,7 +216,6 @@ impl TerminalView {
     fn refresh_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if let Some((row, col, right)) = grid_position(self.viewport.get(), self.cell, position) {
             self.terminal.update_selection(row, col, right);
-            self.rows = self.terminal.styled_screen();
             cx.notify();
         }
     }
@@ -220,7 +243,6 @@ impl TerminalView {
                 && let Some(url) = self.terminal.link_at(row, col)
             {
                 self.terminal.clear_selection();
-                self.rows = self.terminal.styled_screen();
                 self.pressed_link = Some((url, event.position));
             } else {
                 if !event.modifiers.shift || !self.terminal.update_selection(row, col, right) {
@@ -232,7 +254,6 @@ impl TerminalView {
                     );
                 }
                 self.selecting = true;
-                self.rows = self.terminal.styled_screen();
             }
         }
         cx.stop_propagation();
@@ -346,6 +367,7 @@ impl EntityInputHandler for TerminalView {
         self.selection = 0..0;
         if !text.is_empty() {
             self.write(text.as_bytes(), cx);
+            cx.notify(); // Remove the IME overlay even if the CLI does not echo.
         }
     }
     fn replace_text_in_range(
@@ -355,9 +377,13 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let had_composition = !self.composition.is_empty();
         self.composition.clear();
         self.selection = 0..0;
         self.write(text.as_bytes(), cx);
+        if had_composition {
+            cx.notify();
+        }
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -419,6 +445,30 @@ impl Render for TerminalView {
         let viewport = self.viewport.clone();
         let selection_color = cx.theme().selection;
         let palette = self.terminal.palette();
+        let appearance = RowAppearance {
+            cell,
+            font_size,
+            font_family: cx.theme().mono_font_family.clone(),
+            selection_color,
+            palette,
+        };
+        self.row_views.truncate(self.rows.len());
+        for (index, line) in self.rows.iter().enumerate() {
+            if let Some(row) = self.row_views.get(index) {
+                if row.read(cx).line != *line || row.read(cx).appearance != appearance {
+                    row.update(cx, |row, cx| {
+                        row.line = line.clone();
+                        row.appearance = appearance.clone();
+                        cx.notify();
+                    });
+                }
+            } else {
+                self.row_views.push(cx.new(|_| TerminalRow {
+                    line: line.clone(),
+                    appearance: appearance.clone(),
+                }));
+            }
+        }
         let background = rgb(palette.color(Color::Named(NamedColor::Background)));
         let foreground = rgb(palette.color(Color::Named(NamedColor::Foreground)));
         let menu_view = cx.entity().downgrade();
@@ -508,7 +558,6 @@ impl Render for TerminalView {
                                 )
                                 .err()
                                 .map(|error| error.to_string());
-                            this.rows = this.terminal.styled_screen();
                             this.hover_link(event.position, event.modifiers.alt, cx);
                             cx.notify();
                         }
@@ -620,79 +669,10 @@ impl Render for TerminalView {
                                 v_flex()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_size(font_size)
-                                    .children(self.rows.iter().map(|line| {
-                                        div()
-                                            .relative()
-                                            .w_full()
-                                            .h(cell.height)
-                                            .line_height(cell.height)
-                                            .whitespace_nowrap()
-                                            .children(
-                                                background_runs(line.spans.iter().map(|span| {
-                                                    (
-                                                        span.column,
-                                                        span.width,
-                                                        terminal_style(
-                                                            span,
-                                                            selection_color,
-                                                            &palette,
-                                                        )
-                                                        .background_color
-                                                        .unwrap(),
-                                                    )
-                                                }))
-                                                .into_iter()
-                                                .map(|(columns, color)| {
-                                                    div()
-                                                        .absolute()
-                                                        .left(cell.width * columns.start as f32)
-                                                        .top_0()
-                                                        .w(cell.width
-                                                            * (columns.end - columns.start) as f32)
-                                                        .h(cell.height)
-                                                        .bg(color)
-                                                }),
-                                            )
-                                            .children(grid_runs(&line.spans).into_iter().map(
-                                                |spans| {
-                                                    let first = &spans[0];
-                                                    let last = &spans[spans.len() - 1];
-                                                    let start = first.range.start;
-                                                    let wide = first.width > 1;
-                                                    div()
-                                                        .absolute()
-                                                        .left(cell.width * first.column as f32)
-                                                        .top_0()
-                                                        .w(cell.width
-                                                            * (last.column + last.width
-                                                                - first.column)
-                                                                as f32)
-                                                        .h(cell.height)
-                                                        .when(wide, |el| el.text_center())
-                                                        .child(
-                                                            StyledText::new(
-                                                                line.text[start..last.range.end]
-                                                                    .to_owned(),
-                                                            )
-                                                            .with_highlights(spans.iter().map(
-                                                                |span| {
-                                                                    let mut style = terminal_style(
-                                                                        span,
-                                                                        selection_color,
-                                                                        &palette,
-                                                                    );
-                                                                    style.background_color = None;
-                                                                    (
-                                                                        span.range.start - start
-                                                                            ..span.range.end
-                                                                                - start,
-                                                                        style,
-                                                                    )
-                                                                },
-                                                            )),
-                                                        )
-                                                },
-                                            ))
+                                    .children(self.row_views.iter().map(|row| {
+                                        row.clone().cached(
+                                            StyleRefinement::default().w_full().h(cell.height),
+                                        )
                                     })),
                             )
                             .when(!self.composition.is_empty(), |el| {
@@ -712,6 +692,113 @@ impl Render for TerminalView {
             .when_some(self.error.clone(), |el, error| {
                 el.child(div().text_xs().text_color(cx.theme().danger).child(error))
             })
+    }
+}
+
+// A cached entity keeps unchanged terminal lines out of layout and text shaping.
+#[derive(Clone, PartialEq)]
+struct RowAppearance {
+    cell: gpui_kit::Size<Pixels>,
+    font_size: Pixels,
+    font_family: SharedString,
+    selection_color: Hsla,
+    palette: TerminalPalette,
+}
+
+struct TerminalRow {
+    line: ScreenLine,
+    appearance: RowAppearance,
+}
+
+impl Render for TerminalRow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let line = self.line.clone();
+        let appearance = self.appearance.clone();
+        let cell = appearance.cell;
+        // One canvas per terminal row avoids a layout node for every CJK glyph.
+        // Shaping remains in prepaint; painting uses Alacritty's cell positions.
+        canvas(
+            move |_, window, _| {
+                let backgrounds = background_runs(line.spans.iter().map(|span| {
+                    (
+                        span.column,
+                        span.width,
+                        terminal_style(span, appearance.selection_color, &appearance.palette)
+                            .background_color
+                            .unwrap(),
+                    )
+                }));
+                let text = grid_runs(&line.spans)
+                    .into_iter()
+                    .map(|spans| {
+                        let first = &spans[0];
+                        let last = &spans[spans.len() - 1];
+                        let columns = first.column..last.column + last.width;
+                        let runs = spans
+                            .iter()
+                            .map(|span| terminal_text_run(span, &appearance))
+                            .collect::<Vec<_>>();
+                        let shaped = window.text_system().shape_line(
+                            line.text[first.range.start..last.range.end]
+                                .to_owned()
+                                .into(),
+                            appearance.font_size,
+                            &runs,
+                            None,
+                        );
+                        (columns, first.width > 1, shaped)
+                    })
+                    .collect::<Vec<_>>();
+                (backgrounds, text)
+            },
+            move |bounds, (backgrounds, text), window, cx| {
+                for (columns, color) in backgrounds {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            bounds.origin + point(cell.width * columns.start as f32, px(0.)),
+                            size(
+                                cell.width * (columns.end - columns.start) as f32,
+                                cell.height,
+                            ),
+                        ),
+                        color,
+                    ));
+                }
+                for (columns, wide, line) in text {
+                    let _ = line.paint(
+                        bounds.origin + point(cell.width * columns.start as f32, px(0.)),
+                        cell.height,
+                        if wide {
+                            TextAlign::Center
+                        } else {
+                            TextAlign::Left
+                        },
+                        Some(cell.width * (columns.end - columns.start) as f32),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .w_full()
+        .h(cell.height)
+    }
+}
+
+fn terminal_text_run(span: &ScreenSpan, appearance: &RowAppearance) -> TextRun {
+    let style = terminal_style(span, appearance.selection_color, &appearance.palette);
+    let mut font = font(appearance.font_family.clone());
+    if span.bold {
+        font.weight = FontWeight::BOLD;
+    }
+    TextRun {
+        len: span.range.len(),
+        font,
+        color: style.color.unwrap(),
+        // Grid-aligned backgrounds are painted separately, including selection.
+        background_color: None,
+        underline: None,
+        strikethrough: None,
     }
 }
 
@@ -825,6 +912,51 @@ mod tests {
     use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
     use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
     use gpui_kit::{Bounds, ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, rgb, size};
+
+    #[test]
+    fn canvas_text_keeps_cjk_combining_marks_and_cell_styles() {
+        let appearance = super::RowAppearance {
+            cell: size(px(8.), px(18.)),
+            font_size: px(13.),
+            font_family: "monospace".into(),
+            selection_color: rgb(0x335577).into(),
+            palette: fay::terminal::TerminalPalette::new(0xffffff, 0x000000, [0; 16]),
+        };
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", r"printf '\033[1;7mA中é\033[0m'"]);
+        let terminal = fay::terminal::Terminal::spawn(command, appearance.palette).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !terminal.closed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(terminal.closed());
+        let line = &terminal.styled_screen()[0];
+        assert!(line.text.starts_with("A中é"));
+        let spans = &line.spans[..3];
+        let runs = super::grid_runs(spans);
+        assert_eq!(runs.len(), 3);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| (span.column, span.width))
+                .collect::<Vec<_>>(),
+            [(0, 1), (1, 2), (3, 1)]
+        );
+        assert_eq!(&line.text[spans[2].range.clone()], "é");
+        for span in spans {
+            let run = super::terminal_text_run(span, &appearance);
+            assert_eq!(run.len, span.range.len());
+            assert_eq!(run.font.weight, gpui_kit::FontWeight::BOLD);
+            assert_eq!(run.color, rgb(0x000000).into());
+            assert!(run.background_color.is_none());
+            let mut selected = span.clone();
+            selected.selected = true;
+            let style =
+                super::terminal_style(&selected, appearance.selection_color, &appearance.palette);
+            assert_eq!(style.background_color, Some(appearance.selection_color));
+            assert_eq!(style.color, Some(run.color));
+        }
+    }
 
     #[test]
     fn terminal_palette_follows_light_dark_and_custom_app_colors() {

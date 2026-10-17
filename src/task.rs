@@ -50,7 +50,7 @@ impl Status {
             Self::Ready => "准备就绪",
             Self::Running => "运行中",
             Self::Waiting => "等待回答",
-            Self::Completed => "已完成",
+            Self::Completed => "本轮已完成",
             Self::Failed => "失败",
             Self::Interrupted => "已中断",
         }
@@ -64,6 +64,12 @@ impl Status {
 pub enum Closure {
     Archived,
     Completed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ExternalState {
+    preview: String,
+    sequence: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,19 +93,25 @@ pub struct Task {
     pub(crate) status: Status,
     pub(crate) attention: bool,
     #[serde(default)]
+    attention_since_ms: Option<i64>,
+    #[serde(default)]
     pub(crate) read: bool,
     pub(crate) run: u64,
-    // A CLI process can complete multiple turns; transcript metadata is independent.
+    // Identifies each completed turn or permission wait, independent of transcript metadata.
     #[serde(default)]
     completion_epoch: u64,
     #[serde(default)]
     pub(crate) imported: bool,
+    #[serde(default)]
+    existing_directory: bool,
     #[serde(default)]
     pub(crate) transcript: Option<PathBuf>,
     #[serde(default)]
     pub(crate) agent_home: Option<PathBuf>,
     #[serde(default)]
     pub(crate) closure: Option<Closure>,
+    #[serde(default)]
+    external: Option<ExternalState>,
 }
 
 impl Task {
@@ -126,14 +138,33 @@ impl Task {
             session: None,
             status: Status::Ready,
             attention: false,
+            attention_since_ms: None,
             read: false,
             run: 0,
             completion_epoch: 0,
             imported: false,
+            existing_directory: false,
             transcript: None,
             agent_home: None,
             closure: None,
+            external: None,
         }
+    }
+    pub fn in_directory(
+        title: String,
+        directory: PathBuf,
+        branch: String,
+        agent: AgentKind,
+        executable: PathBuf,
+    ) -> Self {
+        let mut task = Self::new(title, String::new(), directory.clone(), agent, executable);
+        task.worktree = directory;
+        task.branch = branch;
+        task.existing_directory = true;
+        task
+    }
+    pub fn uses_existing_directory(&self) -> bool {
+        self.existing_directory
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -152,12 +183,14 @@ impl Task {
         self.last_activity_ms
     }
     pub fn record_activity(&mut self, at_ms: i64) {
+        self.restore_attention_time();
         self.last_activity_ms = self.last_activity_ms.max(at_ms);
         if at_ms > 0 {
             self.activity_inferred = false;
         }
     }
     pub fn sync_history_activity(&mut self, source: &Self) {
+        self.restore_attention_time();
         if self.activity_inferred && source.last_activity_ms > 0 {
             self.last_activity_ms = source.last_activity_ms;
             self.activity_inferred = source.activity_inferred;
@@ -170,6 +203,48 @@ impl Task {
     }
     pub fn imported(&self) -> bool {
         self.imported
+    }
+    pub fn is_external(&self) -> bool {
+        self.external.is_some()
+    }
+    pub fn external_preview(&self) -> Option<&str> {
+        self.external
+            .as_ref()
+            .map(|state| state.preview.as_str())
+            .filter(|s| !s.is_empty())
+    }
+    pub fn external_sequence(&self) -> i64 {
+        self.external
+            .as_ref()
+            .map(|state| state.sequence)
+            .unwrap_or(0)
+    }
+    /// Duplicate status signals preserve read state; only a new phase requests attention.
+    pub fn sync_external(
+        &mut self,
+        status: Status,
+        preview: &str,
+        sequence: i64,
+        at_ms: i64,
+    ) -> bool {
+        if self.is_archived() || sequence <= self.external_sequence() {
+            return false;
+        }
+        if status == Status::Interrupted && !self.status.active() {
+            if let Some(state) = self.external.as_mut() {
+                state.sequence = sequence;
+            }
+            return false;
+        }
+        let changed = self.status != status || !self.is_external();
+        self.external = Some(ExternalState {
+            preview: preview.to_owned(),
+            sequence,
+        });
+        if changed {
+            self.transition_at(status, at_ms);
+        }
+        changed
     }
     pub fn transcript(&self) -> Option<&std::path::Path> {
         self.transcript.as_deref()
@@ -207,6 +282,18 @@ impl Task {
     pub fn needs_attention(&self) -> bool {
         !self.is_archived() && self.attention
     }
+    pub fn attention_since_ms(&self) -> Option<i64> {
+        self.needs_attention()
+            .then(|| {
+                self.attention_since_ms
+                    .filter(|time| *time > 0)
+                    .or_else(|| (self.last_activity_ms > 0).then_some(self.last_activity_ms))
+            })
+            .flatten()
+    }
+    pub(crate) fn restore_attention_time(&mut self) {
+        self.attention_since_ms = self.attention_since_ms();
+    }
     pub fn is_unread(&self) -> bool {
         self.needs_attention() && !self.read
     }
@@ -222,6 +309,7 @@ impl Task {
     pub fn archive(&mut self, closure: Closure) {
         self.closure = Some(closure);
         self.attention = false;
+        self.attention_since_ms = None;
         self.read = true;
         if self.status.active() {
             self.status = Status::Interrupted;
@@ -255,17 +343,46 @@ impl Task {
         if self.is_archived() {
             return;
         }
+        // Starting a CLI can only restore its input prompt. Claude and pi report
+        // real work through hooks; Codex has no corresponding submit hook.
+        let submits_prompt = self.agent == AgentKind::Codex
+            && self.run == 0
+            && !self.imported
+            && self.session.is_none()
+            && !self.prompt.is_empty();
         self.run += 1;
         self.record_activity(now_ms());
-        self.status = Status::Running;
-        self.attention = false;
-        self.read = false;
+        self.external = None;
+        if submits_prompt {
+            self.status = Status::Running;
+        } else if self.status == Status::Running {
+            self.status = Status::Ready;
+        }
+        if !self.needs_attention() {
+            self.read = false;
+        }
+    }
+    /// Enter can select a CLI menu. Prefer submit hooks when the CLI provides them.
+    pub fn record_input(&mut self) {
+        if !self.is_archived() {
+            self.record_activity_now();
+            if self.agent == AgentKind::Codex {
+                self.status = Status::Running;
+            }
+        }
     }
     pub fn transition(&mut self, status: Status) {
+        self.transition_at(status, now_ms());
+    }
+    fn transition_at(&mut self, status: Status, at_ms: i64) {
         if self.is_archived() {
             return;
         }
-        if status == Status::Completed && self.status != Status::Completed {
+        if self.status == status && status != Status::Running {
+            return;
+        }
+        self.restore_attention_time();
+        if matches!(status, Status::Completed | Status::Waiting) && self.status != status {
             self.completion_epoch = self.completion_epoch.saturating_add(1);
         }
         self.status = status;
@@ -274,7 +391,11 @@ impl Task {
             Status::Waiting | Status::Completed | Status::Failed | Status::Interrupted
         );
         if self.attention {
+            self.attention_since_ms
+                .get_or_insert_with(|| if at_ms > 0 { at_ms } else { now_ms() });
             self.read = false;
+        } else {
+            self.attention_since_ms = None;
         }
     }
     /// Returns true once per completed turn, including when the previous notice was read.
@@ -289,9 +410,19 @@ impl Task {
         self.completion_epoch
     }
     pub fn acknowledge(&mut self) {
+        self.restore_attention_time();
         self.read = true;
-        if self.status != Status::Waiting {
-            self.attention = false;
+    }
+    pub fn mark_handled(&mut self) {
+        self.attention = false;
+        self.attention_since_ms = None;
+        self.read = true;
+    }
+    pub fn mark_pending(&mut self) {
+        if !self.is_archived() && !self.needs_attention() {
+            self.attention = true;
+            self.attention_since_ms = Some(now_ms());
+            self.read = true;
         }
     }
 }
@@ -299,6 +430,146 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_conversations_keep_their_mode_and_independent_identity() {
+        let directory = PathBuf::from("/project/client");
+        let task = Task::in_directory(
+            "新会话".into(),
+            directory.clone(),
+            "main".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        assert!(task.uses_existing_directory());
+        assert_eq!(task.worktree(), directory);
+        assert_eq!(task.branch(), "main");
+        assert!(task.prompt().is_empty());
+        assert!(!task.imported());
+        let mut json = serde_json::to_value(&task).unwrap();
+        let restored: Task = serde_json::from_value(json.clone()).unwrap();
+        assert!(restored.uses_existing_directory());
+        assert_eq!(restored.id(), task.id());
+        json.as_object_mut().unwrap().remove("existing_directory");
+        assert!(
+            !serde_json::from_value::<Task>(json)
+                .unwrap()
+                .uses_existing_directory()
+        );
+        let another = Task::in_directory(
+            "新会话".into(),
+            directory,
+            "main".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        assert_ne!(task.id(), another.id());
+    }
+
+    #[test]
+    fn viewing_and_resuming_do_not_resolve_a_pending_conversation() {
+        for status in [
+            Status::Completed,
+            Status::Interrupted,
+            Status::Failed,
+            Status::Waiting,
+        ] {
+            let mut task = task();
+            task.transition_at(status, 1000);
+            task.acknowledge();
+            assert!(!task.is_unread());
+            assert!(
+                task.needs_attention(),
+                "viewing {status:?} must keep it pending"
+            );
+            assert_eq!(task.attention_since_ms(), Some(1000));
+            task.start();
+            assert!(
+                task.needs_attention(),
+                "resuming {status:?} must keep it pending"
+            );
+            assert!(!task.is_unread());
+            assert_eq!(task.attention_since_ms(), Some(1000));
+            let restored: Task =
+                serde_json::from_slice(&serde_json::to_vec(&task).unwrap()).unwrap();
+            assert!(restored.needs_attention());
+            assert!(!restored.is_unread());
+            assert_eq!(restored.attention_since_ms(), Some(1000));
+        }
+    }
+
+    #[test]
+    fn attention_clock_survives_reading_duplicates_and_history_refresh() {
+        let mut task = task();
+        task.transition_at(Status::Waiting, 1000);
+        task.acknowledge();
+        assert_eq!(task.attention_since_ms(), Some(1000));
+        task.transition_at(Status::Waiting, 2000);
+        task.record_activity(3000);
+        let mut history = task.clone();
+        history.last_activity_ms = task.last_activity_ms() + 1000;
+        task.sync_history_activity(&history);
+        assert_eq!(task.attention_since_ms(), Some(1000));
+        task.transition_at(Status::Completed, 4000);
+        assert_eq!(task.attention_since_ms(), Some(1000));
+        task.acknowledge();
+        assert_eq!(task.attention_since_ms(), Some(1000));
+        task.mark_handled();
+        assert_eq!(task.attention_since_ms(), None);
+        task.transition_at(Status::Running, 5000);
+        task.transition_at(Status::Waiting, 6000);
+        assert_eq!(task.attention_since_ms(), Some(6000));
+        task.start();
+        assert_eq!(task.attention_since_ms(), Some(6000));
+        task.transition_at(Status::Running, 7000);
+        assert_eq!(task.attention_since_ms(), None);
+    }
+
+    #[test]
+    fn archived_and_resolved_tasks_clear_the_attention_clock() {
+        for status in [Status::Completed, Status::Failed, Status::Interrupted] {
+            let mut task = task();
+            task.transition_at(status, 1000);
+            task.acknowledge();
+            assert_eq!(task.attention_since_ms(), Some(1000));
+            task.mark_handled();
+            assert_eq!(task.attention_since_ms(), None);
+            task.transition_at(Status::Waiting, 2000);
+            task.archive(Closure::Archived);
+            task.unarchive();
+            assert_eq!(task.attention_since_ms(), None);
+        }
+    }
+
+    #[test]
+    fn legacy_attention_time_is_frozen_before_history_changes_it() {
+        let mut task = task();
+        task.transition_at(Status::Completed, 1000);
+        task.last_activity_ms = 2000;
+        let mut value = serde_json::to_value(task).unwrap();
+        value.as_object_mut().unwrap().remove("attention_since_ms");
+        let mut legacy: Task = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.attention_since_ms(), Some(2000));
+        legacy.record_activity(9000);
+        assert_eq!(legacy.attention_since_ms(), Some(2000));
+        let restored: Task =
+            serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        assert_eq!(restored.attention_since_ms(), Some(2000));
+    }
+
+    #[test]
+    fn external_attention_uses_event_time_instead_of_queue_processing_time() {
+        let mut task = task();
+        task.sync_external(Status::Waiting, "等待授权", 1, 1000);
+        task.acknowledge();
+        task.sync_external(Status::Waiting, "仍在等待授权", 2, 2000);
+        assert_eq!(task.attention_since_ms(), Some(1000));
+        assert!(!task.is_unread());
+        task.sync_external(Status::Running, "", 3, 3000);
+        assert_eq!(task.attention_since_ms(), None);
+        task.sync_external(Status::Completed, "完成", 4, 4000);
+        assert_eq!(task.attention_since_ms(), Some(4000));
+    }
 
     fn task() -> Task {
         Task::new(
@@ -308,6 +579,73 @@ mod tests {
             AgentKind::Claude,
             "claude".into(),
         )
+    }
+
+    #[test]
+    fn reopening_a_completed_cli_keeps_its_turn_state() {
+        for agent in [AgentKind::Claude, AgentKind::Pi, AgentKind::Codex] {
+            let mut task = task();
+            task.agent = agent;
+            task.set_session("existing-session".into());
+            task.transition_at(Status::Completed, 1000);
+            task.acknowledge();
+            let epoch = task.completion_epoch();
+            task.start();
+            assert_eq!(task.status(), Status::Completed, "{agent:?}");
+            assert!(task.needs_attention());
+            assert!(!task.is_unread());
+            assert_eq!(task.attention_since_ms(), Some(1000));
+            assert_eq!(task.completion_epoch(), epoch);
+            assert!(!task.complete(), "reopening is not a new completed turn");
+        }
+    }
+
+    #[test]
+    fn hook_driven_agents_only_run_after_a_real_submit_event() {
+        for agent in [AgentKind::Claude, AgentKind::Pi] {
+            let mut task = task();
+            task.agent = agent;
+            task.start();
+            assert_eq!(task.status(), Status::Ready, "{agent:?}");
+            task.record_input();
+            assert_eq!(task.status(), Status::Ready, "menu Enter is not a turn");
+            task.transition(Status::Running);
+            assert_eq!(task.status(), Status::Running);
+            assert!(task.complete());
+            task.acknowledge();
+            task.record_input();
+            assert_eq!(
+                task.status(),
+                Status::Completed,
+                "empty Enter is not a turn"
+            );
+            assert!(task.needs_attention());
+            assert!(!task.is_unread());
+            task.transition(Status::Running);
+            assert!(task.complete());
+            assert!(task.is_unread());
+        }
+    }
+
+    #[test]
+    fn codex_submission_still_marks_the_turn_running() {
+        let mut task = task();
+        task.agent = AgentKind::Codex;
+        task.start();
+        assert_eq!(task.status(), Status::Running);
+        task.complete();
+        task.record_input();
+        assert_eq!(task.status(), Status::Running);
+
+        let mut blank = Task::in_directory(
+            "新会话".into(),
+            ".".into(),
+            "main".into(),
+            AgentKind::Codex,
+            "codex".into(),
+        );
+        blank.start();
+        assert_eq!(blank.status(), Status::Ready);
     }
 
     #[test]
@@ -360,6 +698,7 @@ mod tests {
     fn old_json_without_closure_stays_active() {
         let mut original = task();
         original.start();
+        original.transition(Status::Running);
         let mut json = serde_json::to_value(&original).unwrap();
         json.as_object_mut().unwrap().remove("closure");
         let restored: Task = serde_json::from_value(json).unwrap();
@@ -543,7 +882,8 @@ mod tests {
         assert!(task.complete());
         task.acknowledge();
         assert!(!task.complete());
-        assert!(!task.needs_attention());
+        assert!(task.needs_attention());
+        assert!(!task.is_unread());
         task.transition(Status::Running);
         assert!(task.complete());
         assert!(task.needs_attention());
@@ -563,6 +903,55 @@ mod tests {
         assert!(task.needs_attention());
         task.transition(Status::Completed);
         task.acknowledge();
+        assert!(task.needs_attention());
+        task.mark_handled();
         assert!(!task.needs_attention());
+    }
+
+    #[test]
+    fn explicitly_handling_and_restoring_pending_work_keeps_the_conversation() {
+        let mut task = task();
+        task.transition_at(Status::Completed, 1000);
+        let worktree = task.worktree.clone();
+        task.mark_handled();
+        assert!(!task.needs_attention());
+        assert!(!task.is_archived());
+        assert_eq!(task.status(), Status::Completed);
+        assert_eq!(task.worktree(), worktree);
+        task.mark_pending();
+        assert!(task.needs_attention());
+        assert!(!task.is_unread());
+        let since = task.attention_since_ms();
+        task.mark_pending();
+        assert_eq!(task.attention_since_ms(), since);
+        task.record_input();
+        assert!(task.needs_attention());
+        assert_eq!(task.attention_since_ms(), since);
+        task.transition(Status::Running);
+        assert!(!task.needs_attention());
+        task.complete();
+        assert!(task.needs_attention() && task.is_unread());
+        task.archive(Closure::Archived);
+        task.mark_pending();
+        assert!(!task.needs_attention());
+    }
+
+    #[test]
+    fn duplicate_waiting_hooks_do_not_reopen_read_or_handled_requests() {
+        let mut task = task();
+        task.transition_at(Status::Waiting, 1000);
+        let epoch = task.completion_epoch();
+        task.acknowledge();
+        task.transition_at(Status::Waiting, 2000);
+        assert!(!task.is_unread());
+        assert!(task.needs_attention());
+        task.mark_handled();
+        task.transition_at(Status::Waiting, 3000);
+        assert!(!task.needs_attention());
+        assert_eq!(task.completion_epoch(), epoch);
+        task.transition(Status::Running);
+        task.transition_at(Status::Waiting, 4000);
+        assert!(task.needs_attention() && task.is_unread());
+        assert!(task.completion_epoch() > epoch);
     }
 }
