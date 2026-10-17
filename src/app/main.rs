@@ -1,47 +1,16 @@
-mod app;
+mod actions;
+mod assets;
+mod components;
 mod notifications;
-mod ui;
+mod workspace;
+
+use actions::*;
+use assets::FayAssets;
 
 use fay::storage::store::Store;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 use std::{path::PathBuf, sync::Arc};
-
-gpui_kit::assets::icon_assets!(StatusIcons, [CirclePause, Clock, Circle]);
-
-struct FayAssets;
-
-impl AssetSource for FayAssets {
-    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if let Some(bytes) = StatusIcons.load(path)? {
-            return Ok(Some(bytes));
-        }
-        gpui_kit::assets::Assets.load(path)
-    }
-
-    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        let mut paths = gpui_kit::assets::Assets.list(path)?;
-        paths.extend(StatusIcons.list(path)?);
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
-    }
-}
-
-actions!(
-    fay,
-    [
-        NewTask,
-        SaveFile,
-        Quit,
-        SearchConversations,
-        CloseSearch,
-        ExternalClaudeSync,
-        CloseConversationTab,
-        NextConversationTab,
-        PreviousConversationTab
-    ]
-);
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -104,13 +73,13 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("escape", CloseSearch, Some("ConversationSearch")),
                 KeyBinding::new(
                     "tab",
-                    ui::terminal::SendTab,
-                    Some(ui::terminal::KEY_CONTEXT),
+                    components::terminal_view::SendTab,
+                    Some(components::terminal_view::KEY_CONTEXT),
                 ),
                 KeyBinding::new(
                     "shift-tab",
-                    ui::terminal::SendBackTab,
-                    Some(ui::terminal::KEY_CONTEXT),
+                    components::terminal_view::SendBackTab,
+                    Some(components::terminal_view::KEY_CONTEXT),
                 ),
             ]);
             cx.set_menus(vec![Menu {
@@ -137,7 +106,7 @@ fn main() -> anyhow::Result<()> {
                 },
                 cx,
                 |window, cx| {
-                    let view = cx.new(|cx| app::Workspace::new(store, tasks, window, cx));
+                    let view = cx.new(|cx| workspace::Workspace::new(store, tasks, window, cx));
                     let weak = view.downgrade();
                     window.on_window_should_close(cx, move |window, cx| {
                         if let Some(view) = weak.upgrade() {
@@ -152,25 +121,4 @@ fn main() -> anyhow::Result<()> {
             cx.activate(true);
         });
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::FayAssets;
-    use gpui_kit::{AssetSource, assets::IconName};
-
-    #[test]
-    fn every_conversation_status_icon_is_bundled_with_the_default_icons() {
-        for icon in [
-            IconName::CircleCheck,
-            IconName::CirclePause,
-            IconName::Clock,
-            IconName::CircleX,
-            IconName::LoaderCircle,
-            IconName::Circle,
-            IconName::Search,
-        ] {
-            assert!(!FayAssets.load(&icon.path()).unwrap().unwrap().is_empty());
-        }
-    }
 }
