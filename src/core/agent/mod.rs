@@ -1,6 +1,6 @@
 //! Launch installed interactive CLIs in a PTY. Hooks only report lifecycle events.
 use crate::{
-    task::{AgentKind, Task},
+    session::task::{AgentKind, Task},
     terminal::{Terminal, TerminalPalette},
 };
 use anyhow::{Context, Result, bail};
@@ -332,7 +332,7 @@ fn codex_cli_notification(events: &Path, notification: &Value) -> Result<bool> {
         )
         .optional()?;
     Ok(metadata.is_some_and(|(source, directory)| {
-        crate::history::primary_codex_source(&source)
+        crate::session::history::primary_codex_source(&source)
             && Path::new(&directory)
                 .canonicalize()
                 .is_ok_and(|path| path == cwd)

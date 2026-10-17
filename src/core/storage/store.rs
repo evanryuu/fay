@@ -1,4 +1,4 @@
-use crate::task::{AgentKind, Status, Task};
+use crate::session::task::{AgentKind, Status, Task};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -194,7 +194,7 @@ impl Store {
                             || session.worktree.starts_with(task.checkout()))
                     {
                         if task.checkout.is_none() {
-                            crate::history::resolve_locations(std::slice::from_mut(task));
+                            crate::session::history::resolve_locations(std::slice::from_mut(task));
                         }
                         session.repository = task.repository.clone();
                         session.checkout = task.checkout.clone();
@@ -351,7 +351,7 @@ mod tests {
         store.save(&older).unwrap();
         store.save(&newer).unwrap();
         older.acknowledge();
-        older.archive(crate::task::Closure::Archived);
+        older.archive(crate::session::task::Closure::Archived);
         store.save(&older).unwrap();
         assert_eq!(store.load().unwrap()[0].id(), newer.id());
         assert_eq!(store.search("task").unwrap()[0].0.id(), newer.id());
@@ -394,7 +394,7 @@ mod tests {
         store.save(&loaded).unwrap();
         assert_eq!(store.load().unwrap()[0].last_activity_ms(), 100_000);
     }
-    use crate::task::{AgentKind, Closure};
+    use crate::session::task::{AgentKind, Closure};
 
     #[test]
     fn old_pending_records_keep_their_original_clock_across_restarts_and_sync() {
@@ -997,7 +997,7 @@ mod tests {
             );
             task.last_activity_ms = index * 1000;
             if index == 25 {
-                task.archive(crate::task::Closure::Archived);
+                task.archive(crate::session::task::Closure::Archived);
             }
             store.save(&task).unwrap();
             ids.push(task.id().to_owned());
