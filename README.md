@@ -27,7 +27,7 @@ ALLOW_HEAVY=1 cargo build --locked
 cargo run --locked
 ```
 
-Set `FAY_DATA` to change the data directory. The default is `~/Library/Application Support/fay`. The selected repository needs an existing commit. New worktrees start from the selected commit and do not copy uncommitted changes.
+Set `FAY_DATA` to change the data directory. The default is `~/Library/Application Support/fay`. New worktrees go to `~/fay/worktrees/<repository>/<name>-<4 hex digits>` on branch `fay/<name>-<4 hex digits>`, where the name comes from ASCII words in the conversation title (`task` when there are none); set `FAY_WORKTREES` to change that directory. The selected repository needs an existing commit. New worktrees start from the selected commit and do not copy uncommitted changes.
 
 ```sh
 ALLOW_HEAVY=1 cargo test --locked --no-default-features
@@ -92,7 +92,7 @@ Agent and shell terminals use the active app theme for their background, default
 
 Use “归档” to stop the conversation's Agent and shell, keep its directory, and move it into “已归档”. The saved body stays readable and searchable. “取消归档” returns it to the conversation list without starting a process, provided its original directory still exists.
 
-Checking “完成” stops both terminals and archives the conversation. Only an exclusive, registered, clean linked worktree under Fay's own data directory can be removed. Imported sessions, main repositories and shared worktrees retain their directories. Modified, untracked or ignored files, a Git worktree lock, or unsaved editor content block cleanup; there is no force-delete action. Git branches and commits remain available after cleanup. Automatic Agent turn completion only enters the pending inbox; it never archives or removes files.
+Checking “完成” stops both terminals and archives the conversation. Only an exclusive, registered, clean linked worktree under Fay's worktree directory, or the `worktrees` folder of older builds' data directory, can be removed. Imported sessions, main repositories and shared worktrees retain their directories. Modified, untracked or ignored files, a Git worktree lock, or unsaved editor content block cleanup; there is no force-delete action. Git branches and commits remain available after cleanup. Automatic Agent turn completion only enters the pending inbox; it never archives or removes files.
 
 Archived sessions remain archived after native-history synchronization and restart. Late events from their stopped terminal cannot restore pending status or restart a CLI. If the native transcript is missing, Fay keeps its last saved local index; a conversation with no saved body shows its task description.
 

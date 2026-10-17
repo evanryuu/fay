@@ -18,14 +18,23 @@ fn git(repository: &Path, args: &[&std::ffi::OsStr]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-pub fn create(
-    repository: &Path,
-    base: &str,
-    branch: &str,
-    root: &Path,
-    id: &str,
-) -> Result<PathBuf> {
-    uuid::Uuid::parse_str(id)?;
+/// Fay-created worktrees live outside the app data directory, whose path contains a space and is hidden in Finder.
+pub fn default_root() -> PathBuf {
+    std::env::var_os("FAY_WORKTREES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("fay/worktrees")
+        })
+}
+
+/// The worktree directory name: the last branch segment, limited to ASCII letters, digits and hyphens.
+fn directory_name(branch: &str) -> Option<&str> {
+    let name = branch.rsplit('/').next()?;
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .then_some(name)
+}
+
+pub fn create(repository: &Path, base: &str, branch: &str, root: &Path) -> Result<PathBuf> {
     if base.trim().is_empty() || base.starts_with('-') {
         bail!("请选择有效的起始分支或提交");
     }
@@ -44,7 +53,12 @@ pub fn create(
         ],
     )?;
     std::fs::create_dir_all(root)?;
-    let path = root.canonicalize()?.join(id);
+    let name = directory_name(branch).context("分支名不能作为 worktree 目录名")?;
+    let parent = root
+        .canonicalize()?
+        .join(repository.file_name().context("仓库目录没有名称")?);
+    std::fs::create_dir_all(&parent)?;
+    let path = parent.join(name);
     if path.exists() {
         bail!("任务目录已存在：{}", path.display());
     }
@@ -89,9 +103,15 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Remove only an exclusive linked worktree created under Fay's managed directory.
+/// Remove only an exclusive linked worktree created under one of Fay's managed directories.
+/// `legacy_root` holds worktrees from builds that named directories by task id.
 /// The caller must stop terminals and finish file saves before calling this function.
-pub fn remove_for_completion(task: &Task, peers: &[Task], data_root: &Path) -> Result<bool> {
+pub fn remove_for_completion(
+    task: &Task,
+    peers: &[Task],
+    root: &Path,
+    legacy_root: &Path,
+) -> Result<bool> {
     if task.imported()
         || task.uses_existing_directory()
         || uuid::Uuid::parse_str(task.id()).is_err()
@@ -101,11 +121,6 @@ pub fn remove_for_completion(task: &Task, peers: &[Task], data_root: &Path) -> R
     let Some(repository) = task.repository() else {
         return Ok(false);
     };
-    let managed = data_root.join("worktrees");
-    if !managed.is_dir() {
-        return Ok(false);
-    }
-    let expected = managed.canonicalize()?.join(task.id());
     let metadata = match std::fs::symlink_metadata(task.worktree()) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -115,7 +130,16 @@ pub fn remove_for_completion(task: &Task, peers: &[Task], data_root: &Path) -> R
         return Ok(false);
     }
     let path = task.worktree().canonicalize()?;
-    if path != expected {
+    // The folder is named after the directory picked at creation, not the resolved main checkout; Git checks below confirm ownership.
+    let current_layout = root.canonicalize().is_ok_and(|root| {
+        path.parent().and_then(Path::parent) == Some(root.as_path())
+            && directory_name(task.branch())
+                .is_some_and(|name| path.file_name() == Some(name.as_ref()))
+    });
+    let legacy_layout = legacy_root
+        .canonicalize()
+        .is_ok_and(|legacy_root| path == legacy_root.join(task.id()));
+    if !current_layout && !legacy_layout {
         return Ok(false);
     }
     let marker = std::fs::symlink_metadata(path.join(".git"));
@@ -302,16 +326,7 @@ mod tests {
             AgentKind::Claude,
             "claude".into(),
         );
-        task.set_worktree(
-            create(
-                &repo,
-                "HEAD",
-                task.branch(),
-                &data.join("worktrees"),
-                task.id(),
-            )
-            .unwrap(),
-        );
+        task.set_worktree(create(&repo, "HEAD", task.branch(), &data.join("trees")).unwrap());
         (temp, data, task)
     }
 
@@ -339,7 +354,10 @@ mod tests {
                 AgentKind::Claude,
                 "claude".into(),
             );
-            assert!(!remove_for_completion(&task, &[], &data).unwrap());
+            assert!(
+                !remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                    .unwrap()
+            );
             assert_eq!(std::fs::read_to_string(dirty).unwrap(), "user work");
             assert!(directory.is_dir());
         }
@@ -379,7 +397,15 @@ mod tests {
         )
         .unwrap();
         let head = git(task.worktree(), &["rev-parse".as_ref(), "HEAD".as_ref()]).unwrap();
-        assert!(remove_for_completion(&task, std::slice::from_ref(&task), &data).unwrap());
+        assert!(
+            remove_for_completion(
+                &task,
+                std::slice::from_ref(&task),
+                &data.join("trees"),
+                &data.join("worktrees")
+            )
+            .unwrap()
+        );
         assert!(!task.worktree().exists());
         assert_eq!(
             git(repo, &["rev-parse".as_ref(), task.branch().as_ref()]).unwrap(),
@@ -397,7 +423,10 @@ mod tests {
             .unwrap(),
             "committed result"
         );
-        assert!(!remove_for_completion(&task, &[], &data).unwrap());
+        assert!(
+            !remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -405,10 +434,16 @@ mod tests {
         let (_temp, data, task) = managed_task();
         let mut imported = task.clone();
         imported.imported = true;
-        assert!(!remove_for_completion(&imported, &[], &data).unwrap());
+        assert!(
+            !remove_for_completion(&imported, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
         let mut main = task.clone();
         main.set_worktree(task.repository().unwrap().to_path_buf());
-        assert!(!remove_for_completion(&main, &[], &data).unwrap());
+        assert!(
+            !remove_for_completion(&main, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
         for cwd in [
             task.worktree().to_path_buf(),
             task.worktree().join("nested"),
@@ -421,7 +456,15 @@ mod tests {
                 "codex".into(),
             );
             peer.set_worktree(cwd);
-            assert!(!remove_for_completion(&task, &[peer], &data).unwrap());
+            assert!(
+                !remove_for_completion(
+                    &task,
+                    &[peer],
+                    &data.join("trees"),
+                    &data.join("worktrees")
+                )
+                .unwrap()
+            );
         }
         assert!(task.worktree().join("file.txt").exists());
     }
@@ -429,7 +472,7 @@ mod tests {
     #[test]
     fn completion_allows_unrelated_conversations_in_ancestor_directories() {
         let (_temp, data, task) = managed_task();
-        let peers: Vec<_> = [data.join("worktrees"), data.parent().unwrap().to_path_buf()]
+        let peers: Vec<_> = [data.join("trees"), data.parent().unwrap().to_path_buf()]
             .into_iter()
             .map(|cwd| {
                 let mut peer = Task::new(
@@ -444,7 +487,10 @@ mod tests {
                 peer
             })
             .collect();
-        assert!(remove_for_completion(&task, &peers, &data).unwrap());
+        assert!(
+            remove_for_completion(&task, &peers, &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
         assert!(!task.worktree().exists());
         assert!(peers.iter().all(|peer| peer.worktree().is_dir()));
     }
@@ -455,7 +501,8 @@ mod tests {
             let (_temp, data, task) = managed_task();
             std::fs::write(task.worktree().join(file), "keep this work").unwrap();
             assert!(
-                remove_for_completion(&task, &[], &data).is_err(),
+                remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                    .is_err(),
                 "should retain {file}"
             );
             assert_eq!(
@@ -477,7 +524,10 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(remove_for_completion(&task, &[], &data).is_err());
+        assert!(
+            remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                .is_err()
+        );
         assert!(task.worktree().exists());
     }
 
@@ -486,16 +536,28 @@ mod tests {
         let (_temp, data, mut task) = managed_task();
         let saved = data.join("original-worktree");
         std::fs::rename(task.worktree(), &saved).unwrap();
-        assert!(!remove_for_completion(&task, &[], &data).unwrap());
+        assert!(
+            !remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
         std::fs::create_dir(task.worktree()).unwrap();
         std::fs::write(task.worktree().join("user.txt"), "keep replacement").unwrap();
-        assert!(!remove_for_completion(&task, &[], &data).unwrap());
+        assert!(
+            !remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
         assert!(task.worktree().join("user.txt").exists());
         git(task.worktree(), &["init".as_ref()]).unwrap();
-        assert!(!remove_for_completion(&task, &[], &data).unwrap());
+        assert!(
+            !remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
         assert!(task.worktree().join(".git").is_dir());
         task.id = "../outside".into();
-        assert!(!remove_for_completion(&task, &[], &data).unwrap());
+        assert!(
+            !remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
     }
 
     #[cfg(unix)]
@@ -513,13 +575,87 @@ mod tests {
             "codex".into(),
         );
         peer.set_worktree(alias.join("nested"));
-        assert!(!remove_for_completion(&task, &[peer], &data).unwrap());
+        assert!(
+            !remove_for_completion(&task, &[peer], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
         let saved = data.join("original-worktree");
         std::fs::rename(task.worktree(), &saved).unwrap();
         symlink(&saved, task.worktree()).unwrap();
-        assert!(!remove_for_completion(&task, &[], &data).unwrap());
+        assert!(
+            !remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
         assert!(saved.join("file.txt").exists());
     }
+    #[test]
+    fn completion_still_removes_worktrees_from_the_legacy_id_layout() {
+        let (_temp, data, mut task) = managed_task();
+        let repository = task.repository().unwrap().to_path_buf();
+        git(
+            &repository,
+            &[
+                "worktree".as_ref(),
+                "remove".as_ref(),
+                task.worktree().as_os_str(),
+            ],
+        )
+        .unwrap();
+        let legacy = data.join("worktrees").join(task.id());
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        git(
+            &repository,
+            &[
+                "worktree".as_ref(),
+                "add".as_ref(),
+                legacy.as_os_str(),
+                task.branch().as_ref(),
+            ],
+        )
+        .unwrap();
+        task.set_worktree(legacy.clone());
+        assert!(
+            remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn completion_removes_worktrees_created_from_a_linked_checkout() {
+        let (_temp, data, owned) = managed_task();
+        let repository = owned.repository().unwrap().to_path_buf();
+        let linked = repository.parent().unwrap().join("repository-feature");
+        git(
+            &repository,
+            &[
+                "worktree".as_ref(),
+                "add".as_ref(),
+                "--detach".as_ref(),
+                linked.as_os_str(),
+            ],
+        )
+        .unwrap();
+        // History later resolves the linked checkout to the main repository.
+        let mut task = Task::new(
+            "from linked".into(),
+            "prompt".into(),
+            repository,
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        task.set_worktree(create(&linked, "HEAD", task.branch(), &data.join("trees")).unwrap());
+        assert!(
+            task.worktree()
+                .starts_with(data.join("trees/repository-feature"))
+        );
+        assert!(
+            remove_for_completion(&task, &[], &data.join("trees"), &data.join("worktrees"))
+                .unwrap()
+        );
+        assert!(!task.worktree().exists());
+    }
+
     #[test]
     fn task_changes_do_not_touch_original_checkout() {
         let temp = tempfile::tempdir().unwrap();
@@ -544,8 +680,14 @@ mod tests {
         )
         .unwrap();
         std::fs::write(repo.join("file.txt"), "user draft").unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let task = create(&repo, "HEAD", "agent/test", &temp.path().join("trees"), &id).unwrap();
+        let task = create(&repo, "HEAD", "fay/test-1a2b", &temp.path().join("trees")).unwrap();
+        assert_eq!(
+            task,
+            temp.path()
+                .canonicalize()
+                .unwrap()
+                .join("trees/repo with spaces/test-1a2b")
+        );
         assert_eq!(
             std::fs::read_to_string(task.join("file.txt")).unwrap(),
             "original"
@@ -555,15 +697,6 @@ mod tests {
             std::fs::read_to_string(repo.join("file.txt")).unwrap(),
             "user draft"
         );
-        assert!(
-            create(
-                &repo,
-                "--help",
-                "agent/oops",
-                &temp.path().join("trees"),
-                &uuid::Uuid::new_v4().to_string()
-            )
-            .is_err()
-        );
+        assert!(create(&repo, "--help", "fay/oops", &temp.path().join("trees")).is_err());
     }
 }
