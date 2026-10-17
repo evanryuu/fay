@@ -25,9 +25,10 @@ function puppy(t=0, boil=0, hero=false, accent=ACCENT) {
  const k=B.kit(h,{boil});
  const ear=B.EASE_OUT(B.seg(t,0,.7));
  const star=B.EASE_OUT(B.seg(t,.2,1));
- const w=3.8;
- const leftEar='M78 87 C64 77 46 87 43 109 C35 130 38 160 52 172 C66 181 74 138 79 113 Z';
- const rightEar='M166 89 C177 72 198 70 200 89 C206 108 193 137 179 142 C171 142 163 107 166 89 Z';
+ const w=3.6;
+ // A tapered cheek and a smaller muzzle keep the face light at native icon sizes.
+ const leftEar='M90 87 C82 77 72 78 64 87 C54 99 49 119 52 139 C50 153 55 165 63 168 C72 171 80 157 83 144 L94 106 Z';
+ const rightEar='M153 84 C161 74 172 77 179 86 C188 99 193 118 190 134 C190 148 183 163 176 164 C167 166 161 152 157 138 L149 101 Z';
  const shadow=hero ? Array.from({length:5},(_,i)=>k.line([40+i*11,226],[54+i*11,232],1.7,160+i*7,.5)).join('') : '';
  const folder=hero ? h('g',{},
    k.poly([[48,167],[86,167],[98,177],[192,177],[195,216],[47,216]],'#FFFFFF',w,170),
@@ -36,24 +37,30 @@ function puppy(t=0, boil=0, hero=false, accent=ACCENT) {
    k.curve(bez([[82,197],[78,200],[74,203],[70,206]],9),2.6,215),
    k.line([94,205],[112,205],2.6,218,.5)) : '';
  const ears=h('g',{},
-   h('g',{transform:`rotate(${-12*ear} 77 99)`},h('path',{d:leftEar,fill:INK}),
-      hero ? k.curve(bez([[48,124],[44,140],[47,158],[53,164]],20),1.7,21,.4).replaceAll('fill="#111"','fill="#FFFFFF"') : ''),
-   h('g',{transform:`rotate(${9*ear} 168 99)`},h('path',{d:rightEar,fill:INK})));
+   h('g',{transform:`rotate(${-12*ear} 87 96)`},h('path',{d:leftEar,fill:INK}),
+      k.curve(bez([[62,111],[56,128],[57,146],[63,154]],20),1.5,21,.3).replaceAll('fill="#111"','fill="#FFFFFF"')),
+   h('g',{transform:`rotate(${9*ear} 155 96)`},h('path',{d:rightEar,fill:INK}),
+      k.curve(bez([[179,109],[184,125],[181,142],[176,149]],20),1.5,25,.3).replaceAll('fill="#111"','fill="#FFFFFF"')));
  const face=h('g',{},
-   h('path',{d:'M77 92 C78 73 99 64 125 67 C156 66 174 84 177 111 C189 143 173 181 148 189 C123 201 90 189 77 176 C60 155 61 113 77 92 Z',fill:'#FFFFFF'}),
-   k.curve(bez([[77,94],[77,75],[99,64],[126,67]]),w,31),
-   k.curve(bez([[123,67],[155,66],[173,84],[177,113]]),w,42),
-   k.curve(bez([[177,110],[186,141],[175,173],[149,189]]),w,53),
-   k.curve(bez([[151,188],[123,201],[92,188],[77,174]]),w,64),
-   k.curve(bez([[78,177],[60,154],[63,113],[77,93]]),w,75),
-   h('ellipse',{cx:97,cy:118,rx:4.8,ry:6.6,fill:INK}),
-   h('ellipse',{cx:149,cy:116,rx:4.2,ry:6.1,fill:INK}),
-   k.curve(bez([[87,102],[90,99],[97,98],[102,100]],14),2.4,86,.5),
-   k.curve(bez([[141,99],[145,96],[150,96],[154,99]],14),2.4,97,.5),
-   h('path',{d:'M118 138 C120 132 137 132 142 137 C145 142 134 151 129 151 C125 151 116 143 118 138 Z',fill:INK}),
-   k.curve(bez([[129,149],[129,153],[130,157],[130,160]],12),2.7,108,.4),
-   k.curve(bez([[130,159],[122,170],[111,167],[108,158]],18),2.8,119,.5),
-   k.curve(bez([[130,159],[140,166],[150,162],[153,155]],18),2.8,130,.5));
+   h('path',{d:'M88 91 C85 81 92 72 105 69 C113 64 119 69 124 67 C130 64 139 68 144 72 C155 76 161 88 162 104 C169 120 166 144 154 161 C145 176 132 181 120 179 C102 177 91 163 85 147 C78 129 80 105 88 91 Z',fill:'#FFFFFF'}),
+   k.curve(bez([[88,92],[85,81],[92,72],[105,69]]),w,31,.45),
+   k.curve(bez([[104,69],[113,64],[119,69],[124,67]]),w,36,.35),
+   k.curve(bez([[123,67],[130,64],[139,68],[144,72]]),w,39,.35),
+   k.curve(bez([[143,71],[155,76],[161,88],[162,105]]),w,42,.45),
+   k.curve(bez([[162,103],[169,120],[166,144],[154,161]]),w,53,.45),
+   k.curve(bez([[155,160],[145,176],[132,181],[120,179]]),w,60,.45),
+   k.curve(bez([[121,179],[102,177],[91,163],[85,147]]),w,64,.45),
+   k.curve(bez([[85,148],[78,129],[80,105],[88,91]]),w,75,.45),
+   h('ellipse',{cx:105,cy:112,rx:5.8,ry:7.2,fill:INK}),
+   h('ellipse',{cx:140,cy:111,rx:5.5,ry:6.9,fill:INK}),
+   h('ellipse',{cx:103.3,cy:109.5,rx:1.7,ry:2,fill:'#FFFFFF'}),
+   h('ellipse',{cx:138.5,cy:108.5,rx:1.6,ry:1.9,fill:'#FFFFFF'}),
+   k.curve(bez([[98,98],[101,95],[106,95],[110,97]],14),2,86,.25),
+   k.curve(bez([[133,97],[136,94],[141,95],[144,97]],14),2,97,.25),
+   h('path',{d:'M117 132 C120 129 132 130 135 134 C136 138 128 143 125 143 C121 142 115 136 117 132 Z',fill:INK}),
+   k.curve(bez([[125,141],[124,145],[125,147],[126,150]],12),2.2,108,.25),
+   k.curve(bez([[126,149],[121,156],[112,155],[110,149]],18),2.3,119,.3),
+   k.curve(bez([[126,150],[132,155],[141,151],[143,145]],18),2.3,130,.3));
  const paws=hero ? h('g',{},
    h('path',{d:'M73 183 C74 172 89 170 99 178 C105 184 102 197 94 199 L80 199 C74 198 71 190 73 183 Z',fill:'#FFFFFF'}),
    k.curve(bez([[73,185],[74,171],[91,171],[99,179]],20),w,235),
@@ -65,15 +72,15 @@ function puppy(t=0, boil=0, hero=false, accent=ACCENT) {
    k.curve(bez([[171,182],[178,190],[173,202],[166,202]],20),w,293),
    k.curve(bez([[166,202],[152,203],[145,198],[149,184]],20),w,305),
    k.line([157,192],[157,198],1.8,312,.3),k.line([165,192],[165,199],1.8,319,.3)) : '';
- const sparkle=k.sparkle(199,51-10*star,9.5+2.5*star,Math.PI/2*star,accent,140);
+ const sparkle=k.sparkle(190,57-10*star,7.5+2.5*star,Math.PI/2*star,accent,140);
  const ticks=hero && star>.05 ? h('g',{opacity:star.toFixed(3)},
    k.sparkle(38,75,4.5,0,'#FFFFFF',145),
-   k.rays(202,50-10*star,18,5,[-70,5,65],star,2.6,149)) : '';
+   k.rays(190,57-10*star,16,5,[-70,5,65],star,2.6,149)) : '';
  return shadow+folder+ears+face+paws+sparkle+ticks;
 }
 const mark=svg(puppy());
 const welcome=svg(puppy(0,0,true));
-const app=svg(h('rect',{x:8,y:8,width:224,height:224,rx:50,fill:'#FFFFFF'})+h('g',{transform:'translate(120 121) scale(1.15) translate(-120 -121)'},puppy()));
+const app=svg(h('rect',{x:8,y:8,width:224,height:224,rx:50,fill:'#FFFFFF'})+h('g',{transform:'translate(120 120) scale(1.10) translate(-120 -120)'},puppy()));
 await Promise.all([
  writeFile(path.join(asset,'fay-mark.svg'),mark),
  writeFile(path.join(asset,'fay-welcome.svg'),welcome),

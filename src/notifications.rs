@@ -7,6 +7,7 @@ pub(crate) struct Ticket {
     pub id: String,
     run: u64,
     epoch: u64,
+    status: Status,
     title: String,
     body: String,
 }
@@ -17,13 +18,25 @@ impl Ticket {
             id: task.id().to_owned(),
             run: task.run(),
             epoch: task.completion_epoch(),
-            title: format!("{} · 已完成", task.title()),
+            status: Status::Completed,
+            title: format!("{} · 本轮已完成", task.title()),
             body: format!("{} 已完成本轮任务，点击返回会话。", task.agent().label()),
         }
     }
 
+    pub fn waiting(task: &Task) -> Self {
+        Self {
+            id: task.id().to_owned(),
+            run: task.run(),
+            epoch: task.completion_epoch(),
+            status: Status::Waiting,
+            title: format!("{} · 等待授权", task.title()),
+            body: format!("{} 正在等待你的授权，点击返回会话。", task.agent().label()),
+        }
+    }
+
     pub fn current(&self, task: &Task) -> bool {
-        self.same_turn(task) && task.status() == Status::Completed && task.is_unread()
+        self.same_turn(task) && task.status() == self.status && task.is_unread()
     }
 
     pub fn same_turn(&self, task: &Task) -> bool {
@@ -49,7 +62,7 @@ mod macos {
     use objc2_foundation::{NSBundle, NSError, NSString};
     use objc2_user_notifications::{
         UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
-        UNUserNotificationCenter,
+        UNNotificationSound, UNUserNotificationCenter,
     };
     use std::{ffi::c_void, sync::OnceLock};
 
@@ -101,9 +114,7 @@ mod macos {
     }
 
     pub async fn submit(notice: &gpui_kit::SystemNotification) -> Result<()> {
-        let content = UNMutableNotificationContent::new();
-        content.setTitle(&NSString::from_str(&notice.title));
-        content.setBody(&NSString::from_str(&notice.body));
+        let content = content(notice);
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
             &NSString::from_str(&notice.tag),
             &content,
@@ -120,6 +131,36 @@ mod macos {
         UNUserNotificationCenter::currentNotificationCenter()
             .addNotificationRequest_withCompletionHandler(&request, Some(&completion));
         receiver.recv().await?
+    }
+
+    fn content(notice: &gpui_kit::SystemNotification) -> Retained<UNMutableNotificationContent> {
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(&notice.title));
+        content.setBody(&NSString::from_str(&notice.body));
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+        content
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn native_task_notice_requests_a_sound_in_addition_to_its_banner() {
+            let notice = gpui_kit::SystemNotification {
+                tag: "sound-regression".into(),
+                title: "任务 · 本轮已完成".into(),
+                body: "点击返回会话。".into(),
+                actions: vec![],
+            };
+            let content = content(&notice);
+            assert_eq!(content.title().to_string(), notice.title.as_ref());
+            assert_eq!(content.body().to_string(), notice.body.as_ref());
+            assert!(
+                content.sound().is_some(),
+                "without a sound the system silently displays the task notice"
+            );
+        }
     }
 }
 
@@ -187,5 +228,60 @@ mod tests {
             format!("fay-task-{}", task.id())
         );
         assert_eq!(ticket.id, task.id());
+    }
+
+    #[test]
+    fn a_completed_turn_does_not_claim_the_whole_task_is_finished() {
+        let task = completed();
+        assert_eq!(
+            Ticket::completed(&task).notice().title.as_ref(),
+            "通知目标 · 本轮已完成"
+        );
+    }
+
+    #[test]
+    fn waiting_notice_is_cancelled_by_reading_resuming_or_archiving() {
+        let mut task = completed();
+        task.transition(Status::Running);
+        task.transition(Status::Waiting);
+        let ticket = Ticket::waiting(&task);
+        assert!(ticket.current(&task));
+        assert_eq!(ticket.notice().title.as_ref(), "通知目标 · 等待授权");
+        assert!(ticket.notice().body.contains("点击返回会话"));
+        assert_eq!(ticket.notice().tag, Ticket::completed(&task).notice().tag);
+        task.record_activity(task.last_activity_ms() + 1000);
+        assert!(
+            ticket.current(&task),
+            "metadata updates must not discard a pending permission notice"
+        );
+        task.acknowledge();
+        assert!(!ticket.current(&task));
+        task.transition(Status::Running);
+        assert!(!ticket.current(&task));
+        task.transition(Status::Waiting);
+        let newest = Ticket::waiting(&task);
+        assert!(newest.current(&task));
+        task.archive(fay::task::Closure::Archived);
+        assert!(!newest.current(&task));
+    }
+
+    #[test]
+    fn a_later_permission_request_cannot_reuse_a_previous_notice() {
+        let mut task = completed();
+        task.transition(Status::Running);
+        task.transition(Status::Waiting);
+        let first = Ticket::waiting(&task);
+        task.transition(Status::Waiting);
+        assert!(
+            first.same_turn(&task),
+            "duplicate waiting signals must share one notification"
+        );
+        task.transition(Status::Running);
+        task.transition(Status::Waiting);
+        assert!(!first.same_turn(&task));
+        assert!(!first.current(&task));
+        assert!(Ticket::waiting(&task).current(&task));
+        task.complete();
+        assert!(!Ticket::waiting(&task).current(&task));
     }
 }

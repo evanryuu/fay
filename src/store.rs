@@ -1,4 +1,4 @@
-use crate::task::{Status, Task};
+use crate::task::{AgentKind, Status, Task};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -12,13 +12,27 @@ pub struct Store {
     root: PathBuf,
 }
 
+fn missing_empty_history(task: &Task, has_cached_body: bool) -> bool {
+    // External hooks may legitimately arrive before their transcript is written.
+    task.imported()
+        && task.agent() == AgentKind::Claude
+        && !task.is_external()
+        && task.prompt().trim().is_empty()
+        && !has_cached_body
+        && task
+            .transcript()
+            .is_some_and(|path| path.try_exists().is_ok_and(|exists| !exists))
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         fs::create_dir_all(root)?;
         let connection = Connection::open(root.join("tasks.sqlite3"))?;
+        connection.busy_timeout(std::time::Duration::from_millis(500))?;
         connection.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT 0);")?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS conversations (task_id TEXT PRIMARY KEY, text TEXT NOT NULL);")?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS transcript_index (task_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);")?;
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS external_events (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);")?;
         Ok(Self {
             connection: Mutex::new(connection),
             root: root.to_path_buf(),
@@ -35,29 +49,58 @@ impl Store {
         Ok(())
     }
     pub fn load(&self) -> Result<Vec<Task>> {
+        self.read_tasks(true)
+    }
+
+    /// History synchronization must not recover processes that are still running.
+    pub fn load_snapshot(&self) -> Result<Vec<Task>> {
+        self.read_tasks(false)
+    }
+
+    fn read_tasks(&self, recover: bool) -> Result<Vec<Task>> {
         let connection = self.connection.lock().unwrap();
-        let mut statement =
-            connection.prepare("SELECT body,updated FROM tasks ORDER BY COALESCE(NULLIF(json_extract(body,'$.last_activity_ms'),0),updated*1000) DESC, rowid DESC")?;
+        // SQLite reads byte lengths from record metadata without loading full cached replies.
+        let mut statement = connection.prepare(
+            "SELECT tasks.body,tasks.updated,COALESCE(OCTET_LENGTH(conversations.text),0)>0 FROM tasks LEFT JOIN conversations ON tasks.id=conversations.task_id ORDER BY COALESCE(NULLIF(json_extract(tasks.body,'$.last_activity_ms'),0),tasks.updated*1000) DESC,tasks.rowid DESC",
+        )?;
         let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })?;
-        rows.map(|row| {
-            let (body, updated) = row?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            let (body, updated, has_cached_body) = row?;
             let mut task: Task =
                 serde_json::from_str(&body).context("任务数据库包含无法读取的记录")?;
+            // Keep the saved record, but do not offer an empty, unresumable native session.
+            if missing_empty_history(&task, has_cached_body) {
+                continue;
+            }
             if task.last_activity_ms == 0 {
                 task.last_activity_ms = updated.saturating_mul(1000);
                 task.activity_inferred = true;
             }
-            if task.status().active() {
+            let previous = serde_json::to_string(&task)?;
+            task.restore_attention_time();
+            if recover && task.status().active() && !task.is_external() {
                 let read = task.read;
                 task.transition(Status::Interrupted);
                 // Startup recovery is not a new agent event; keep the saved read state.
                 task.read = read;
             }
-            Ok(task)
-        })
-        .collect()
+            let restored = serde_json::to_string(&task)?;
+            if restored != previous {
+                connection.execute(
+                    "UPDATE tasks SET body=?2 WHERE id=?1",
+                    params![task.id(), restored],
+                )?;
+            }
+            tasks.push(task);
+        }
+        Ok(tasks)
     }
 
     pub fn index_conversation(&self, id: &str, text: &str) -> Result<()> {
@@ -65,6 +108,35 @@ impl Store {
             "INSERT INTO conversations(task_id,text) VALUES(?1,?2) ON CONFLICT(task_id) DO UPDATE SET text=excluded.text WHERE text!=excluded.text",
             params![id, text],
         )?;
+        Ok(())
+    }
+
+    pub fn enqueue_external(&self, body: &str) -> Result<()> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO external_events(body) VALUES(?1)", [body])?;
+        Ok(())
+    }
+
+    pub fn external_events(&self) -> Result<Vec<(i64, String)>> {
+        let connection = self.connection.lock().unwrap();
+        let mut query =
+            connection.prepare("SELECT id,body FROM external_events ORDER BY id LIMIT 64")?;
+        Ok(query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Task changes and event consumption commit together, including unread acknowledgements.
+    pub fn save_external(&self, tasks: &[Task], through: i64) -> Result<()> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        for task in tasks {
+            transaction.execute("INSERT INTO tasks(id,body,updated) VALUES(?1,?2,unixepoch()) ON CONFLICT(id) DO UPDATE SET body=excluded.body,updated=excluded.updated", params![task.id(),serde_json::to_string(task)?])?;
+        }
+        transaction.execute("DELETE FROM external_events WHERE id<=?1", [through])?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -158,11 +230,43 @@ impl Store {
         Ok(())
     }
 
-    /// Literal, case-insensitive search across all saved Fay tasks, including stopped sessions.
+    fn recent_conversations(&self) -> Result<Vec<(Task, String)>> {
+        let connection = self.connection.lock().unwrap();
+        // Read cached reply lengths, not reply contents, for this metadata-only list.
+        let mut statement = connection.prepare(
+            "SELECT tasks.body,tasks.updated,COALESCE(OCTET_LENGTH(conversations.text),0)>0 FROM tasks LEFT JOIN conversations ON tasks.id=conversations.task_id ORDER BY COALESCE(NULLIF(json_extract(tasks.body,'$.last_activity_ms'),0),tasks.updated*1000) DESC,tasks.rowid DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut results = Vec::new();
+        for row in rows {
+            let (json, updated, has_cached_body) = row?;
+            let mut task: Task = serde_json::from_str(&json)?;
+            if missing_empty_history(&task, has_cached_body) {
+                continue;
+            }
+            if task.last_activity_ms == 0 {
+                task.last_activity_ms = updated.saturating_mul(1000);
+                task.activity_inferred = true;
+            }
+            results.push((task, String::new()));
+            if results.len() == 20 {
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    /// Empty queries show the 20 most recent conversations; keywords search all saved history.
     pub fn search(&self, query: &str) -> Result<Vec<(Task, String)>> {
         let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
         if words.is_empty() {
-            return Ok(vec![]);
+            return self.recent_conversations();
         }
         let connection = self.connection.lock().unwrap();
         let mut statement = connection.prepare(
@@ -175,6 +279,9 @@ impl Store {
         for row in rows {
             let (json, body) = row?;
             let task: Task = serde_json::from_str(&json)?;
+            if missing_empty_history(&task, !body.is_empty()) {
+                continue;
+            }
             let content = format!("{}\n{}\n{}", task.title(), task.prompt(), body);
             let lowercase = content.to_lowercase();
             if words.iter().all(|word| lowercase.contains(word)) {
@@ -281,6 +388,115 @@ mod tests {
     }
     use crate::task::{AgentKind, Closure};
 
+    #[test]
+    fn old_pending_records_keep_their_original_clock_across_restarts_and_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let mut task = Task::new(
+            "legacy".into(),
+            "prompt".into(),
+            "/project".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        task.transition(Status::Waiting);
+        task.last_activity_ms = 1000;
+        let mut value = serde_json::to_value(&task).unwrap();
+        value.as_object_mut().unwrap().remove("attention_since_ms");
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO tasks(id,body,updated) VALUES(?1,?2,1)",
+                params![task.id(), value.to_string()],
+            )
+            .unwrap();
+        let mut restored = store.load().unwrap().remove(0);
+        assert_eq!(restored.status(), Status::Interrupted);
+        assert_eq!(restored.attention_since_ms(), Some(1000));
+        assert_eq!(store.load().unwrap()[0].attention_since_ms(), Some(1000));
+        restored.record_activity(9000);
+        store.save(&restored).unwrap();
+        drop(store);
+        let reopened = Store::open(directory.path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .remove(0);
+        assert_eq!(reopened.last_activity_ms(), 9000);
+        assert_eq!(reopened.attention_since_ms(), Some(1000));
+    }
+
+    #[test]
+    fn recovery_starts_an_interrupted_clock_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let mut task = Task::new(
+            "running".into(),
+            "prompt".into(),
+            "/project".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        task.start();
+        task.transition(Status::Running);
+        store.save(&task).unwrap();
+        let recovered = store.load().unwrap().remove(0);
+        let since = recovered.attention_since_ms().unwrap();
+        let body = store
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM tasks WHERE id=?1", [task.id()], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Task>(&body)
+                .unwrap()
+                .attention_since_ms(),
+            Some(since)
+        );
+        assert_eq!(store.load().unwrap()[0].attention_since_ms(), Some(since));
+    }
+
+    #[test]
+    fn history_snapshot_preserves_live_running_and_waiting_states() {
+        for status in [Status::Running, Status::Waiting] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::open(directory.path()).unwrap();
+            let mut task = Task::new(
+                "live".into(),
+                "prompt".into(),
+                "/project".into(),
+                AgentKind::Claude,
+                "claude".into(),
+            );
+            task.start();
+            task.transition(status);
+            let since = task.attention_since_ms();
+            store.save(&task).unwrap();
+            let snapshot = store.load_snapshot().unwrap().remove(0);
+            assert_eq!(snapshot.status(), status);
+            assert_eq!(snapshot.attention_since_ms(), since);
+            assert_eq!(snapshot.needs_attention(), status == Status::Waiting);
+            let body = store
+                .connection
+                .lock()
+                .unwrap()
+                .query_row("SELECT body FROM tasks WHERE id=?1", [task.id()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Task>(&body).unwrap().status(),
+                status
+            );
+            assert_eq!(store.load().unwrap()[0].status(), Status::Interrupted);
+        }
+    }
+
     fn imported_task(directory: &Path, session: &str) -> Task {
         let mut task = Task::new(
             "导入会话".into(),
@@ -295,6 +511,109 @@ mod tests {
         task.agent_home = Some(directory.join("codex-home"));
         task.transcript = Some(directory.join(format!("{session}.jsonl")));
         task
+    }
+
+    #[test]
+    fn loading_hides_missing_empty_claude_history_without_deleting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut task = imported_task(dir.path(), &uuid::Uuid::new_v4().to_string());
+        task.agent = AgentKind::Claude;
+        task.prompt.clear();
+        store.save(&task).unwrap();
+        assert!(store.load_snapshot().unwrap().is_empty());
+        assert!(store.load().unwrap().is_empty());
+        let saved: String = store
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM tasks WHERE id=?1", [task.id()], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(saved, serde_json::to_string(&task).unwrap());
+
+        // A delayed native transcript makes the original persisted identity visible again.
+        fs::write(task.transcript().unwrap(), "native transcript arrives").unwrap();
+        assert_eq!(store.load_snapshot().unwrap()[0].id(), task.id());
+    }
+
+    #[test]
+    fn search_omits_missing_empty_history_but_keeps_saved_reply_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut missing = imported_task(dir.path(), &uuid::Uuid::new_v4().to_string());
+        missing.agent = AgentKind::Claude;
+        missing.title = "empty lost session".into();
+        missing.prompt.clear();
+        store.save(&missing).unwrap();
+        assert!(store.search("empty lost session").unwrap().is_empty());
+
+        let mut cached = imported_task(dir.path(), &uuid::Uuid::new_v4().to_string());
+        cached.agent = AgentKind::Claude;
+        cached.title = "saved reply session".into();
+        cached.prompt.clear();
+        store.save(&cached).unwrap();
+        store
+            .index_conversation(cached.id(), "retained assistant reply")
+            .unwrap();
+        assert_eq!(
+            store.search("saved reply session").unwrap()[0].0.id(),
+            cached.id()
+        );
+        assert_eq!(
+            store.search("retained assistant reply").unwrap()[0].0.id(),
+            cached.id()
+        );
+        let count: i64 = store
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let recent = store.search("").unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].0.id(), cached.id());
+    }
+
+    #[test]
+    fn loading_preserves_history_content_and_external_events_before_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut ids = vec![];
+        for kind in [
+            "prompt",
+            "cache",
+            "transcript",
+            "external",
+            "native",
+            "codex",
+        ] {
+            let mut task = imported_task(dir.path(), &uuid::Uuid::new_v4().to_string());
+            task.agent = AgentKind::Claude;
+            task.prompt.clear();
+            match kind {
+                "prompt" => task.prompt = "known history".into(),
+                "cache" => store.index_conversation(task.id(), "saved reply").unwrap(),
+                "transcript" => fs::write(task.transcript().unwrap(), "history").unwrap(),
+                "external" => {
+                    task.sync_external(Status::Completed, "", 1, 1_000);
+                }
+                "native" => task.imported = false,
+                "codex" => task.agent = AgentKind::Codex,
+                _ => unreachable!(),
+            }
+            ids.push(task.id().to_owned());
+            store.save(&task).unwrap();
+        }
+        for loaded in [store.load_snapshot().unwrap(), store.load().unwrap()] {
+            assert_eq!(loaded.len(), ids.len());
+            assert!(
+                ids.iter()
+                    .all(|id| loaded.iter().any(|task| task.id() == id))
+            );
+        }
     }
 
     #[test]
@@ -652,8 +971,57 @@ mod tests {
             assert_eq!(found[0].0.id(), task.id());
         }
         assert!(store.search("不存在").unwrap().is_empty());
-        assert!(store.search("   ").unwrap().is_empty());
+        assert_eq!(store.search("   ").unwrap()[0].0.id(), task.id());
     }
+    #[test]
+    fn empty_search_lists_recent_history_and_keywords_find_older_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.search("").unwrap().is_empty());
+        let mut ids = Vec::new();
+        for index in 1..=25 {
+            let mut task = Task::new(
+                format!("conversation {index}"),
+                "prompt".into(),
+                ".".into(),
+                AgentKind::Claude,
+                "claude".into(),
+            );
+            task.last_activity_ms = index * 1000;
+            if index == 25 {
+                task.archive(crate::task::Closure::Archived);
+            }
+            store.save(&task).unwrap();
+            ids.push(task.id().to_owned());
+        }
+        store
+            .index_conversation(&ids[0], "unique older reply")
+            .unwrap();
+        let recent = store.search("").unwrap();
+        assert_eq!(recent.len(), 20);
+        assert_eq!(
+            recent.iter().map(|(task, _)| task.id()).collect::<Vec<_>>(),
+            ids[5..]
+                .iter()
+                .rev()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        assert!(recent.iter().all(|(_, excerpt)| excerpt.is_empty()));
+        assert_eq!(
+            store.search("unique older reply").unwrap()[0].0.id(),
+            ids[0]
+        );
+        assert_eq!(store.search("  ").unwrap()[0].0.id(), ids[24]);
+        // Showing search results must not change the task lifecycle or saved records.
+        assert_eq!(store.load_snapshot().unwrap().len(), 25);
+        assert!(
+            recent
+                .iter()
+                .all(|(task, _)| task.status() == Status::Ready)
+        );
+    }
+
     #[test]
     fn reopening_does_not_claim_a_dead_process_is_running() {
         let dir = tempfile::tempdir().unwrap();
@@ -666,8 +1034,12 @@ mod tests {
             "pi".into(),
         );
         task.start();
+        task.transition(Status::Running);
         store.save(&task).unwrap();
-        let restored = store.load().unwrap();
+        let mut restored = store.load().unwrap();
+        assert_eq!(restored[0].status(), Status::Interrupted);
+        assert!(restored[0].needs_attention());
+        restored[0].start();
         assert_eq!(restored[0].status(), Status::Interrupted);
         assert!(restored[0].needs_attention());
     }

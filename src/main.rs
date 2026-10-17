@@ -7,6 +7,27 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 use std::{path::PathBuf, sync::Arc};
 
+gpui_kit::assets::icon_assets!(StatusIcons, [CirclePause, Clock, Circle]);
+
+struct FayAssets;
+
+impl AssetSource for FayAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = StatusIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(StatusIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
 actions!(
     fay,
     [
@@ -15,6 +36,7 @@ actions!(
         Quit,
         SearchConversations,
         CloseSearch,
+        ExternalClaudeSync,
         CloseConversationTab,
         NextConversationTab,
         PreviousConversationTab
@@ -23,6 +45,29 @@ actions!(
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--external-claude-event")
+    {
+        use std::io::Read;
+        // Fay-owned sessions already have run-scoped hooks. Never report them twice.
+        if args.len() >= 4 && std::env::var_os("FAY_EVENT_FILE").is_none() {
+            let mut payload = String::new();
+            if std::io::stdin()
+                .take(1024 * 1024)
+                .read_to_string(&mut payload)
+                .is_ok()
+            {
+                let _ = fay::external::record(
+                    std::path::Path::new(&args[2]),
+                    std::path::Path::new(&args[3]),
+                    &payload,
+                );
+            }
+        }
+        // This hook observes status only; it never makes a permission decision.
+        return Ok(());
+    }
     if args.get(1).is_some_and(|arg| arg == "--agent-event") {
         use std::io::Read;
         anyhow::ensure!(args.len() >= 4, "缺少通知参数");
@@ -43,7 +88,7 @@ fn main() -> anyhow::Result<()> {
     let store = Arc::new(Store::open(&data_root)?);
     let tasks = store.load()?;
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(FayAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_app_identity("com.local.fay", "fay");
@@ -65,6 +110,7 @@ fn main() -> anyhow::Result<()> {
                     MenuItem::action("新会话", NewTask),
                     MenuItem::action("保存文件", SaveFile),
                     MenuItem::action("搜索会话…", SearchConversations),
+                    MenuItem::action("外部 Claude Code 同步…", ExternalClaudeSync),
                     MenuItem::action("关闭会话标签", CloseConversationTab),
                     MenuItem::action("下一个会话标签", NextConversationTab),
                     MenuItem::action("上一个会话标签", PreviousConversationTab),
@@ -96,4 +142,25 @@ fn main() -> anyhow::Result<()> {
             cx.activate(true);
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FayAssets;
+    use gpui_kit::{AssetSource, assets::IconName};
+
+    #[test]
+    fn every_conversation_status_icon_is_bundled_with_the_default_icons() {
+        for icon in [
+            IconName::CircleCheck,
+            IconName::CirclePause,
+            IconName::Clock,
+            IconName::CircleX,
+            IconName::LoaderCircle,
+            IconName::Circle,
+            IconName::Search,
+        ] {
+            assert!(!FayAssets.load(&icon.path()).unwrap().unwrap().is_empty());
+        }
+    }
 }

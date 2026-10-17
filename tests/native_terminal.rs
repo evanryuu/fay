@@ -77,6 +77,127 @@ fn each_cli_is_interactive_and_completion_keeps_the_same_process_alive() {
 }
 
 #[test]
+fn directory_blank_sessions_accept_later_input_and_keep_the_cli_after_completion() {
+    for kind in AgentKind::ALL {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("selected project directory");
+        std::fs::create_dir(&directory).unwrap();
+        let mut task = Task::in_directory(
+            "空白会话".into(),
+            directory.clone(),
+            "main".into(),
+            kind,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tui.py"),
+        );
+        task.start();
+        let (tx, rx) = async_channel::unbounded();
+        let terminal = agent::launch(&task, &root.path().join("data"), tx, palette()).unwrap();
+        wait(|| {
+            rx.try_recv()
+                .is_ok_and(|event| matches!(event.event, Event::Waiting))
+        });
+        let args: Vec<String> =
+            serde_json::from_slice(&std::fs::read(directory.join("fixture-args.json")).unwrap())
+                .unwrap();
+        let pid = std::fs::read_to_string(directory.join("fixture.pid")).unwrap();
+        let expected_cwd = directory.canonicalize().unwrap();
+        wait(|| {
+            terminal
+                .screen()
+                .join("\n")
+                .contains(&format!("CWD={}", expected_cwd.display()))
+        });
+        terminal.paste("稍后输入任务").unwrap();
+        terminal.write(b"\r").unwrap();
+        wait(|| terminal.screen().join("\n").contains("INPUT=稍后输入任务"));
+        terminal.write(b"yes\r").unwrap();
+        wait(|| {
+            rx.try_recv().is_ok_and(|event| {
+                event.task_id == task.id() && matches!(event.event, Event::Completed)
+            })
+        });
+        assert!(
+            !terminal.closed(),
+            "completion must keep the interactive CLI alive"
+        );
+        terminal.write(b"pid\r").unwrap();
+        wait(|| {
+            terminal
+                .screen()
+                .join("\n")
+                .contains(&format!("SAME_PROCESS={pid}"))
+        });
+        terminal.shutdown();
+        wait(|| terminal.exit_success().is_some());
+
+        assert!(args.iter().all(|arg| !arg.is_empty()), "{kind:?}: {args:?}");
+        assert!(
+            !args.iter().any(|arg| arg == "--"),
+            "blank sessions have no prompt argument"
+        );
+        match kind {
+            AgentKind::Claude => {
+                assert!(args.contains(&"--settings".into()));
+                let index = args.iter().position(|arg| arg == "--session-id").unwrap();
+                assert_eq!(args[index + 1], task.id());
+            }
+            AgentKind::Codex => {
+                assert!(args.contains(&"--no-daemon".into()));
+                assert!(args.iter().any(|arg| arg.starts_with("notify=")));
+            }
+            AgentKind::Pi => {
+                assert!(args.contains(&"--extension".into()));
+                assert!(args.contains(&"--session".into()));
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(directory.join("fixture-result.txt")).unwrap(),
+            format!("approved in {}", expected_cwd.display())
+        );
+        assert_eq!(unsafe { libc::kill(pid.parse().unwrap(), 0) }, -1);
+    }
+}
+
+#[test]
+fn directory_codex_restarts_require_the_exact_native_session_id() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("selected project directory");
+    std::fs::create_dir(&directory).unwrap();
+    let mut task = Task::in_directory(
+        "空白会话".into(),
+        directory.clone(),
+        "main".into(),
+        AgentKind::Codex,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tui.py"),
+    );
+    task.start();
+    task.start();
+    let (tx, _) = async_channel::unbounded();
+    let error = match agent::launch(&task, &root.path().join("data"), tx, palette()) {
+        Ok(terminal) => {
+            terminal.shutdown();
+            panic!("must not guess which Codex session belongs to this task");
+        }
+        Err(error) => error,
+    };
+    assert_eq!(error.to_string(), "尚未取得原会话 ID，无法安全恢复");
+    assert!(!directory.join("fixture-args.json").exists());
+
+    let native_id = uuid::Uuid::new_v4().to_string();
+    task.set_session(native_id.clone());
+    let (tx, _) = async_channel::unbounded();
+    let terminal = agent::launch(&task, &root.path().join("data"), tx, palette()).unwrap();
+    wait(|| directory.join("fixture-args.json").exists());
+    let args: Vec<String> =
+        serde_json::from_slice(&std::fs::read(directory.join("fixture-args.json")).unwrap())
+            .unwrap();
+    terminal.shutdown();
+    let index = args.iter().position(|arg| arg == "resume").unwrap();
+    assert_eq!(args[index + 1], native_id);
+    assert!(!args.iter().any(|arg| arg == "--last" || arg.is_empty()));
+}
+
+#[test]
 fn color_queries_use_the_initial_palette_and_update_without_restarting_the_cli() {
     use fay::terminal::{Terminal, TerminalPalette};
     let root = tempfile::tempdir().unwrap();
@@ -292,4 +413,53 @@ fn imported_default_claude_home_keeps_the_existing_login_configuration() {
             "explicit default home moves Claude login configuration from ~/.claude.json"
         );
     }
+}
+
+#[test]
+fn background_output_keeps_accepting_input_and_can_be_displayed_afterwards() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = portable_pty::CommandBuilder::new("/usr/bin/env");
+    command.args([
+        "python3",
+        "-u",
+        "-c",
+        r#"import os, sys, tty, threading, time
+from pathlib import Path
+tty.setraw(sys.stdin.fileno())
+def output():
+    Path('output-started').write_text('yes')
+    for n in range(120):
+        os.write(1, ('\r\n' + ('后台输出 background ' * 120)).encode())
+        time.sleep(.002)
+worker = threading.Thread(target=output)
+worker.start()
+received = b''
+while not received.endswith(b'\r'):
+    received += os.read(0, 1)
+Path('received').write_bytes(received)
+worker.join()
+os.write(1, b'\r\nLATEST_BACKGROUND_REPLY\r\n')
+"#,
+    ]);
+    command.cwd(root.path());
+    let terminal = fay::terminal::Terminal::spawn(command, palette()).unwrap();
+    terminal.resize(120, 300).unwrap();
+    wait(|| root.path().join("output-started").exists());
+    // No screen consumer is running: hidden conversations must keep their PTY alive.
+    let start = Instant::now();
+    terminal.write("输入 still works\r".as_bytes()).unwrap();
+    wait(|| root.path().join("received").exists());
+    let input_latency = start.elapsed();
+    wait(|| terminal.closed());
+    assert_eq!(
+        std::fs::read(root.path().join("received")).unwrap(),
+        "输入 still works\r".as_bytes()
+    );
+    assert!(
+        terminal
+            .screen()
+            .join("\n")
+            .contains("LATEST_BACKGROUND_REPLY")
+    );
+    eprintln!("background output input latency: {input_latency:?}");
 }
