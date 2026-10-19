@@ -47,9 +47,26 @@ impl Workspace {
                             ""
                         }
                     ))
-                    .prefix(div().flex_shrink_0().when(view.task.is_unread(), |el| {
-                        el.child(div().size_1p5().rounded_full().bg(cx.theme().danger))
-                    }))
+                    .prefix(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .when(
+                                view.task.status().active() || view.task.needs_attention(),
+                                |el| {
+                                    el.text_color(status::status_color(
+                                        view.task.status(),
+                                        cx.theme(),
+                                    ))
+                                    .child(
+                                        status::status_icon(view.task.status(), self.window_active),
+                                    )
+                                },
+                            )
+                            .when(view.task.is_unread(), |el| {
+                                el.child(div().size_1p5().rounded_full().bg(cx.theme().danger))
+                            }),
+                    )
                     .suffix(
                         Button::new(SharedString::from(format!("close-tab-{id}")))
                             .ghost()
