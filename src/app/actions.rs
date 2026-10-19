@@ -11,6 +11,9 @@ actions!(
         ExternalClaudeSync,
         CloseConversationTab,
         NextConversationTab,
-        PreviousConversationTab
+        PreviousConversationTab,
+        FollowSystemAppearance,
+        UseLightAppearance,
+        UseDarkAppearance
     ]
 );

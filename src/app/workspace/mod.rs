@@ -1,8 +1,10 @@
 use crate::{
     actions::{
-        CloseConversationTab, CloseSearch, ExternalClaudeSync, NewTask, NextConversationTab,
-        PreviousConversationTab, Quit, SaveFile, SearchConversations,
+        CloseConversationTab, CloseSearch, ExternalClaudeSync, FollowSystemAppearance, NewTask,
+        NextConversationTab, PreviousConversationTab, Quit, SaveFile, SearchConversations,
+        UseDarkAppearance, UseLightAppearance,
     },
+    appearance::Appearance,
     components::{
         brand::{self, PuppyIllustration},
         status,
@@ -26,7 +28,6 @@ use fay::{
 };
 use gpui_kit::component::{
     button::*,
-    checkbox::Checkbox,
     input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     list::ListItem,
     resizable::{h_resizable, resizable_panel, v_resizable},
@@ -55,6 +56,13 @@ enum Persist {
     External(Vec<AgentTask>, i64, mpsc::Sender<bool>),
 }
 
+impl TaskView {
+    /// 收起只隐藏面板，终端进程继续运行
+    fn shown_terminal(&self) -> Option<&Entity<TerminalView>> {
+        self.terminal.as_ref().filter(|_| self.show_terminal)
+    }
+}
+
 struct TaskView {
     task: AgentTask,
     agent_terminal: Option<Entity<TerminalView>>,
@@ -63,6 +71,8 @@ struct TaskView {
     document: Option<Document>,
     tree: Entity<TreeState>,
     terminal: Option<Entity<TerminalView>>,
+    show_terminal: bool,
+    terminal_hide: Option<Subscription>,
     files_loading: bool,
     file_loading: bool,
     saving: bool,
@@ -113,6 +123,8 @@ pub struct Workspace {
     agent: AgentKind,
     focus: FocusHandle,
     puppy: Entity<PuppyIllustration>,
+    appearance: Appearance,
+    window_active: bool,
     sidebar: Entity<Part>,
     conversation_list: Entity<Part>,
     page: Entity<Part>,
@@ -153,6 +165,7 @@ impl Workspace {
     pub fn new(
         store: Arc<Store>,
         tasks: Vec<AgentTask>,
+        appearance: Appearance,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -272,6 +285,8 @@ impl Workspace {
             agent: AgentKind::Claude,
             focus: cx.focus_handle(),
             puppy: cx.new(PuppyIllustration::new),
+            appearance,
+            window_active: window.is_window_active(),
             sidebar,
             conversation_list,
             page,
@@ -282,7 +297,15 @@ impl Workspace {
             this.add_view(task, window, cx);
         }
         this._subscriptions
+            .push(cx.observe_window_appearance(window, |this, window, cx| {
+                if this.appearance == Appearance::System {
+                    Appearance::System.apply(Some(window), cx);
+                }
+            }));
+        this._subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
+                this.window_active = window.is_window_active();
+                cx.notify();
                 if window.is_window_active() {
                     for ticket in std::mem::take(&mut this.notification_retries) {
                         this.send_completion_notice(ticket, cx);
@@ -361,6 +384,8 @@ impl Workspace {
             tree: cx.new(|cx| TreeState::new(cx)),
             document: None,
             terminal: None,
+            show_terminal: false,
+            terminal_hide: None,
             files_loading: false,
             file_loading: false,
             saving: false,
@@ -387,6 +412,7 @@ impl Render for Workspace {
                 terminal.update(cx, |terminal, cx| terminal.set_visible(visible, cx));
             }
             if let Some(terminal) = &view.terminal {
+                let visible = visible && view.show_terminal;
                 terminal.update(cx, |terminal, cx| terminal.set_visible(visible, cx));
             }
         }
@@ -436,6 +462,15 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
+            .on_action(cx.listener(|this, _: &FollowSystemAppearance, window, cx| {
+                this.set_appearance(Appearance::System, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &UseLightAppearance, window, cx| {
+                this.set_appearance(Appearance::Light, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &UseDarkAppearance, window, cx| {
+                this.set_appearance(Appearance::Dark, window, cx)
+            }))
             .child(self.title_bar(window, cx))
             .child(
                 h_flex()
@@ -552,5 +587,21 @@ impl Workspace {
                 )
                 .into_any_element()
         }
+    }
+}
+
+impl Workspace {
+    pub(crate) fn set_appearance(
+        &mut self,
+        appearance: Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.appearance = appearance;
+        appearance.apply(Some(window), cx);
+        if let Err(error) = appearance.save(self.store.root()) {
+            self.error = Some(format!("外观设置没有保存，重启后会恢复原来的外观：{error}"));
+        }
+        cx.notify();
     }
 }

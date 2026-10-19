@@ -16,7 +16,8 @@ pub(crate) fn status_color(status: Status, theme: &Theme) -> Hsla {
     }
 }
 
-pub(crate) fn status(status: Status, theme: &Theme) -> Div {
+/// `animate` 为 false 时运行中显示静止图标：gpui 每帧重画整个窗口，后台转圈白白占 CPU
+pub(crate) fn status(status: Status, animate: bool, theme: &Theme) -> Div {
     let icon = match status {
         Status::Completed => IconName::CircleCheck,
         Status::Interrupted => IconName::CirclePause,
@@ -25,15 +26,15 @@ pub(crate) fn status(status: Status, theme: &Theme) -> Div {
         Status::Running => IconName::LoaderCircle,
         Status::Ready => IconName::Circle,
     };
-    let indicator = if status == Status::Running {
+    let indicator = if status == Status::Running && animate {
         Icon::new(icon)
             .size_3()
             .with_animation(
                 "running-indicator",
-                // 每帧重建会话列表和它的祖先视图，内容页是缓存视图会直接复用（见 workspace::Part），所以 60 帧的开销可以接受
-                Animation::new(std::time::Duration::from_millis(800))
+                // gpui 每帧重画整个窗口，实测 60 帧约占 29% CPU、不转约 1%；30 帧配 1.2 秒一圈，每帧转 9 度，看不出跳格
+                Animation::new(std::time::Duration::from_millis(1200))
                     .repeat_synced()
-                    .with_max_fps(60.)
+                    .with_max_fps(30.)
                     .with_easing(|phase| phase),
                 |icon, phase| icon.transform(Transformation::rotate(percentage(phase))),
             )

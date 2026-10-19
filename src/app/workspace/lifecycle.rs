@@ -236,26 +236,67 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 终端进程已退出时，再次打开会换成一个新的终端
+    pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.index() else {
             return;
         };
-        if self.tasks[ix].terminal.is_some()
-            || self.tasks[ix].archiving
-            || self.tasks[ix].task.is_archived()
-        {
+        let alive = self.tasks[ix]
+            .terminal
+            .as_ref()
+            .is_some_and(|view| !view.read(cx).terminal().closed());
+        if alive && self.tasks[ix].shown_terminal().is_some() {
+            self.hide_terminal(ix, window, cx);
             return;
         }
-        let path = self.tasks[ix].task.worktree().to_path_buf();
-        match fay::terminal::Terminal::open(
-            &path,
-            crate::components::terminal_view::palette(cx.theme()),
-        ) {
-            Ok(terminal) => {
-                self.tasks[ix].terminal =
-                    Some(cx.new(|cx| TerminalView::new(Arc::new(terminal), window, cx)))
+        if self.tasks[ix].archiving || self.tasks[ix].task.is_archived() {
+            return;
+        }
+        if !alive {
+            let path = self.tasks[ix].task.worktree().to_path_buf();
+            match fay::terminal::Terminal::open(
+                &path,
+                crate::components::terminal_view::palette(cx.theme()),
+            ) {
+                Ok(terminal) => {
+                    let id = self.tasks[ix].task.id().to_owned();
+                    let view =
+                        cx.new(|cx| TerminalView::new(Arc::new(terminal), window, cx).hideable());
+                    let hide = cx.subscribe_in(
+                        &view,
+                        window,
+                        move |this, _, _: &crate::components::terminal_view::Hide, window, cx| {
+                            if let Some(ix) = this.tasks.iter().position(|v| v.task.id() == id) {
+                                this.hide_terminal(ix, window, cx);
+                            }
+                        },
+                    );
+                    self.tasks[ix].terminal = Some(view);
+                    self.tasks[ix].terminal_hide = Some(hide);
+                }
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
             }
-            Err(error) => self.error = Some(error.to_string()),
+        }
+        self.tasks[ix].show_terminal = true;
+        if let Some(terminal) = &self.tasks[ix].terminal {
+            terminal.read(cx).focus_handle().focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 隐藏的终端仍持有焦点时，快捷键会落到窗口根节点而不是工作区，所以要把焦点交还
+    fn hide_terminal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tasks[ix].show_terminal = false;
+        if let Some(terminal) = &self.tasks[ix].agent_terminal
+            && self.selected.as_deref() == Some(self.tasks[ix].task.id())
+        {
+            terminal.read(cx).focus_handle().focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }

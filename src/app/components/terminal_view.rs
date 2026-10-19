@@ -16,6 +16,8 @@ actions!(terminal, [SendTab, SendBackTab]);
 pub const KEY_CONTEXT: &str = "Terminal";
 
 pub struct Submitted;
+/// 用户点了收起按钮，由持有面板的一方决定怎么隐藏
+pub struct Hide;
 pub struct TerminalView {
     terminal: Arc<Terminal>,
     focus: FocusHandle,
@@ -32,9 +34,11 @@ pub struct TerminalView {
     scroll_remainder: f32,
     visible: bool,
     refresh_task: Option<Task<()>>,
+    hideable: bool,
     _theme_subscription: Subscription,
 }
 impl EventEmitter<Submitted> for TerminalView {}
+impl EventEmitter<Hide> for TerminalView {}
 impl TerminalView {
     pub fn new(terminal: Arc<Terminal>, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let theme_subscription = cx.observe_global::<Theme>(|this, cx| {
@@ -57,8 +61,13 @@ impl TerminalView {
             scroll_remainder: 0.,
             visible: false,
             refresh_task: None,
+            hideable: false,
             _theme_subscription: theme_subscription,
         }
+    }
+    pub fn hideable(mut self) -> Self {
+        self.hideable = true;
+        self
     }
     pub fn terminal(&self) -> Arc<Terminal> {
         self.terminal.clone()
@@ -508,11 +517,14 @@ impl Render for TerminalView {
                 h_flex()
                     .px_3()
                     .py_1()
-                    .gap_2()
+                    .gap_1()
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(if self.terminal.closed() {
@@ -523,31 +535,57 @@ impl Render for TerminalView {
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child("双击选词 · 三击选行 · ⌘C 复制 · ⌘V 粘贴 · Option 点击链接"),
+                            .id("terminal-help")
+                            .flex()
+                            .size_5()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Info)
+                                    .size_3p5()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(
+                                    "双击选词，三击选行\n⌘C 复制，⌘V 粘贴\n按住 Option 点击打开链接",
+                                )
+                                .build(window, cx)
+                            }),
                     )
                     .child(
                         Button::new("terminal-interrupt")
                             .ghost()
                             .xsmall()
-                            .label("中断 Ctrl-C")
+                            .icon(IconName::Square)
+                            .accessibility_label("中断，发送 Ctrl-C")
+                            .tooltip("中断（Ctrl-C）")
+                            .disabled(self.terminal.closed())
                             .on_click(cx.listener(|this, _, _, cx| this.write(&[3], cx))),
                     )
                     .child(
                         Button::new("terminal-copy")
                             .ghost()
                             .xsmall()
-                            .label("复制输出")
+                            .icon(IconName::Copy)
+                            .accessibility_label("复制终端全部输出")
+                            .tooltip("复制终端全部输出")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     this.terminal.screen().join("\n"),
                                 ))
                             })),
-                    ),
+                    )
+                    .when(self.hideable, |el| {
+                        el.child(
+                            Button::new("terminal-hide")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronDown)
+                                .accessibility_label("收起终端")
+                                .tooltip("收起终端，里面的进程继续运行")
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Hide))),
+                        )
+                    }),
             )
             .child(
                 v_flex()
