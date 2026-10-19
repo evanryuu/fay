@@ -579,29 +579,29 @@ impl Workspace {
                     )
                     .when(!self.inbox, |el| {
                         el.child(
-                            ButtonGroup::new("conversation-status")
+                            tab::TabBar::new("conversation-status")
+                                .segmented()
                                 .small()
                                 .w_full()
+                                .selected_index(usize::from(self.archived))
                                 .child(
-                                    Button::new("unarchived-conversations")
+                                    tab::Tab::new()
                                         .flex_1()
                                         .label(format!("未归档 {unarchived}"))
-                                        .selected(!self.archived)
-                                        .accessibility_label(format!(
+                                        .aria_label(format!(
                                             "显示{scope}的未归档会话，{unarchived} 个"
                                         )),
                                 )
                                 .child(
-                                    Button::new("archived-conversations")
+                                    tab::Tab::new()
                                         .flex_1()
                                         .label(format!("已归档 {archived}"))
-                                        .selected(self.archived)
-                                        .accessibility_label(format!(
+                                        .aria_label(format!(
                                             "显示{scope}的已归档会话，{archived} 个"
                                         )),
                                 )
-                                .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                                    this.archived = selected.contains(&1);
+                                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                    this.archived = *index == 1;
                                     cx.notify();
                                 })),
                         )
