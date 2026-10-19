@@ -2,7 +2,7 @@ use crate::{
     actions::{
         CloseConversationTab, CloseSearch, ExternalClaudeSync, FollowSystemAppearance, NewTask,
         NextConversationTab, PreviousConversationTab, Quit, SaveFile, SearchConversations,
-        UseDarkAppearance, UseLightAppearance,
+        SearchFiles, UseDarkAppearance, UseLightAppearance,
     },
     appearance::Appearance,
     components::{
@@ -28,7 +28,9 @@ use fay::{
 };
 use gpui_kit::component::{
     button::*,
-    input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{
+        Editor, EditorState, Input, InputEvent, InputState, Position, Textarea, TextareaState,
+    },
     list::ListItem,
     resizable::{h_resizable, resizable_panel, v_resizable},
     tree::{TreeItem, TreeState, tree},
@@ -70,6 +72,10 @@ struct TaskView {
     editor: Entity<EditorState>,
     document: Option<Document>,
     tree: Entity<TreeState>,
+    file_query: Entity<InputState>,
+    file_results: Option<worktree::SearchResults>,
+    file_search_revision: u64,
+    file_search_loading: bool,
     terminal: Option<Entity<TerminalView>>,
     show_terminal: bool,
     terminal_hide: Option<Subscription>,
@@ -377,11 +383,29 @@ impl Workspace {
             }
         });
         self._subscriptions.push(subscription);
+        let file_query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索文件名和内容")
+                .clean_on_escape()
+        });
+        let subscription = cx.subscribe_in(&file_query, window, {
+            let id = id.clone();
+            move |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.query_files(id.clone(), window, cx);
+                }
+            }
+        });
+        self._subscriptions.push(subscription);
         self.tasks.push(TaskView {
             agent_terminal: None,
             show_code: false,
             editor,
             tree: cx.new(|cx| TreeState::new(cx)),
+            file_query,
+            file_results: None,
+            file_search_revision: 0,
+            file_search_loading: false,
             document: None,
             terminal: None,
             show_terminal: false,
@@ -454,6 +478,7 @@ impl Render for Workspace {
                     this.open_search(window, cx)
                 }),
             )
+            .on_action(cx.listener(Self::search_files))
             .on_action(cx.listener(|this, _: &CloseSearch, window, cx| {
                 if this.searching {
                     this.close_search(window, cx);
