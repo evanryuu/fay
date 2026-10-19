@@ -16,6 +16,7 @@ impl Workspace {
             .map(|view| view.task.id().to_owned())
             .collect();
         let tabs = tab::TabBar::new("conversation-tabs")
+            .segmented()
             .small()
             .flex_1()
             .min_w_0()
