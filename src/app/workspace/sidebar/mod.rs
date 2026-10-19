@@ -1,4 +1,5 @@
 use crate::workspace::*;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
 impl Workspace {
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -360,7 +361,6 @@ impl Workspace {
                     )
                     .child(
                         gpui_kit::component::collapsible::Collapsible::new()
-                            .motion_id("projects-reveal")
                             .open(self.projects_open)
                             .child(
                                 Button::new("projects")
@@ -403,28 +403,41 @@ impl Workspace {
             .child(
                 v_flex()
                     .px_3()
-                    .py_3()
+                    .py_2()
                     .gap_1()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .child(
-                        Button::new("external-claude-settings")
-                            .ghost()
-                            .xsmall()
-                            .label(if self.external_changing {
-                                "外部 Claude：正在连接…"
-                            } else if self.external_enabled {
-                                "外部 Claude：已开启"
-                            } else {
-                                "外部 Claude：未启用"
-                            })
-                            .tooltip(self.external_status.clone())
-                            .disabled(self.external_changing)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.external_settings(window, cx)
-                            })),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                // 覆盖小号按钮的内边距，让文字落在和会话行相同的左边线上
+                                Button::new("external-claude-settings")
+                                    .ghost()
+                                    .small()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2p5()
+                                    .child(div().w_full().text_left().text_xs().truncate().child(
+                                        if self.external_changing {
+                                            "外部 Claude：正在连接…"
+                                        } else if self.external_enabled {
+                                            "外部 Claude：已开启"
+                                        } else {
+                                            "外部 Claude：未启用"
+                                        },
+                                    ))
+                                    .tooltip(self.external_status.clone())
+                                    .disabled(self.external_changing)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.external_settings(window, cx)
+                                    })),
+                            )
+                            .child(self.appearance_menu(cx)),
                     )
                     .child(
                         div()
-                            .px_2()
+                            .px_2p5()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(if self.history_importing {
@@ -441,6 +454,21 @@ impl Workspace {
 
     pub(crate) fn conversation_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let ordered = self.ordered_tasks();
+        let in_scope = |ix: &usize| {
+            let task = &self.tasks[*ix].task;
+            self.project_filter
+                .as_ref()
+                .is_none_or(|project| task.repository() == Some(project.as_path()))
+                && self
+                    .worktree_filter
+                    .as_ref()
+                    .is_none_or(|path| task.checkout() == path)
+        };
+        let archived = ordered
+            .iter()
+            .filter(|ix| in_scope(ix) && self.tasks[**ix].task.is_archived())
+            .count();
+        let unarchived = ordered.iter().filter(|ix| in_scope(ix)).count() - archived;
         let visible: Vec<_> = ordered
             .iter()
             .copied()
@@ -448,14 +476,7 @@ impl Workspace {
                 let view = &self.tasks[*ix];
                 view.task.is_archived() == self.archived
                     && (!self.inbox || view.task.needs_attention())
-                    && self
-                        .project_filter
-                        .as_ref()
-                        .is_none_or(|project| view.task.repository() == Some(project.as_path()))
-                    && self
-                        .worktree_filter
-                        .as_ref()
-                        .is_none_or(|path| view.task.checkout() == path)
+                    && in_scope(ix)
             })
             .collect();
         let empty = visible.is_empty();
@@ -495,44 +516,30 @@ impl Workspace {
                     .gap_2()
                     .child(
                         h_flex()
-                            .px_2()
-                            .gap_2()
+                            .h_6()
+                            .px_2p5()
+                            .min_w_0()
+                            .gap_1()
+                            .text_sm()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .text_sm()
+                                    .flex_shrink_0()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if self.inbox {
-                                        "待处理会话"
-                                    } else {
-                                        "会话"
-                                    }),
+                                    .child(if self.inbox { "待处理" } else { "会话" }),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{} 个", visible.len())),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .px_2()
-                            .min_w_0()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::FolderClosed)
-                                    .size_3p5()
                                     .flex_shrink_0()
-                                    .text_color(cx.theme().muted_foreground),
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("·"),
                             )
                             .child(
                                 div()
                                     .id("conversation-project-scope")
                                     .flex_1()
                                     .min_w_0()
-                                    .text_sm()
                                     .truncate()
+                                    .text_color(cx.theme().muted_foreground)
                                     .child(scope.clone())
                                     .when_some(scope_path.clone(), |el, path| {
                                         el.tooltip(move |window, cx| {
@@ -540,6 +547,15 @@ impl Workspace {
                                         })
                                     }),
                             )
+                            .when(self.inbox, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{} 个", visible.len())),
+                                )
+                            })
                             .when(self.project_filter.is_some(), |el| {
                                 el.child(
                                     Button::new("all-projects")
@@ -569,16 +585,20 @@ impl Workspace {
                                 .child(
                                     Button::new("unarchived-conversations")
                                         .flex_1()
-                                        .label("未归档")
+                                        .label(format!("未归档 {unarchived}"))
                                         .selected(!self.archived)
-                                        .accessibility_label(format!("显示{scope}的未归档会话")),
+                                        .accessibility_label(format!(
+                                            "显示{scope}的未归档会话，{unarchived} 个"
+                                        )),
                                 )
                                 .child(
                                     Button::new("archived-conversations")
                                         .flex_1()
-                                        .label("已归档")
+                                        .label(format!("已归档 {archived}"))
                                         .selected(self.archived)
-                                        .accessibility_label(format!("显示{scope}的已归档会话")),
+                                        .accessibility_label(format!(
+                                            "显示{scope}的已归档会话，{archived} 个"
+                                        )),
                                 )
                                 .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
                                     this.archived = selected.contains(&1);
@@ -620,7 +640,8 @@ impl Workspace {
                     div()
                         .flex_1()
                         .min_h_0()
-                        .px_5()
+                        .mx_3()
+                        .px_2p5()
                         .py_3()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
@@ -628,6 +649,32 @@ impl Workspace {
                 )
             })
             .into_any_element()
+    }
+
+    fn appearance_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = self.appearance;
+        let workspace = cx.entity().downgrade();
+        Button::new("appearance")
+            .ghost()
+            .small()
+            .icon(gpui_kit::assets::IconName::SunMoon)
+            .accessibility_label(format!("外观：{}", current.label()))
+            .tooltip(format!("外观：{}", current.label()))
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+                for appearance in Appearance::ALL {
+                    let workspace = workspace.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(appearance.label())
+                            .checked(appearance == current)
+                            .on_click(move |_, window, cx| {
+                                let _ = workspace.update(cx, |this, cx| {
+                                    this.set_appearance(appearance, window, cx)
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
     }
 
     pub(crate) fn conversation_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -687,12 +734,11 @@ impl Workspace {
                                 )
                             })
                             .when(status.active() || view.task.needs_attention(), |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .child(status::status(status, cx.theme())),
-                                )
+                                el.child(div().flex_shrink_0().text_xs().child(status::status(
+                                    status,
+                                    self.window_active,
+                                    cx.theme(),
+                                )))
                             }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {

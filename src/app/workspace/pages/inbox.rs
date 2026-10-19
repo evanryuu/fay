@@ -215,7 +215,7 @@ impl Workspace {
                                                     .py_1()
                                                     .rounded_md()
                                                     .bg(cx.theme().muted)
-                                                    .child(status::status(task.status(), cx.theme())),
+                                                    .child(status::status(task.status(), self.window_active, cx.theme())),
                                             )
                                             .child(
                                                 Icon::new(IconName::ChevronRight)

@@ -1,4 +1,5 @@
 mod actions;
+mod appearance;
 mod assets;
 mod components;
 mod notifications;
@@ -8,7 +9,7 @@ use actions::*;
 use assets::FayAssets;
 
 use fay::storage::store::Store;
-use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use std::{path::PathBuf, sync::Arc};
 
@@ -56,12 +57,13 @@ fn main() -> anyhow::Result<()> {
         });
     let store = Arc::new(Store::open(&data_root)?);
     let tasks = store.load()?;
+    let appearance = appearance::Appearance::load(&data_root);
     gpui_kit::application()
         .with_assets(FayAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_app_identity("com.local.fay", "fay");
-            Theme::change(ThemeMode::Light, None, cx);
+            appearance.apply(None, cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-n", NewTask, None),
                 KeyBinding::new("cmd-s", SaveFile, None),
@@ -94,6 +96,16 @@ fn main() -> anyhow::Result<()> {
                     MenuItem::action("下一个会话标签", NextConversationTab),
                     MenuItem::action("上一个会话标签", PreviousConversationTab),
                     MenuItem::separator(),
+                    MenuItem::submenu(Menu {
+                        disabled: false,
+                        name: "外观".into(),
+                        items: vec![
+                            MenuItem::action("跟随系统", FollowSystemAppearance),
+                            MenuItem::action("浅色", UseLightAppearance),
+                            MenuItem::action("深色", UseDarkAppearance),
+                        ],
+                    }),
+                    MenuItem::separator(),
                     MenuItem::action("退出", Quit),
                 ],
             }]);
@@ -106,7 +118,8 @@ fn main() -> anyhow::Result<()> {
                 },
                 cx,
                 |window, cx| {
-                    let view = cx.new(|cx| workspace::Workspace::new(store, tasks, window, cx));
+                    let view = cx
+                        .new(|cx| workspace::Workspace::new(store, tasks, appearance, window, cx));
                     let weak = view.downgrade();
                     window.on_window_should_close(cx, move |window, cx| {
                         if let Some(view) = weak.upgrade() {
