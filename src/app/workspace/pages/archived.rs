@@ -35,14 +35,17 @@ impl Workspace {
                                     }),
                             ),
                     )
-                    .child(self.rename_action(cx))
+                    .child(self.rename_action(ix, cx))
                     .child(
                         Button::new("unarchive-conversation")
                             .outline()
                             .small()
                             .label("取消归档")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.unarchive_conversation(window, cx)
+                            .on_click(cx.listener({
+                                let id = view.task.id().to_owned();
+                                move |this, _, window, cx| {
+                                    this.unarchive_conversation(&id, window, cx)
+                                }
                             })),
                     ),
             )

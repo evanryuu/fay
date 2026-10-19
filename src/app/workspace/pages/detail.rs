@@ -227,7 +227,7 @@ impl Workspace {
                     .child(
                         h_flex()
                             .gap_1()
-                            .child(self.rename_action(cx))
+                            .child(self.rename_action(ix, cx))
                             .child(self.pending_action(ix, cx))
                             .child(
                                 Button::new("copy-worktree")
@@ -260,8 +260,16 @@ impl Workspace {
                                     .accessibility_label("完成并归档…")
                                     .tooltip("完成并归档…")
                                     .disabled(view.archiving)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.request_archive(Closure::Completed, window, cx);
+                                    .on_click(cx.listener({
+                                        let id = view.task.id().to_owned();
+                                        move |this, _, window, cx| {
+                                            this.request_archive(
+                                                &id,
+                                                Closure::Completed,
+                                                window,
+                                                cx,
+                                            )
+                                        }
                                     })),
                             )
                             .child(
@@ -272,8 +280,11 @@ impl Workspace {
                                     .accessibility_label("归档…")
                                     .tooltip("归档…")
                                     .disabled(view.archiving)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.request_archive(Closure::Archived, window, cx);
+                                    .on_click(cx.listener({
+                                        let id = view.task.id().to_owned();
+                                        move |this, _, window, cx| {
+                                            this.request_archive(&id, Closure::Archived, window, cx)
+                                        }
                                     })),
                             ),
                     ),
@@ -330,14 +341,15 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(crate) fn rename_action(&self, cx: &mut Context<Self>) -> Button {
+    pub(crate) fn rename_action(&self, ix: usize, cx: &mut Context<Self>) -> Button {
+        let id = self.tasks[ix].task.id().to_owned();
         Button::new("rename-conversation")
             .ghost()
             .small()
             .icon(gpui_kit::assets::IconName::Pencil)
             .accessibility_label("重命名会话…")
             .tooltip("重命名会话…")
-            .on_click(cx.listener(|this, _, window, cx| this.request_rename(window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.request_rename(&id, window, cx)))
     }
 
     pub(crate) fn pending_action(&self, ix: usize, cx: &mut Context<Self>) -> Button {
