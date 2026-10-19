@@ -70,22 +70,30 @@ fn files(directory: &Path, depth: usize, output: &mut Vec<PathBuf>) {
 }
 
 // Only list metadata is sampled. Full user/assistant text is streamed separately.
-fn metadata_lines(path: &Path) -> Result<Vec<Value>> {
+/// 第二个值是文件末尾那段从第几行开始；文件小到整个读完时是 0，此时每一行都算末尾
+fn metadata_lines(path: &Path) -> Result<(Vec<Value>, usize)> {
+    let parse = |bytes: &[u8]| {
+        bytes
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .collect::<Vec<Value>>()
+    };
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
     let mut head = vec![];
     (&mut file).take(256 * 1024).read_to_end(&mut head)?;
-    if len > head.len() as u64 {
-        file.seek(SeekFrom::Start(
-            len.saturating_sub(64 * 1024).max(head.len() as u64),
-        ))?;
-        head.push(b'\n');
-        file.read_to_end(&mut head)?;
+    let mut lines = parse(&head);
+    if len <= head.len() as u64 {
+        return Ok((lines, 0));
     }
-    Ok(head
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice(line).ok())
-        .collect())
+    let tail_start = lines.len();
+    file.seek(SeekFrom::Start(
+        len.saturating_sub(64 * 1024).max(head.len() as u64),
+    ))?;
+    let mut tail = vec![];
+    file.read_to_end(&mut tail)?;
+    lines.extend(parse(&tail));
+    Ok((lines, tail_start))
 }
 
 fn message(value: &Value) -> String {
@@ -158,13 +166,19 @@ fn native_task(
 pub fn claude_event_task(home: &Path, id: &str, transcript: &Path, cwd: &Path) -> Task {
     let mut prompt = String::new();
     let mut title = None;
+    let mut native_title = None;
     let mut ai_title = None;
-    for value in metadata_lines(transcript).unwrap_or_default() {
+    let (lines, tail_start) = metadata_lines(transcript).unwrap_or_default();
+    for (ix, value) in lines.into_iter().enumerate() {
         if value["isSidechain"] == true || value["sessionId"].as_str().is_some_and(|s| s != id) {
             continue;
         }
         if let Some(name) = value["customTitle"].as_str() {
             title = Some(name.to_owned());
+            // 中间没读到的部分可能有更新的 /rename，开头读到的旧名字不能当成最新的
+            if ix >= tail_start {
+                native_title = title.clone();
+            }
         }
         if let Some(name) = value["aiTitle"].as_str() {
             ai_title = Some(name.to_owned());
@@ -186,6 +200,7 @@ pub fn claude_event_task(home: &Path, id: &str, transcript: &Path, cwd: &Path) -
         transcript,
         home,
     );
+    task.native_title = native_title;
     task.last_activity_ms = modified(transcript).saturating_mul(1000);
     resolve_locations(std::slice::from_mut(&mut task));
     task
@@ -276,18 +291,17 @@ pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
             .as_deref()
             .or(ai_title.as_deref())
             .unwrap_or(&prompt);
-        discovery.sessions.push((
-            native_task(
-                AgentKind::Claude,
-                id,
-                Path::new(&cwd),
-                title,
-                &prompt,
-                &path,
-                claude_home,
-            ),
-            modified(&path),
-        ));
+        let mut task = native_task(
+            AgentKind::Claude,
+            id,
+            Path::new(&cwd),
+            title,
+            &prompt,
+            &path,
+            claude_home,
+        );
+        task.native_title = custom_title;
+        discovery.sessions.push((task, modified(&path)));
     }
     let database = fs::read_dir(codex_home)
         .into_iter()
@@ -387,7 +401,7 @@ pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
     files(&codex_home.join("sessions"), 6, &mut codex_files);
     files(&codex_home.join("archived_sessions"), 6, &mut codex_files);
     for path in codex_files {
-        let Ok(lines) = metadata_lines(&path) else {
+        let Ok((lines, _)) = metadata_lines(&path) else {
             discovery.skipped += 1;
             continue;
         };
@@ -855,6 +869,7 @@ mod tests {
         assert_eq!(task.session(), Some(id.as_str()));
         assert_eq!(task.prompt(), "历史描述");
         assert_eq!(task.title(), "我的名称");
+        assert_eq!(task.native_title.as_deref(), Some("我的名称"));
         assert!(task.imported());
         // Metadata outside the initial sample still yields a usable conversation.
         assert_eq!(task.worktree(), root.path());
@@ -873,6 +888,31 @@ mod tests {
                 .title(),
             "自定义名称"
         );
+    }
+
+    #[test]
+    fn a_hook_only_reports_a_cli_rename_it_knows_is_the_latest() {
+        let root = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = root.path().join(format!("{id}.jsonl"));
+        let filler = json!({"type":"tool","content":"x".repeat(300_000)});
+        let line = |value: Value| format!("{value}\n");
+        let mut body = line(json!({"type":"user","sessionId":id,"message":{"content":"说明"}}))
+            + &line(json!({"customTitle":"旧名字","sessionId":id}))
+            + &line(filler.clone())
+            + &line(json!({"customTitle":"中间的新名字","sessionId":id}))
+            + &line(filler);
+        fs::write(&path, &body).unwrap();
+        let task = claude_event_task(root.path(), &id, &path, root.path());
+        assert_eq!(
+            task.native_title, None,
+            "中间那次 /rename 没读到，不能拿开头的旧名字顶替"
+        );
+
+        body += &line(json!({"customTitle":"最后的名字","sessionId":id}));
+        fs::write(&path, &body).unwrap();
+        let task = claude_event_task(root.path(), &id, &path, root.path());
+        assert_eq!(task.native_title.as_deref(), Some("最后的名字"));
     }
 
     #[test]

@@ -139,6 +139,9 @@ pub struct Task {
     /// 用户在 Fay 里改过名，原生会话的标题以后都不再覆盖它
     #[serde(default)]
     renamed: bool,
+    /// 最近一次在 CLI 里用 /rename 起的名字；只在它变化时才覆盖标题，否则会盖掉之后在 Fay 里改的名
+    #[serde(default)]
+    pub(crate) native_title: Option<String>,
 }
 
 impl Task {
@@ -177,6 +180,7 @@ impl Task {
             external: None,
             placeholder_title: false,
             renamed: false,
+            native_title: None,
         }
     }
     pub fn in_directory(
@@ -206,6 +210,20 @@ impl Task {
         self.renamed = true;
         true
     }
+    fn adopt_native_rename(&mut self, source: &Self) {
+        let Some(name) = source
+            .native_title
+            .as_ref()
+            .filter(|_| self.session == source.session)
+        else {
+            return;
+        };
+        if self.native_title.as_ref() == Some(name) {
+            return;
+        }
+        self.native_title = Some(name.clone());
+        self.rename(name);
+    }
     pub fn uses_existing_directory(&self) -> bool {
         self.existing_directory
     }
@@ -234,6 +252,7 @@ impl Task {
     }
     pub fn sync_history_activity(&mut self, source: &Self) {
         self.restore_attention_time();
+        self.adopt_native_rename(source);
         // 原生会话还没有对话时，标题只是「Claude · 会话 ID」这种兜底名，不比占位名更有用
         if self.placeholder_title
             && self.session == source.session
@@ -378,6 +397,7 @@ impl Task {
         self.session = Some(session);
     }
     pub fn refresh_history_metadata(&mut self, source: &Self) {
+        self.adopt_native_rename(source);
         if self.imported && source.imported && self.session == source.session {
             if !self.renamed {
                 self.title = source.title.clone();
@@ -715,6 +735,40 @@ mod tests {
         assert!(!imported.rename("   "), "空白名称不改");
         assert!(!imported.rename("我的名字"), "名字没变时不算改名");
         assert_eq!(imported.title(), "我的名字");
+    }
+
+    #[test]
+    fn a_cli_rename_names_the_conversation_until_fay_renames_it_again() {
+        let mut named = task();
+        named.set_session("native".into());
+        let mut history = named.clone();
+        history.prompt = "原生对话".into();
+        history.title = "合并前端 MR".into();
+        history.native_title = Some("合并前端 MR".into());
+        named.sync_history_activity(&history);
+        assert_eq!(
+            named.title(),
+            "合并前端 MR",
+            "Fay 起名的会话也要跟随 /rename"
+        );
+
+        assert!(named.rename("我在 Fay 改的名"));
+        named.sync_history_activity(&history);
+        named.refresh_history_metadata(&history);
+        assert_eq!(
+            named.title(),
+            "我在 Fay 改的名",
+            "同一个 /rename 名字不能反复覆盖"
+        );
+
+        history.native_title = Some("又用 /rename 改了".into());
+        named.sync_history_activity(&history);
+        assert_eq!(named.title(), "又用 /rename 改了");
+
+        let mut other = task();
+        other.set_session("other".into());
+        other.sync_history_activity(&history);
+        assert_eq!(other.title(), "task", "别的会话的名字不能拿来用");
     }
 
     #[test]
