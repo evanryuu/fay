@@ -1,6 +1,7 @@
 use fay::session::task::Status;
 use gpui_kit::{
-    Animation, AnimationExt, Div, Hsla, IntoElement, ParentElement, Styled, Transformation,
+    Animation, AnimationExt, AnyElement, Div, Hsla, IntoElement, ParentElement, Styled,
+    Transformation,
     assets::IconName,
     component::{Icon, Theme, h_flex},
     percentage,
@@ -18,6 +19,16 @@ pub(crate) fn status_color(status: Status, theme: &Theme) -> Hsla {
 
 /// `animate` 为 false 时运行中显示静止图标：gpui 每帧重画整个窗口，后台转圈白白占 CPU
 pub(crate) fn status(status: Status, animate: bool, theme: &Theme) -> Div {
+    h_flex()
+        .gap_1()
+        .text_xs()
+        .text_color(status_color(status, theme))
+        .child(status_icon(status, animate))
+        .child(status.label())
+}
+
+/// 不带文字也不带颜色的状态图标，颜色由外层的文字颜色决定
+pub(crate) fn status_icon(status: Status, animate: bool) -> AnyElement {
     let icon = match status {
         Status::Completed => IconName::CircleCheck,
         Status::Interrupted => IconName::CirclePause,
@@ -26,7 +37,7 @@ pub(crate) fn status(status: Status, animate: bool, theme: &Theme) -> Div {
         Status::Running => IconName::LoaderCircle,
         Status::Ready => IconName::Circle,
     };
-    let indicator = if status == Status::Running && animate {
+    if status == Status::Running && animate {
         Icon::new(icon)
             .size_3()
             .with_animation(
@@ -41,13 +52,7 @@ pub(crate) fn status(status: Status, animate: bool, theme: &Theme) -> Div {
             .into_any_element()
     } else {
         Icon::new(icon).size_3().into_any_element()
-    };
-    h_flex()
-        .gap_1()
-        .text_xs()
-        .text_color(status_color(status, theme))
-        .child(indicator)
-        .child(status.label())
+    }
 }
 
 pub(crate) fn local_time(at_ms: i64) -> String {
