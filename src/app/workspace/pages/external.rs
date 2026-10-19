@@ -29,6 +29,7 @@ impl Workspace {
                                     )),
                             ),
                     )
+                    .child(self.rename_action(cx))
                     .child(self.pending_action(ix, cx))
                     .child(
                         Button::new("archive-external")

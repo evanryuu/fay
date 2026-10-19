@@ -284,25 +284,29 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        h_flex().gap_1().child(self.pending_action(ix, cx)).child(
-                            Button::new("copy-worktree")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Copy)
-                                .accessibility_label("复制工作目录路径")
-                                .tooltip("复制工作目录路径")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ix) = this.index() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            this.tasks[ix]
-                                                .task
-                                                .worktree()
-                                                .to_string_lossy()
-                                                .into_owned(),
-                                        ));
-                                    }
-                                })),
-                        ),
+                        h_flex()
+                            .gap_1()
+                            .child(self.rename_action(cx))
+                            .child(self.pending_action(ix, cx))
+                            .child(
+                                Button::new("copy-worktree")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Copy)
+                                    .accessibility_label("复制工作目录路径")
+                                    .tooltip("复制工作目录路径")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ix) = this.index() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                this.tasks[ix]
+                                                    .task
+                                                    .worktree()
+                                                    .to_string_lossy()
+                                                    .into_owned(),
+                                            ));
+                                        }
+                                    })),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -383,6 +387,16 @@ impl Workspace {
                     }),
             )
             .into_any_element()
+    }
+
+    pub(crate) fn rename_action(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("rename-conversation")
+            .ghost()
+            .small()
+            .icon(gpui_kit::assets::IconName::Pencil)
+            .accessibility_label("重命名会话…")
+            .tooltip("重命名会话…")
+            .on_click(cx.listener(|this, _, window, cx| this.request_rename(window, cx)))
     }
 
     pub(crate) fn pending_action(&self, ix: usize, cx: &mut Context<Self>) -> Button {

@@ -136,6 +136,9 @@ pub struct Task {
     /// 占位名称会跟随原生会话的标题，用户在 Fay 里起的名字不会被覆盖
     #[serde(default)]
     placeholder_title: bool,
+    /// 用户在 Fay 里改过名，原生会话的标题以后都不再覆盖它
+    #[serde(default)]
+    renamed: bool,
 }
 
 impl Task {
@@ -173,6 +176,7 @@ impl Task {
             closure: None,
             external: None,
             placeholder_title: false,
+            renamed: false,
         }
     }
     pub fn in_directory(
@@ -190,6 +194,17 @@ impl Task {
     }
     pub fn use_history_title(&mut self) {
         self.placeholder_title = true;
+    }
+    /// 空白名称不改，返回值表示标题是否真的变了
+    pub fn rename(&mut self, title: &str) -> bool {
+        let title = title.trim();
+        if title.is_empty() || title == self.title {
+            return false;
+        }
+        self.title = title.to_owned();
+        self.placeholder_title = false;
+        self.renamed = true;
+        true
     }
     pub fn uses_existing_directory(&self) -> bool {
         self.existing_directory
@@ -364,7 +379,9 @@ impl Task {
     }
     pub fn refresh_history_metadata(&mut self, source: &Self) {
         if self.imported && source.imported && self.session == source.session {
-            self.title = source.title.clone();
+            if !self.renamed {
+                self.title = source.title.clone();
+            }
             self.prompt = source.prompt.clone();
             self.transcript = source.transcript.clone();
             self.repository = source.repository.clone();
@@ -666,6 +683,38 @@ mod tests {
         history.title = "原生标题".into();
         named.sync_history_activity(&history);
         assert_eq!(named.title(), "task");
+    }
+
+    #[test]
+    fn a_renamed_conversation_keeps_its_name_through_native_syncs() {
+        let mut blank = Task::in_directory(
+            "新会话".into(),
+            ".".into(),
+            "main".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        blank.use_history_title();
+        blank.set_session(blank.id().to_owned());
+        assert!(blank.rename("  登录页测试  "));
+        let mut history = blank.clone();
+        history.prompt = "原生对话".into();
+        history.title = "原生标题".into();
+        blank.sync_history_activity(&history);
+        assert_eq!(blank.title(), "登录页测试");
+
+        let mut imported = task();
+        imported.imported = true;
+        imported.set_session("native".into());
+        let mut history = imported.clone();
+        history.title = "原生标题".into();
+        assert!(imported.rename("我的名字"));
+        imported.refresh_history_metadata(&history);
+        assert_eq!(imported.title(), "我的名字");
+
+        assert!(!imported.rename("   "), "空白名称不改");
+        assert!(!imported.rename("我的名字"), "名字没变时不算改名");
+        assert_eq!(imported.title(), "我的名字");
     }
 
     #[test]

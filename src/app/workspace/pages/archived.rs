@@ -35,6 +35,7 @@ impl Workspace {
                                     }),
                             ),
                     )
+                    .child(self.rename_action(cx))
                     .child(
                         Button::new("unarchive-conversation")
                             .outline()

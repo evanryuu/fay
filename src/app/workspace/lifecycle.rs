@@ -610,6 +610,64 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn request_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.index() else {
+            return;
+        };
+        let id = self.tasks[ix].task.id().to_owned();
+        let current = self.tasks[ix].task.title().to_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+        let owner = cx.entity().downgrade();
+        let submit = {
+            let input = input.downgrade();
+            move |cx: &mut App| {
+                let Some(title) = input.upgrade().map(|input| input.read(cx).value()) else {
+                    return;
+                };
+                let _ = owner.update(cx, |this, cx| this.rename_conversation(&id, &title, cx));
+            }
+        };
+        let on_enter = submit.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |_, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    on_enter(cx);
+                    window.close_dialog(cx);
+                }
+            },
+        )
+        .detach();
+        window.open_alert_dialog(cx, {
+            let input = input.clone();
+            move |dialog, _, _| {
+                let submit = submit.clone();
+                dialog
+                    .confirm()
+                    .title("重命名会话")
+                    .child(Input::new(&input).aria_label("会话名称"))
+                    .ok_text("重命名")
+                    .cancel_text("取消")
+                    .on_ok(move |_, _, cx| {
+                        submit(cx);
+                        true
+                    })
+            }
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    pub(crate) fn rename_conversation(&mut self, id: &str, title: &str, cx: &mut Context<Self>) {
+        let Some(ix) = self.tasks.iter().position(|view| view.task.id() == id) else {
+            return;
+        };
+        if self.tasks[ix].task.rename(title) {
+            self.save_task(ix);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn resume_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.index() else {
             return;
