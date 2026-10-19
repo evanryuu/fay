@@ -29,15 +29,18 @@ impl Workspace {
                                     )),
                             ),
                     )
-                    .child(self.rename_action(cx))
+                    .child(self.rename_action(ix, cx))
                     .child(self.pending_action(ix, cx))
                     .child(
                         Button::new("archive-external")
                             .ghost()
                             .small()
                             .label("归档")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.request_archive(Closure::Archived, window, cx)
+                            .on_click(cx.listener({
+                                let id = view.task.id().to_owned();
+                                move |this, _, window, cx| {
+                                    this.request_archive(&id, Closure::Archived, window, cx)
+                                }
                             })),
                     )
                     .child(

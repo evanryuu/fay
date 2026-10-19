@@ -1,5 +1,5 @@
 use crate::workspace::*;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 
 impl Workspace {
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -683,7 +683,9 @@ impl Workspace {
         let status = view.task.status();
         let selected =
             self.selected.as_deref() == Some(id.as_str()) && !self.show_form && !self.searching;
+        let menu = self.conversation_menu(ix, cx);
         div()
+            .id(SharedString::from(format!("task-row-{id}")))
             .px_3()
             .py_0p5()
             .child(
@@ -755,6 +757,82 @@ impl Workspace {
                         }
                     })),
             )
+            .context_menu(menu)
             .into_any_element()
+    }
+
+    fn conversation_menu(
+        &self,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let view = &self.tasks[ix];
+        let id = view.task.id().to_owned();
+        let archived = view.task.is_archived();
+        let pending = view.task.needs_attention();
+        let can_complete = !view.task.is_external();
+        let busy = view.archiving || self.tasks.iter().any(|v| v.archiving);
+        let worktree = view.task.worktree().to_path_buf();
+        let workspace = cx.entity().downgrade();
+        move |menu, _, _| {
+            let act = |handler: fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>)| {
+                let workspace = workspace.clone();
+                let id = id.clone();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let _ = workspace.update(cx, |this, cx| handler(this, &id, window, cx));
+                }
+            };
+            let copy_path = worktree.to_string_lossy().into_owned();
+            let reveal_path = worktree.clone();
+            let menu = menu
+                .item(
+                    PopupMenuItem::new("重命名…").on_click(act(|this, id, window, cx| {
+                        this.request_rename(id, window, cx)
+                    })),
+                )
+                .item(
+                    PopupMenuItem::new(if pending {
+                        "标记已处理"
+                    } else {
+                        "加入待处理"
+                    })
+                    .disabled(archived || busy)
+                    .on_click(act(if pending {
+                        |this, id, _, cx| this.set_pending(id, false, cx)
+                    } else {
+                        |this, id, _, cx| this.set_pending(id, true, cx)
+                    })),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("复制工作目录路径").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()))
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("在访达中显示")
+                        .disabled(!worktree.exists())
+                        .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
+                )
+                .separator();
+            if archived {
+                menu.item(PopupMenuItem::new("取消归档").disabled(busy).on_click(act(
+                    |this, id, window, cx| this.unarchive_conversation(id, window, cx),
+                )))
+            } else {
+                menu.when(can_complete, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("完成并归档…")
+                            .disabled(busy)
+                            .on_click(act(|this, id, window, cx| {
+                                this.request_archive(id, Closure::Completed, window, cx)
+                            })),
+                    )
+                })
+                .item(PopupMenuItem::new("归档").disabled(busy).on_click(act(
+                    |this, id, window, cx| this.request_archive(id, Closure::Archived, window, cx),
+                )))
+            }
+        }
     }
 }

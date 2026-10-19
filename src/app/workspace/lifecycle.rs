@@ -359,11 +359,12 @@ impl Workspace {
 
     pub(crate) fn request_archive(
         &mut self,
+        id: &str,
         closure: Closure,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ix) = self.index() else {
+        let Some(ix) = self.tasks.iter().position(|v| v.task.id() == id) else {
             return;
         };
         if self.tasks[ix].task.is_archived() || self.tasks.iter().any(|v| v.archiving) {
@@ -589,8 +590,13 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn unarchive_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.index() else {
+    pub(crate) fn unarchive_conversation(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.tasks.iter().position(|v| v.task.id() == id) else {
             return;
         };
         if !self.tasks[ix].task.is_archived() {
@@ -604,14 +610,16 @@ impl Workspace {
         }
         self.tasks[ix].task.unarchive();
         self.save_task(ix);
-        self.archived = false;
+        if self.selected.as_deref() == Some(id) {
+            self.archived = false;
+        }
         self.error = None;
         self.focus.focus(window, cx);
         cx.notify();
     }
 
-    pub(crate) fn request_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.index() else {
+    pub(crate) fn request_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.tasks.iter().position(|v| v.task.id() == id) else {
             return;
         };
         let id = self.tasks[ix].task.id().to_owned();
