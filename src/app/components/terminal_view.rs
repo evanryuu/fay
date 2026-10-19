@@ -29,6 +29,8 @@ pub struct TerminalView {
     cell: gpui_kit::Size<Pixels>,
     viewport: Rc<Cell<Bounds<Pixels>>>,
     selecting: bool,
+    drag_position: Point<Pixels>,
+    autoscroll_task: Option<Task<()>>,
     pressed_link: Option<(String, Point<Pixels>)>,
     link_hovered: bool,
     scroll_remainder: f32,
@@ -56,6 +58,8 @@ impl TerminalView {
             cell: size(px(8.), px(18.)),
             viewport: Rc::new(Cell::new(Bounds::default())),
             selecting: false,
+            drag_position: Point::default(),
+            autoscroll_task: None,
             pressed_link: None,
             link_hovered: false,
             scroll_remainder: 0.,
@@ -242,6 +246,35 @@ impl TerminalView {
         }
     }
 
+    /// GPUI only sends mouse moves to a hovered element, so the drag arrives through a window-level listener that keeps working outside the pane.
+    fn drag_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.drag_position = position;
+        self.refresh_selection(position, cx);
+        if autoscroll_lines(self.viewport.get(), self.cell, position) == 0 {
+            self.autoscroll_task = None;
+        } else if self.autoscroll_task.is_none() {
+            self.autoscroll_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    smol::Timer::after(Duration::from_millis(50)).await;
+                    let keep = this.update(cx, |this, cx| {
+                        let lines =
+                            autoscroll_lines(this.viewport.get(), this.cell, this.drag_position);
+                        if !this.selecting || lines == 0 {
+                            return false;
+                        }
+                        this.terminal.scroll(lines);
+                        this.refresh_selection(this.drag_position, cx);
+                        true
+                    });
+                    if !matches!(keep, Ok(true)) {
+                        break;
+                    }
+                }
+                let _ = this.update(cx, |this, _| this.autoscroll_task = None);
+            }));
+        }
+    }
+
     fn hover_link(&mut self, position: Point<Pixels>, alt: bool, cx: &mut Context<Self>) {
         let hovered = alt
             && self.viewport.get().contains(&position)
@@ -258,6 +291,7 @@ impl TerminalView {
         self.focus.focus(window, cx);
         self.pressed_link = None;
         self.selecting = false;
+        self.autoscroll_task = None;
         if let Some((row, col, right)) =
             grid_position(self.viewport.get(), self.cell, event.position)
         {
@@ -283,9 +317,6 @@ impl TerminalView {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting && event.dragging() {
-            self.refresh_selection(event.position, cx);
-        }
         self.hover_link(event.position, event.modifiers.alt, cx);
     }
 
@@ -294,6 +325,7 @@ impl TerminalView {
             self.refresh_selection(event.position, cx);
         }
         self.selecting = false;
+        self.autoscroll_task = None;
         if let Some((url, origin)) = self.pressed_link.take()
             && !outside
             && event.modifiers.alt
@@ -349,6 +381,28 @@ fn scroll_lines(remainder: &mut f32, event: &ScrollWheelEvent, line_height: Pixe
     let lines = (*remainder / height).trunc() as i32;
     *remainder -= lines as f32 * height;
     lines
+}
+
+/// Lines to scroll history while a drag is above (positive) or below (negative) the viewport; farther away scrolls faster.
+fn autoscroll_lines(
+    bounds: Bounds<Pixels>,
+    cell: gpui_kit::Size<Pixels>,
+    position: Point<Pixels>,
+) -> i32 {
+    let height = f32::from(cell.height);
+    if height <= 0. {
+        return 0;
+    }
+    let above = f32::from(bounds.top() - position.y);
+    let below = f32::from(position.y - bounds.bottom());
+    let step = |distance: f32| 1 + (distance / height).floor().min(9.) as i32;
+    if above > 0. {
+        step(above)
+    } else if below > 0. {
+        -step(below)
+    } else {
+        0
+    }
 }
 
 /// Map the measured, padded viewport to terminal cells, keeping drag endpoints
@@ -481,6 +535,7 @@ impl Render for TerminalView {
         let focus = self.focus.clone();
         let input = cx.entity();
         let viewport = self.viewport.clone();
+        let selecting = self.selecting;
         let selection_color = cx.theme().selection;
         let palette = self.terminal.palette();
         let appearance = RowAppearance {
@@ -723,6 +778,20 @@ impl Render for TerminalView {
                                         );
                                     },
                                     move |bounds, _, window, cx| {
+                                        if selecting {
+                                            let view = input.clone();
+                                            window.on_mouse_event(
+                                                move |event: &MouseMoveEvent, phase, _, cx| {
+                                                    if phase == DispatchPhase::Bubble
+                                                        && event.dragging()
+                                                    {
+                                                        view.update(cx, |this, cx| {
+                                                            this.drag_selection(event.position, cx)
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                        }
                                         let focus = input.read(cx).focus.clone();
                                         window.handle_input(
                                             &focus,
@@ -977,7 +1046,8 @@ pub fn palette(theme: &Theme) -> TerminalPalette {
 #[cfg(test)]
 mod tests {
     use super::{
-        background_runs, grid_position, option_edit, palette, scroll_lines, selection_kind,
+        autoscroll_lines, background_runs, grid_position, option_edit, palette, scroll_lines,
+        selection_kind,
     };
     use alacritty_terminal::selection::SelectionType;
     use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
@@ -1130,6 +1200,20 @@ mod tests {
         assert_eq!(option_edit("backspace"), Some(&b"\x1b\x7f"[..]));
         assert_eq!(option_edit("up"), None);
         assert_eq!(option_edit("a"), None);
+    }
+
+    #[test]
+    fn dragging_past_the_top_or_bottom_scrolls_history_faster_the_farther_the_pointer_goes() {
+        let bounds = Bounds::new(point(px(0.), px(100.)), size(px(400.), px(180.)));
+        let cell = size(px(8.), px(18.));
+        assert_eq!(autoscroll_lines(bounds, cell, point(px(10.), px(150.))), 0);
+        assert_eq!(autoscroll_lines(bounds, cell, point(px(10.), px(95.))), 1);
+        assert_eq!(autoscroll_lines(bounds, cell, point(px(10.), px(60.))), 3);
+        assert_eq!(autoscroll_lines(bounds, cell, point(px(10.), px(285.))), -1);
+        assert_eq!(
+            autoscroll_lines(bounds, cell, point(px(10.), px(2000.))),
+            -10
+        );
     }
 
     #[test]
