@@ -20,6 +20,8 @@ pub enum Event {
     Waiting,
     Completed,
     Session(String),
+    /// 原生会话记录里读出的最新标题和首条消息，只有 Claude 会发
+    History(Box<Task>),
     Failed(String),
     Exited(bool),
 }
@@ -124,7 +126,7 @@ pub fn launch(
             }
             let hook = |event: &str| json!([{ "hooks": [{"type":"command", "command": format!("{} --agent-event {} {}", quote(&helper), quote(&event_file), event), "timeout": 5}] }]);
             let settings = run_root.join("claude-hooks.json");
-            let mut hooks = json!({"SessionStart":hook("session"), "UserPromptSubmit":hook("running"), "Stop":hook("completed"), "StopFailure":hook("failed"), "PermissionRequest":hook("waiting"), "PostToolUse":hook("running"), "PostToolUseFailure":hook("running")});
+            let mut hooks = json!({"SessionStart":hook("session"), "UserPromptSubmit":hook("prompt"), "Stop":hook("completed"), "StopFailure":hook("failed"), "PermissionRequest":hook("waiting"), "PostToolUse":hook("running"), "PostToolUseFailure":hook("running")});
             hooks["Notification"] = json!([{ "matcher":"permission_prompt|elicitation_dialog", "hooks":[{"type":"command", "command":format!("{} --agent-event {} waiting",quote(&helper),quote(&event_file)), "timeout":5}]}]);
             fs::write(
                 &settings,
@@ -210,6 +212,11 @@ export default function (pi: any) {
     let weak = Arc::downgrade(&terminal);
     let id = task.id().to_owned();
     let run = task.run();
+    let claude_home = task
+        .agent_home()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::integrations::external::claude_home);
+    let cwd = task.worktree().to_path_buf();
     let mut reader = BufReader::new(std::fs::File::open(event_file)?);
     std::thread::spawn(move || {
         let send = |event| {
@@ -232,14 +239,29 @@ export default function (pi: any) {
                             if let Some(session) = value["session"].as_str() {
                                 send(Event::Session(session.to_owned()));
                             }
-                            match value["event"].as_str() {
-                                Some("running") => send(Event::Running),
+                            let event = value["event"].as_str();
+                            match event {
+                                Some("running" | "prompt") => send(Event::Running),
                                 Some("waiting") => send(Event::Waiting),
                                 Some("completed") => send(Event::Completed),
                                 Some("failed") => {
                                     send(Event::Failed("CLI 报告本轮失败，请查看终端".into()))
                                 }
                                 _ => {}
+                            }
+                            // 工具调用的 running 很频繁，只在发出消息和一轮结束时读一次会话记录
+                            if matches!(event, Some("prompt" | "completed"))
+                                && let (Some(session), Some(transcript)) =
+                                    (value["session"].as_str(), value["transcript"].as_str())
+                            {
+                                send(Event::History(Box::new(
+                                    crate::session::history::claude_event_task(
+                                        &claude_home,
+                                        session,
+                                        Path::new(transcript),
+                                        &cwd,
+                                    ),
+                                )));
                             }
                         }
                         pending.clear();
@@ -277,7 +299,10 @@ pub fn record_notification(path: &Path, kind: &str, payload: &str) -> Result<()>
         kind
     };
     let session = value.get("session_id").or_else(|| value.get("thread-id"));
-    let line = serde_json::to_string(&json!({"event":event,"session":session}))? + "\n";
+    let transcript = value.get("transcript_path");
+    let line =
+        serde_json::to_string(&json!({"event":event,"session":session,"transcript":transcript}))?
+            + "\n";
     OpenOptions::new()
         .append(true)
         .open(path)
@@ -401,5 +426,23 @@ mod tests {
             serde_json::from_str::<Value>(text.trim()).unwrap()["session"],
             "cli-session"
         );
+    }
+
+    #[test]
+    fn claude_hooks_pass_the_transcript_so_a_new_conversation_can_take_its_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        fs::write(&events, "").unwrap();
+        record_notification(
+            &events,
+            "prompt",
+            r#"{"session_id":"abc","transcript_path":"/tmp/abc.jsonl","prompt":"hi"}"#,
+        )
+        .unwrap();
+        let line: Value =
+            serde_json::from_str(fs::read_to_string(&events).unwrap().trim()).unwrap();
+        assert_eq!(line["event"], "prompt");
+        assert_eq!(line["session"], "abc");
+        assert_eq!(line["transcript"], "/tmp/abc.jsonl");
     }
 }

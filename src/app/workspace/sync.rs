@@ -351,6 +351,7 @@ impl Workspace {
                 }
             }
             Event::Session(id) => self.tasks[ix].task.set_session(id),
+            Event::History(source) => self.tasks[ix].task.sync_history_activity(&source),
             Event::Completed => {
                 completed = self.tasks[ix].task.complete();
             }
