@@ -7,6 +7,7 @@ actions!(
         SaveFile,
         Quit,
         SearchConversations,
+        SearchFiles,
         CloseSearch,
         ExternalClaudeSync,
         CloseConversationTab,

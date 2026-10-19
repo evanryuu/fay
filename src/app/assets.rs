@@ -44,6 +44,11 @@ mod tests {
             IconName::Copy,
             IconName::Square,
             IconName::Info,
+            IconName::File,
+            IconName::FolderOpen,
+            IconName::FolderClosed,
+            IconName::ChevronRight,
+            IconName::ChevronDown,
         ] {
             assert!(!FayAssets.load(&icon.path()).unwrap().unwrap().is_empty());
         }

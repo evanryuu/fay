@@ -103,6 +103,83 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// 一行内容命中：`line` 从 1 开始
+pub struct LineMatch {
+    pub path: PathBuf,
+    pub line: u32,
+    pub text: String,
+}
+
+pub struct SearchResults {
+    pub names: Vec<PathBuf>,
+    pub lines: Vec<LineMatch>,
+    pub truncated: bool,
+}
+
+const NAME_LIMIT: usize = 50;
+const LINE_LIMIT: usize = 300;
+
+/// 在 worktree 里按文件名和文件内容搜索，忽略大小写，跳过 .gitignore 里的文件和二进制文件
+pub fn search(root: &Path, query: &str) -> Result<SearchResults> {
+    let needle = query.to_lowercase();
+    let mut names: Vec<_> = files(root)?
+        .into_iter()
+        .filter(|path| path.to_string_lossy().to_lowercase().contains(&needle))
+        .collect();
+    let mut truncated = names.len() > NAME_LIMIT;
+    names.truncate(NAME_LIMIT);
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "grep",
+            "-n",
+            "-I",
+            "-F",
+            "-i",
+            "-z",
+            "--untracked",
+            "--max-count=20",
+            "-e",
+        ])
+        .arg(query)
+        .output()
+        .context("无法执行 Git")?;
+    // git grep 没有命中时退出码是 1，不算失败
+    if !output.status.success() && output.status.code() != Some(1) {
+        bail!("Git: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let mut lines = Vec::new();
+    for record in output.stdout.split(|b| *b == b'\n') {
+        let mut parts = record.splitn(3, |b| *b == 0);
+        let (Some(path), Some(line), Some(text)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Some(line) = std::str::from_utf8(line).ok().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        if lines.len() == LINE_LIMIT {
+            truncated = true;
+            break;
+        }
+        lines.push(LineMatch {
+            path: PathBuf::from(String::from_utf8_lossy(path).into_owned()),
+            line,
+            text: String::from_utf8_lossy(text)
+                .trim()
+                .chars()
+                .take(200)
+                .collect(),
+        });
+    }
+    Ok(SearchResults {
+        names,
+        lines,
+        truncated,
+    })
+}
+
 /// Remove only an exclusive linked worktree created under one of Fay's managed directories.
 /// `legacy_root` holds worktrees from builds that named directories by task id.
 /// The caller must stop terminals and finish file saves before calling this function.
@@ -328,6 +405,22 @@ mod tests {
         );
         task.set_worktree(create(&repo, "HEAD", task.branch(), &data.join("trees")).unwrap());
         (temp, data, task)
+    }
+
+    #[test]
+    fn search_finds_names_and_lines_but_skips_ignored_files() {
+        let (_temp, _, task) = managed_task();
+        let root = task.worktree();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/Guide.md"), "intro\nSee the GUIDE here\n").unwrap();
+        std::fs::write(root.join("ignored.log"), "guide").unwrap();
+        let results = search(root, "guide").unwrap();
+        assert_eq!(results.names, vec![PathBuf::from("docs/Guide.md")]);
+        assert_eq!(results.lines.len(), 1);
+        assert_eq!(results.lines[0].path, PathBuf::from("docs/Guide.md"));
+        assert_eq!(results.lines[0].line, 2);
+        assert_eq!(results.lines[0].text, "See the GUIDE here");
+        assert!(search(root, "-nothing-").unwrap().lines.is_empty());
     }
 
     #[test]

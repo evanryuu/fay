@@ -17,7 +17,6 @@ impl Workspace {
                 .into_any_element();
         }
         let view = &self.tasks[ix];
-        let task_id = view.task.id().to_owned();
         let conversation = v_flex()
             .size_full()
             .min_h_0()
@@ -55,65 +54,7 @@ impl Workspace {
                     )
                 },
             );
-        let owner = cx.entity().downgrade();
-        let id_for_tree = task_id.clone();
-        let files = v_flex()
-            .size_full()
-            .min_h_0()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .px_2()
-                    .h_10()
-                    .gap_1()
-                    .child(div().flex_1().text_sm().child("文件"))
-                    .child(
-                        Button::new("refresh-files")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("刷新文件")
-                            .disabled(view.files_loading)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.refresh_files(task_id.clone(), window, cx)
-                            })),
-                    ),
-            )
-            .child(
-                tree(&view.tree, move |_, entry, _, _, _cx| {
-                    let item = entry.item().clone();
-                    let id = id_for_tree.clone();
-                    let owner = owner.clone();
-                    ListItem::new(SharedString::from(format!("file-{}", item.id)))
-                        .pl(rems(0.5 + entry.depth() as f32))
-                        .py_1()
-                        .px_2()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(if entry.is_folder() {
-                                    IconName::Folder
-                                } else {
-                                    IconName::File
-                                })
-                                .child(item.label.clone()),
-                        )
-                        .on_click(move |_, window, cx| {
-                            if !item.is_folder() {
-                                let _ = owner.update(cx, |this, cx| {
-                                    this.open_file(
-                                        id.clone(),
-                                        PathBuf::from(item.id.as_str()),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }
-                        })
-                })
-                .flex_1(),
-            );
+        let files = self.files_panel(ix, cx);
         let file_name = view
             .document
             .as_ref()
