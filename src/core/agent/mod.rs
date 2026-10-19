@@ -249,8 +249,8 @@ export default function (pi: any) {
                                 }
                                 _ => {}
                             }
-                            // 工具调用的 running 很频繁，只在发出消息和一轮结束时读一次会话记录
-                            if matches!(event, Some("prompt" | "completed"))
+                            // 工具调用的 running 很频繁，只在启动、发出消息和一轮结束时读一次会话记录；启动这次能补上之前 /rename 后没再发消息的名字
+                            if matches!(event, Some("session" | "prompt" | "completed"))
                                 && let (Some(session), Some(transcript)) =
                                     (value["session"].as_str(), value["transcript"].as_str())
                             {

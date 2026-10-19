@@ -1,6 +1,9 @@
 use gpui_kit::*;
 
-gpui_kit::assets::icon_assets!(AppIcons, [CirclePause, Clock, Circle, SunMoon, Archive]);
+gpui_kit::assets::icon_assets!(
+    AppIcons,
+    [CirclePause, Clock, Circle, SunMoon, Archive, Pencil]
+);
 
 pub struct FayAssets;
 
@@ -38,6 +41,7 @@ mod tests {
             IconName::Search,
             IconName::SunMoon,
             IconName::Archive,
+            IconName::Pencil,
             IconName::SquareTerminal,
             IconName::PanelRight,
             IconName::Inbox,
