@@ -187,56 +187,8 @@ impl Workspace {
                                 .border_color(cx.theme().border)
                                 .gap_1()
                                 .children(checkouts.iter().filter(|_| expanded).map(|checkout| {
-                                    let checkout = checkout.clone();
-                                    let name = checkout_name(&checkout, Some(path));
-                                    let count =
-                                        checkout_counts.get(&checkout).copied().unwrap_or(0);
-                                    Button::new(SharedString::from(format!(
-                                        "worktree-{}",
-                                        checkout.display()
-                                    )))
-                                    .ghost()
-                                    .small()
-                                    .w_full()
-                                    .selected(self.worktree_filter.as_ref() == Some(&checkout))
-                                    .accessibility_label(format!(
-                                        "Worktree {name}，项目 {}，{count} 个会话",
-                                        path.file_name()
-                                            .unwrap_or(path.as_os_str())
-                                            .to_string_lossy()
-                                    ))
-                                    .tooltip(format!(
-                                        "{}\n{count} 个会话 · 查看此目录的会话",
-                                        checkout.display()
-                                    ))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .min_w_0()
-                                            .gap_2()
-                                            .child(
-                                                Icon::new(IconName::Folder)
-                                                    .size_3p5()
-                                                    .text_color(cx.theme().muted_foreground),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_left()
-                                                    .child(name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(count.to_string()),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch_worktree(checkout.clone(), window, cx)
-                                    }))
+                                    let count = checkout_counts.get(checkout).copied().unwrap_or(0);
+                                    self.worktree_row(path, checkout.clone(), count, cx)
                                 })),
                         )
                 }))
@@ -450,6 +402,95 @@ impl Workspace {
                     ),
             )
             .into_any_element()
+    }
+
+    fn worktree_row(
+        &self,
+        project: &Path,
+        checkout: PathBuf,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = checkout_name(&checkout, Some(project));
+        let directory = checkout.clone();
+        let row = Button::new(SharedString::from(format!(
+            "worktree-{}",
+            checkout.display()
+        )))
+        .ghost()
+        .small()
+        .flex_1()
+        .min_w_0()
+        .selected(self.worktree_filter.as_ref() == Some(&checkout))
+        .accessibility_label(format!(
+            "Worktree {name}，项目 {}，{count} 个会话",
+            project
+                .file_name()
+                .unwrap_or(project.as_os_str())
+                .to_string_lossy()
+        ))
+        .tooltip(format!(
+            "{}\n{count} 个会话 · 查看此目录的会话",
+            checkout.display()
+        ))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::Folder)
+                        .size_3p5()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_left()
+                        .child(name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(count.to_string()),
+                ),
+        )
+        .on_click(cx.listener({
+            let checkout = checkout.clone();
+            move |this, _, window, cx| this.switch_worktree(checkout.clone(), window, cx)
+        }));
+        let new_button = Button::new(SharedString::from(format!(
+            "new-in-worktree-{}",
+            checkout.display()
+        )))
+        .ghost()
+        .small()
+        .icon(IconName::Plus)
+        .disabled(self.creating || self.tasks.iter().any(|view| view.archiving))
+        .accessibility_label(format!("在 Worktree {name} 目录新建会话"))
+        .tooltip(format!(
+            "在 {} 中直接新建 {} 会话",
+            checkout.display(),
+            self.agent.label()
+        ))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.new_directory_conversation(directory.clone(), window, cx);
+        }));
+        h_flex()
+            .group("worktree-row")
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(row)
+            .child(
+                div()
+                    .invisible()
+                    .group_hover("worktree-row", |style| style.visible())
+                    .child(new_button),
+            )
     }
 
     pub(crate) fn conversation_list(&self, cx: &mut Context<Self>) -> AnyElement {
