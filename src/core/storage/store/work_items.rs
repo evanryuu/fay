@@ -1,6 +1,9 @@
 //! Persistence for tracker links and todo snapshots. Snapshots are a display cache, never the truth.
 use super::Store;
-use crate::tracker::{ItemRef, TrackerKind, WorkItem, link::Link};
+use crate::tracker::{
+    ItemRef, TrackerKind, WorkItem,
+    link::{Link, LinkSource},
+};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -10,9 +13,22 @@ pub(super) fn create_tables(connection: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS work_item_links_item ON work_item_links(item);
          CREATE TABLE IF NOT EXISTS todo_snapshots (tracker TEXT PRIMARY KEY, body TEXT NOT NULL, fetched_ms INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS tracker_templates (tracker TEXT PRIMARY KEY, url TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS tracker_sites (tracker TEXT PRIMARY KEY, url TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS tracker_sites (tracker TEXT PRIMARY KEY, url TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS conversation_requirements (task_id TEXT PRIMARY KEY, item TEXT, declined_ms INTEGER, CHECK (item IS NOT NULL OR declined_ms IS NOT NULL));
+         INSERT OR IGNORE INTO conversation_requirements(task_id,item)
+             SELECT task_id, item FROM work_item_links WHERE rowid IN (SELECT MIN(rowid) FROM work_item_links GROUP BY task_id);",
     )?;
     Ok(())
+}
+
+/// The one requirement a conversation belongs to, or the user's answer that it needs none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Requirement {
+    /// Nobody has decided yet, so the agent may offer to file one.
+    Undecided,
+    /// The user said this conversation needs no requirement; only an explicit link or create changes it.
+    Declined,
+    Linked(Link),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,21 +115,80 @@ impl Store {
         Ok(())
     }
 
-    /// Linking the same item twice keeps the first link's source and time.
+    /// Linking the same item twice keeps the first link's source and time. Also the single owner of the
+    /// requirement rule: a deliberate link fills an empty or declined requirement, a URL found in the
+    /// task text only fills one nobody has decided on, and an existing requirement is never replaced.
     pub fn link_work_item(&self, link: &Link) -> Result<()> {
-        self.connection.lock().unwrap().execute(
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        transaction.execute(
             "INSERT INTO work_item_links(task_id,item,body) VALUES(?1,?2,?3) ON CONFLICT(task_id,item) DO NOTHING",
             params![link.task_id, link.item.key(), serde_json::to_string(link)?],
+        )?;
+        let requirement = if link.source == LinkSource::Url {
+            "INSERT INTO conversation_requirements(task_id,item) VALUES(?1,?2) ON CONFLICT(task_id) DO NOTHING"
+        } else {
+            "INSERT INTO conversation_requirements(task_id,item) VALUES(?1,?2) ON CONFLICT(task_id) DO UPDATE SET item=excluded.item, declined_ms=NULL WHERE item IS NULL"
+        };
+        transaction.execute(requirement, params![link.task_id, link.item.key()])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Unlinking the requirement hands the role to the oldest remaining link, if any.
+    pub fn unlink_work_item(&self, task_id: &str, item: &ItemRef) -> Result<()> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "DELETE FROM work_item_links WHERE task_id=?1 AND item=?2",
+            params![task_id, item.key()],
+        )?;
+        let removed = transaction.execute(
+            "DELETE FROM conversation_requirements WHERE task_id=?1 AND item=?2",
+            params![task_id, item.key()],
+        )?;
+        if removed > 0 {
+            transaction.execute(
+                "INSERT INTO conversation_requirements(task_id,item)
+                 SELECT task_id, item FROM work_item_links WHERE task_id=?1 ORDER BY rowid LIMIT 1",
+                [task_id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Records that the user wants no requirement for this conversation. Does nothing once one is linked.
+    pub fn decline_requirement(&self, task_id: &str) -> Result<()> {
+        self.connection.lock().unwrap().execute(
+            "INSERT INTO conversation_requirements(task_id,declined_ms) VALUES(?1,?2) ON CONFLICT(task_id) DO UPDATE SET declined_ms=excluded.declined_ms WHERE item IS NULL",
+            params![task_id, crate::session::task::now_ms()],
         )?;
         Ok(())
     }
 
-    pub fn unlink_work_item(&self, task_id: &str, item: &ItemRef) -> Result<()> {
-        self.connection.lock().unwrap().execute(
-            "DELETE FROM work_item_links WHERE task_id=?1 AND item=?2",
-            params![task_id, item.key()],
-        )?;
-        Ok(())
+    pub fn requirement(&self, task_id: &str) -> Result<Requirement> {
+        let connection = self.connection.lock().unwrap();
+        let row: Option<(Option<String>, Option<i64>)> = connection
+            .query_row(
+                "SELECT item, declined_ms FROM conversation_requirements WHERE task_id=?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            None => Requirement::Undecided,
+            Some((None, _)) => Requirement::Declined,
+            Some((Some(item), _)) => connection
+                .query_row(
+                    "SELECT body FROM work_item_links WHERE task_id=?1 AND item=?2",
+                    params![task_id, item],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|body| serde_json::from_str(&body).ok())
+                .map_or(Requirement::Undecided, Requirement::Linked),
+        })
     }
 
     pub fn links_for_task(&self, task_id: &str) -> Result<Links> {
@@ -327,6 +402,64 @@ mod tests {
 
         store.set_tracker_site(TrackerKind::Meegle, None).unwrap();
         assert_eq!(store.tracker_site(TrackerKind::Meegle).unwrap(), None);
+    }
+
+    #[test]
+    fn each_conversation_records_one_requirement_or_a_decline() {
+        use super::Requirement;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let requirement = |task: &str| store.requirement(task).unwrap();
+        let linked = |task: &str| match requirement(task) {
+            Requirement::Linked(link) => link.item.id,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(requirement("a"), Requirement::Undecided);
+
+        // The first link becomes the requirement; a second related link does not replace it.
+        store
+            .link_work_item(&Link::new("a", &item("1"), LinkSource::Created))
+            .unwrap();
+        store
+            .link_work_item(&Link::new("a", &item("2"), LinkSource::Manual))
+            .unwrap();
+        assert_eq!(linked("a"), "1");
+        store.decline_requirement("a").unwrap();
+        assert_eq!(
+            linked("a"),
+            "1",
+            "a decline cannot erase a linked requirement"
+        );
+
+        // Unlinking the requirement hands it to the remaining link.
+        store.unlink_work_item("a", &item("1").reference).unwrap();
+        assert_eq!(linked("a"), "2");
+        store.unlink_work_item("a", &item("2").reference).unwrap();
+        assert_eq!(requirement("a"), Requirement::Undecided);
+
+        // A decline survives a link found in the task text, but not a deliberate link.
+        store.decline_requirement("b").unwrap();
+        store
+            .link_work_item(&Link::new("b", &item("3"), LinkSource::Url))
+            .unwrap();
+        assert_eq!(requirement("b"), Requirement::Declined);
+        store
+            .link_work_item(&Link::new("b", &item("4"), LinkSource::Created))
+            .unwrap();
+        assert_eq!(linked("b"), "4");
+
+        // Links made before this table existed are picked up when the store opens.
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM conversation_requirements", [])
+            .unwrap();
+        drop(store);
+        let store = Store::open(directory.path()).unwrap();
+        assert!(
+            matches!(store.requirement("b").unwrap(), Requirement::Linked(link) if link.item.id == "3")
+        );
     }
 
     #[test]
