@@ -199,6 +199,27 @@ fn creating_without_a_template_asks_for_one_then_remembers_it() {
 }
 
 #[test]
+fn an_unlinked_conversation_lists_the_trackers_the_agent_can_offer() {
+    let h = harness();
+    let (text, _) = call(&h.server, "fay_conversation", json!({}));
+    assert!(
+        text.contains("还没有关联") && text.contains("Meegle"),
+        "{text}"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let bare = Server::new(
+        Store::open(directory.path()).unwrap(),
+        "task-2".into(),
+        None,
+        Trackers::default(),
+        None,
+    );
+    let (text, _) = call(&bare, "fay_conversation", json!({}));
+    assert!(text.contains("不需要问用户建单"), "{text}");
+}
+
+#[test]
 fn linking_reads_the_item_and_shows_up_in_the_conversation() {
     let h = harness();
     let (text, error) = call(
