@@ -319,6 +319,11 @@ impl Workspace {
             }
             return;
         }
+        // 关联存在数据库里，和是哪一轮发出的无关，旧一轮的通知也要刷新
+        if matches!(envelope.event, Event::LinksChanged) {
+            self.reload_link_index(cx);
+            return;
+        }
         let Some(ix) = self.tasks.iter().position(|v| {
             v.task.id() == envelope.task_id
                 && v.task.accepts_events(envelope.run)
@@ -342,6 +347,7 @@ impl Workspace {
                     self.tasks[ix].task.transition(Status::Waiting);
                 }
             }
+            Event::LinksChanged => {}
             Event::Session(id) => self.tasks[ix].task.set_session(id),
             Event::History(source) => self.tasks[ix].task.sync_history_activity(&source),
             Event::Completed => {
