@@ -55,10 +55,7 @@ fn main() -> anyhow::Result<()> {
     }
     let data_root = std::env::var_os("FAY_DATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join("Library/Application Support/fay")
-        });
+        .unwrap_or_else(fay::storage::default_root);
     let store = Arc::new(Store::open(&data_root)?);
     let tasks = store.load()?;
     let appearance = appearance::Appearance::load(&data_root);
