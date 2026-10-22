@@ -21,7 +21,9 @@ use std::{
 };
 
 /// Shown to the agent by the MCP client; the single place that describes the requirement workflow.
-const INSTRUCTIONS: &str = "你运行在 fay 的一个会话里。fay 的工具把这个会话和项目管理工具（目前是 Meegle）连起来，建单、关联都会挂到当前会话上。
+const INSTRUCTIONS: &str = "你运行在 fay 的一个会话里。fay 的工具把这个会话和团队的项目管理工具连起来，建单、关联都会挂到当前会话上。
+- 用户第一次交给你开发任务时（写代码、修 bug、做功能；提问、查资料、闲聊不算），开始动手前先调用 fay_conversation。如果它说还没有关联工作项、并且列出了可用的项目管理工具，就用一句话问用户：要新建一张需求单、关联一张已有的单，还是不关联。问完就等用户回答；用户选了不关联，这个会话里就不要再问。如果已经有关联，或者没有可用的工具，就直接开始干活，不要提这件事。
+- 用户要新建需求单时：根据任务内容起草标题和描述，给用户看过、用户确认后再调用 fay_create_requirement。
 - 用户贴 Slack 讨论链接、要建需求时：先用 fay_read_slack_thread 读完整讨论；整理出标题（30 字以内）和描述（## 背景、## 目标、## 验收标准、## 影响范围，只用讨论里的信息，不知道的写「待确认」，不编造数字和日期）；把草稿给用户看，用户确认后再调用 fay_create_requirement。建好后把链接告诉用户。
 - 用户贴 Meegle 工作项链接、要开始做时：用 fay_work_item 读完整需求，再用 fay_link_work_item 把它关联到当前会话。
 - 建单、关联、写评论都是团队可见的写操作，没有用户明确同意不要调用。
@@ -180,7 +182,14 @@ impl Server {
         let links = self.store.links_for_task(&self.task_id)?;
         let mut text = format!("当前会话 ID：{}\n", self.task_id);
         if links.links.is_empty() {
-            text.push_str("还没有关联任何工作项。");
+            text.push_str("还没有关联任何工作项。\n");
+            let kinds = self.trackers().kinds();
+            if kinds.is_empty() {
+                text.push_str("这台电脑上没有可用的项目管理工具，不需要问用户建单。");
+            } else {
+                let names: Vec<&str> = kinds.iter().map(|kind| kind.label()).collect();
+                text.push_str(&format!("可用的项目管理工具：{}。", names.join("、")));
+            }
         } else {
             text.push_str("已关联的工作项：\n");
             for link in &links.links {
@@ -348,7 +357,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "fay_conversation",
-            "description": "当前 fay 会话的 ID 和已关联的工作项。",
+            "description": "当前 fay 会话的 ID、已关联的工作项；没有关联时还会列出可用的项目管理工具。开始一个开发任务前先调用它。",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true },
         },
