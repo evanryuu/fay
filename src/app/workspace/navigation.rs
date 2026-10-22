@@ -69,6 +69,16 @@ impl Workspace {
         }
     }
 
+    /// Command-Shift-T: reopens like a sidebar click, including resuming its CLI when needed.
+    pub(crate) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .tabs
+            .take_recently_closed(self.tasks.iter().map(|view| &view.task))
+        {
+            self.open_conversation(id, window, cx);
+        }
+    }
+
     pub(crate) fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(task) = self
             .tasks

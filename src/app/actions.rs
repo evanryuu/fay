@@ -11,6 +11,7 @@ actions!(
         CloseSearch,
         ExternalClaudeSync,
         CloseConversationTab,
+        ReopenClosedConversationTab,
         NextConversationTab,
         PreviousConversationTab,
         FollowSystemAppearance,
