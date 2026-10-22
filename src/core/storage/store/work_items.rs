@@ -8,7 +8,8 @@ pub(super) fn create_tables(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS work_item_links (task_id TEXT NOT NULL, item TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task_id,item));
          CREATE INDEX IF NOT EXISTS work_item_links_item ON work_item_links(item);
-         CREATE TABLE IF NOT EXISTS todo_snapshots (tracker TEXT PRIMARY KEY, body TEXT NOT NULL, fetched_ms INTEGER NOT NULL);",
+         CREATE TABLE IF NOT EXISTS todo_snapshots (tracker TEXT PRIMARY KEY, body TEXT NOT NULL, fetched_ms INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS tracker_templates (tracker TEXT PRIMARY KEY, url TEXT NOT NULL);",
     )?;
     Ok(())
 }
@@ -28,6 +29,28 @@ pub struct TodoSnapshot {
 }
 
 impl Store {
+    /// URL of the work item new items are copied from, as the user pasted it. None until chosen.
+    pub fn tracker_template(&self, tracker: TrackerKind) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT url FROM tracker_templates WHERE tracker=?1",
+                [tracker.key()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_tracker_template(&self, tracker: TrackerKind, url: &str) -> Result<()> {
+        self.connection.lock().unwrap().execute(
+            "INSERT INTO tracker_templates(tracker,url) VALUES(?1,?2) ON CONFLICT(tracker) DO UPDATE SET url=excluded.url",
+            params![tracker.key(), url],
+        )?;
+        Ok(())
+    }
+
     /// Linking the same item twice keeps the first link's source and time.
     pub fn link_work_item(&self, link: &Link) -> Result<()> {
         self.connection.lock().unwrap().execute(
@@ -202,6 +225,26 @@ mod tests {
         let all = store.all_links().unwrap();
         assert_eq!(all.links.len(), 1);
         assert_eq!(all.unreadable, 1);
+    }
+
+    #[test]
+    fn the_template_choice_is_remembered_and_replaceable() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.tracker_template(TrackerKind::Meegle).unwrap(), None);
+        store
+            .set_tracker_template(TrackerKind::Meegle, "https://a/1")
+            .unwrap();
+        store
+            .set_tracker_template(TrackerKind::Meegle, "https://a/2")
+            .unwrap();
+        assert_eq!(
+            store
+                .tracker_template(TrackerKind::Meegle)
+                .unwrap()
+                .as_deref(),
+            Some("https://a/2")
+        );
     }
 
     #[test]

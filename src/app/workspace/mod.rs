@@ -341,6 +341,7 @@ impl Workspace {
         this.focus.focus(window, cx);
         this.import_history(window, cx);
         this.start_external_monitor(window, cx);
+        this.reload_link_index(cx);
         this
     }
 

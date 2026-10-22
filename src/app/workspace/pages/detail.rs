@@ -20,8 +20,10 @@ impl Workspace {
         let conversation = v_flex()
             .size_full()
             .min_h_0()
+            .children(self.linked_items_bar(view.task.id(), cx))
+            // 上方可能有关联栏，终端只占剩下的高度
             .when_some(view.agent_terminal.clone(), |el, terminal| {
-                el.child(terminal)
+                el.child(div().flex_1().min_h_0().child(terminal))
             })
             .when(view.agent_terminal.is_none(), |el| {
                 el.when_some(view.archive_preview.clone(), |el, editor| {

@@ -11,6 +11,8 @@ pub enum LinkSource {
     Url,
     /// The user linked it by hand.
     Manual,
+    /// The item was created from fay for this conversation.
+    Created,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

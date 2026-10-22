@@ -45,3 +45,37 @@ fn reads_todos_and_details_from_real_meegle() {
         .expect("dry run");
     assert!(!outcome.executed);
 }
+
+/// Creates a real work item. Runs only when FAY_LIVE_TEMPLATE_URL is set, so `--ignored` alone never writes.
+#[test]
+#[ignore = "creates a real Meegle work item; needs FAY_LIVE_TEMPLATE_URL"]
+fn creates_a_work_item_from_a_template() {
+    let Ok(template_url) = std::env::var("FAY_LIVE_TEMPLATE_URL") else {
+        println!("FAY_LIVE_TEMPLATE_URL not set; skipped");
+        return;
+    };
+    let meegle = Meegle::detect().expect("meegle CLI not found");
+    let template = meegle
+        .resolve_url(&template_url)
+        .expect("resolve")
+        .expect("template URL");
+    let created = meegle
+        .create_from_template(
+            &template,
+            "[测试] fay 照模板建单，可删除",
+            "fay 冒烟测试自动创建，验证复制模板字段。",
+            WriteMode::Execute,
+        )
+        .expect("create");
+    println!("warnings: {:?}", created.warnings);
+    let item = created.item.expect("created item");
+    println!("created {:?}", item.url);
+    let detail = meegle.item(&item.reference).expect("read back");
+    assert_eq!(detail.item.title, "[测试] fay 照模板建单，可删除");
+    println!("people: {:?}", detail.people);
+    assert!(created.warnings.is_empty(), "warnings: {:?}", created.warnings);
+    assert!(
+        !detail.people.is_empty(),
+        "roles staffed on the template are taken by the creator"
+    );
+}

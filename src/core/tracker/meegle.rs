@@ -1,6 +1,6 @@
 //! Meegle (Lark Project) through the official `meegle` CLI, which runs as the signed-in user.
 use super::{
-    ItemDetail, ItemRef, Person, Tracker, TrackerKind, WorkItem, WriteMode, WriteOutcome,
+    Created, ItemDetail, ItemRef, Person, Tracker, TrackerKind, WorkItem, WriteMode, WriteOutcome,
     command::{Runner, SystemRunner, find_executable},
 };
 use anyhow::{Context, Result, bail};
@@ -354,7 +354,302 @@ impl Tracker for Meegle {
             response: self.call(&args)?,
         })
     }
+
+    fn create_from_template(
+        &self,
+        template: &ItemRef,
+        title: &str,
+        description: &str,
+        mode: WriteMode,
+    ) -> Result<Created> {
+        if title.trim().is_empty() {
+            bail!("需求标题不能为空");
+        }
+        let found = self
+            .call(&[
+                "workitem",
+                "get",
+                "--work-item-id",
+                &template.id,
+                "--project-key",
+                &template.space,
+                "--fields",
+                "_all",
+            ])
+            .context("读取需求模板失败")?;
+        let attribute = &found["work_item_attribute"];
+        let template_id = id_text(&attribute["template"]["id"])
+            .context("需求模板缺少流程模板 ID，无法照它建单")?;
+        let type_key =
+            id_text(&attribute["work_item_type"]["key"]).context("需求模板缺少工作项类型")?;
+        let space = self.space(&template.space)?;
+        let mut warnings = Vec::new();
+        // The sprint is optional for the API; a lookup problem must not block creating the item.
+        let sprint = match self.upcoming_sprint(&space.simple_name) {
+            Ok(Some(sprint)) => Some(sprint),
+            Ok(None) => {
+                warnings.push("没找到今天及以后的迭代，规划迭代没填。".to_string());
+                None
+            }
+            Err(error) => {
+                warnings.push(format!("查询迭代失败，规划迭代没填：{error:#}"));
+                None
+            }
+        };
+        let mut fields = vec![
+            field("template", template_id),
+            field("name", title.trim().to_string()),
+            field("description", description.trim().to_string()),
+        ];
+        if let Some(sprint) = sprint {
+            fields.push(field("planning_sprint", format!("[{sprint}]")));
+        }
+        for entry in found["work_item_fields"].as_array().into_iter().flatten() {
+            let key = text(&entry["key"]);
+            let copyable = key.starts_with("field_") || key == "tags" || key == "priority";
+            if copyable && let Some(value) = option_value(&entry["value"]) {
+                fields.push(field(&key, value));
+            }
+        }
+        let mut args = vec![
+            "workitem".to_string(),
+            "create".into(),
+            "--project-key".into(),
+            space.key.clone(),
+            "--work-item-type".into(),
+            type_key.clone(),
+            "--params".into(),
+            serde_json::json!({ "fields": fields }).to_string(),
+        ];
+        if mode == WriteMode::DryRun {
+            args.push("--dry-run".into());
+        }
+        if mode == WriteMode::DryRun {
+            let response = self.call(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+            return Ok(Created {
+                item: None,
+                warnings,
+                response,
+            });
+        }
+        // From here on the server may already hold the item. A timeout or an unreadable answer is
+        // "uncertain", never "failed": telling the user it failed invites a duplicate.
+        let mut owned = args.clone();
+        owned.extend(["--format".into(), "json".into()]);
+        let out = match self.runner.run(&self.program, &owned) {
+            Ok(out) => out,
+            Err(error) if format!("{error:#}").contains("没有返回") => {
+                return Err(CreateUncertain(format!("{error:#}")).into());
+            }
+            Err(error) => return Err(missing_fields_hint(error)),
+        };
+        let response: Value = serde_json::from_str(&out)
+            .map_err(|_| CreateUncertain(out.chars().take(500).collect()))?;
+        let id = id_text(&response["work_item_id"])
+            .or_else(|| id_text(&response["data"]["work_item_id"]))
+            .ok_or_else(|| CreateUncertain(response.to_string()))?;
+        // The template names which roles must be staffed; the person creating the item takes them.
+        let roles: Vec<String> = attribute["role_members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|role| role["members"].as_array().is_some_and(|m| !m.is_empty()))
+            .filter_map(|role| id_text(&role["key"]))
+            .collect();
+        if !roles.is_empty()
+            && let Err(error) = self.assign_self(&space.key, &id, &roles)
+        {
+            warnings.push(format!("单已建好，但设置角色失败：{error:#}"));
+        }
+        // A custom type's raw key makes a URL that 404s, so no URL beats a wrong one.
+        let type_name = self.type_name(&space.key, &type_key).ok();
+        Ok(Created {
+            item: Some(WorkItem {
+                reference: ItemRef::new(TrackerKind::Meegle, space.key.clone(), id.clone()),
+                title: title.trim().to_string(),
+                space_name: non_empty(space.name.clone()),
+                url: type_name
+                    .as_ref()
+                    .map(|name| self.url(&space.simple_name, name, &id)),
+                kind: type_name.or(Some(type_key)),
+                stage: None,
+                due: None,
+            }),
+            warnings,
+            response,
+        })
+    }
 }
+
+impl Meegle {
+    /// The nearest iteration named `YYYY.MM.DD` on or after today; `None` when the space has none.
+    fn upcoming_sprint(&self, simple_name: &str) -> Result<Option<String>> {
+        let found = self
+            .call(&[
+                "workitem",
+                "query",
+                "--project-key",
+                simple_name,
+                "--mql",
+                &format!("SELECT work_item_id, name FROM {simple_name}.sprint"),
+                "--auto-paginate",
+            ])
+            .context("查询迭代失败")?;
+        let today = today_dotted();
+        let mut sprints: Vec<(String, String)> = found["data"]
+            .as_object()
+            .into_iter()
+            .flat_map(|groups| groups.values())
+            .flat_map(|rows| rows.as_array().cloned().unwrap_or_default())
+            .filter_map(|row| {
+                let fields = row["moql_field_list"].as_array()?.clone();
+                let get = |key: &str| {
+                    fields
+                        .iter()
+                        .find(|f| f["key"] == key)
+                        .map(|f| f["value"].clone())
+                };
+                let id = id_text(&get("work_item_id")?["long_value"])?;
+                let name = text(&get("name")?["string_value"]);
+                Some((name, id))
+            })
+            .filter(|(name, _)| is_dotted_date(name) && name.as_str() >= today.as_str())
+            .collect();
+        sprints.sort();
+        Ok(sprints.into_iter().next().map(|(_, id)| id))
+    }
+
+    fn assign_self(&self, project_key: &str, id: &str, roles: &[String]) -> Result<()> {
+        let me = self.call(&["user", "me"])?;
+        let user_key = id_text(&me["user_key"]).context("读不到当前登录用户")?;
+        let operations: Vec<Value> = roles
+            .iter()
+            .map(|role| serde_json::json!({ "op": "add", "role_key": role, "user_keys": [user_key] }))
+            .collect();
+        let params = serde_json::json!({ "role_operate": operations }).to_string();
+        self.call(&[
+            "workitem",
+            "update",
+            "--project-key",
+            project_key,
+            "--work-item-id",
+            id,
+            "--params",
+            &params,
+        ])?;
+        Ok(())
+    }
+}
+
+/// Meegle rejects a create when the space made a field required after the template was written.
+/// Point the user at the template instead of leaving them a JSON error dump.
+fn missing_fields_hint(error: anyhow::Error) -> anyhow::Error {
+    let text = format!("{error:#}");
+    if !text.contains("ErrFieldRequired") {
+        return error;
+    }
+    let detail = text
+        .split("message=")
+        .nth(1)
+        .and_then(|rest| rest.split(",retriable").next())
+        .map(|detail| detail.replace("{field_name}({field_key}) ", ""))
+        .unwrap_or_else(|| text.clone());
+    anyhow::anyhow!(
+        "需求模板缺少 Meegle 现在要求必填的字段，没有建单。请先在模板单上补齐后再试：{detail}"
+    )
+}
+
+fn field(key: &str, value: String) -> Value {
+    serde_json::json!({ "field_key": key, "field_value": value })
+}
+
+/// Read format → write format. Single choice `{"label","value"}` becomes the bare option id;
+/// multi choice becomes a JSON string `[{"option_id": …}]`. Anything else is not a choice.
+fn option_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) if map.contains_key("label") => {
+            map.get("value").map(text).and_then(non_empty)
+        }
+        Value::Array(items) if !items.is_empty() => {
+            let ids = items
+                .iter()
+                .map(|item| item.get("label").and(non_empty(text(&item["value"]))))
+                .collect::<Option<Vec<_>>>()?;
+            Some(
+                Value::Array(
+                    ids.into_iter()
+                        .map(|id| serde_json::json!({ "option_id": id }))
+                        .collect(),
+                )
+                .to_string(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn is_dotted_date(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'.'
+        && bytes[7] == b'.'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+/// Today in local time as `YYYY.MM.DD`. Local, not UTC: in Beijing the UTC date lags until 08:00.
+fn today_dotted() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = (secs + local_offset_secs(secs)).div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}.{month:02}.{day:02}")
+}
+
+fn local_offset_secs(at: i64) -> i64 {
+    let time = at as libc::time_t;
+    // SAFETY: localtime_r only writes into the zeroed tm we own.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff
+}
+
+/// Howard Hinnant's days-to-civil algorithm for the proleptic Gregorian calendar.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// The create request reached Meegle but its outcome is unknown (timeout, unreadable answer).
+/// The item may exist; callers must not offer a blind retry.
+#[derive(Debug)]
+pub struct CreateUncertain(pub String);
+
+impl std::fmt::Display for CreateUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "建单请求已发到 Meegle，但没能确认结果。单可能已经建好，请先去 Meegle 确认，不要直接重试。返回内容：{}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CreateUncertain {}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedUrl {
@@ -492,6 +787,267 @@ mod tests {
         );
         let error = tracker.my_todos().unwrap_err().to_string();
         assert!(error.contains("分页没有前进"), "{error}");
+    }
+
+    const TEMPLATE: &str = r#"{
+        "work_item_attribute":{"work_item_name":"需求模板","template":{"id":9001},"work_item_type":{"key":"story"},
+            "role_members":[{"key":"role_pm","name":"Product Manager","members":[{"name":"Bob"}]},{"key":"role_dev","name":"Developer"}]},
+        "work_item_fields":[
+            {"key":"priority","value":{"label":"P1","value":"1"}},
+            {"key":"tags","value":[{"label":"Iteration","value":"opt_tag"}]},
+            {"key":"field_platform","value":[{"label":"Web","value":"opt_web"}]},
+            {"key":"field_flag","value":{"label":"No","value":"opt_no"}},
+            {"key":"field_note","value":"Requirement template note"},
+            {"key":"planning_sprint","value":[{"id":9002,"name":"2026.07.27"}]},
+            {"key":"current_status_operator","value":[{"key":"1","name":"Bob"}]},
+            {"key":"start_time","value":{"iso_time":"2026-06-23T02:20:24Z"}},
+            {"key":"field_extra","value":null}
+        ]}"#;
+    const SPRINTS: &str = r#"{"data":{"1":[
+        {"moql_field_list":[{"key":"work_item_id","value":{"long_value":1}},{"key":"name","value":{"string_value":"2000.01.01"}}]},
+        {"moql_field_list":[{"key":"work_item_id","value":{"long_value":3}},{"key":"name","value":{"string_value":"2999.12.31"}}]},
+        {"moql_field_list":[{"key":"work_item_id","value":{"long_value":2}},{"key":"name","value":{"string_value":"2999.01.05"}}]},
+        {"moql_field_list":[{"key":"work_item_id","value":{"long_value":4}},{"key":"name","value":{"string_value":"Q3 冲刺"}}]}
+    ]}}"#;
+
+    fn created_fields(runner: &ScriptedRunner) -> Vec<Value> {
+        let call = runner
+            .calls()
+            .into_iter()
+            .find(|c| c[0] == "workitem" && c[1] == "create")
+            .expect("create call");
+        let params = &call[call.iter().position(|a| a == "--params").unwrap() + 1];
+        serde_json::from_str::<Value>(params).unwrap()["fields"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn field_value(fields: &[Value], key: &str) -> Option<String> {
+        fields
+            .iter()
+            .find(|f| f["field_key"] == key)
+            .map(|f| text(&f["field_value"]))
+    }
+
+    #[test]
+    fn create_from_template_copies_choices_not_text_and_takes_template_roles() {
+        let (tracker, runner) = meegle(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], TEMPLATE)
+                .on(&["project", "search"], SPACE)
+                .on(&["workitem", "query"], SPRINTS)
+                .on(&["workitem", "create"], r#"{"work_item_id":99}"#)
+                .on(&["meta-types"], TYPES)
+                .on(&["user", "me"], r#"{"user_key":"me-key"}"#)
+                .on(&["workitem", "update"], "{}"),
+        );
+        let created = tracker
+            .create_from_template(
+                &ItemRef::new(TrackerKind::Meegle, "p_demo", "1001"),
+                "  上传失败提示  ",
+                "背景：没有提示",
+                WriteMode::Execute,
+            )
+            .unwrap();
+        let item = created.item.unwrap();
+        assert_eq!(item.reference.key(), "meegle:p_demo:99");
+        assert_eq!(item.title, "上传失败提示");
+        assert_eq!(
+            item.url.as_deref(),
+            Some("https://project.larksuite.com/demo/story/detail/99")
+        );
+        assert!(created.warnings.is_empty());
+
+        let fields = created_fields(&runner);
+        assert_eq!(field_value(&fields, "template").as_deref(), Some("9001"));
+        assert_eq!(
+            field_value(&fields, "name").as_deref(),
+            Some("上传失败提示")
+        );
+        assert_eq!(
+            field_value(&fields, "description").as_deref(),
+            Some("背景：没有提示")
+        );
+        assert_eq!(field_value(&fields, "priority").as_deref(), Some("1"));
+        assert_eq!(
+            field_value(&fields, "field_flag").as_deref(),
+            Some("opt_no")
+        );
+        assert_eq!(
+            field_value(&fields, "tags").as_deref(),
+            Some(r#"[{"option_id":"opt_tag"}]"#)
+        );
+        // The nearest future iteration replaces the template's stale one.
+        assert_eq!(
+            field_value(&fields, "planning_sprint").as_deref(),
+            Some("[2]")
+        );
+        for skipped in [
+            "field_note",
+            "current_status_operator",
+            "start_time",
+            "field_extra",
+        ] {
+            assert_eq!(
+                field_value(&fields, skipped),
+                None,
+                "{skipped} must not be copied"
+            );
+        }
+
+        // Only roles the template staffs are taken by the creator.
+        let update = runner
+            .calls()
+            .into_iter()
+            .find(|c| c[1] == "update")
+            .unwrap();
+        let params = &update[update.iter().position(|a| a == "--params").unwrap() + 1];
+        assert!(params.contains("role_pm") && params.contains("me-key"));
+        assert!(!params.contains("role_dev"));
+    }
+
+    #[test]
+    fn create_from_template_dry_run_stops_before_writing_roles() {
+        let (tracker, runner) = meegle(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], TEMPLATE)
+                .on(&["project", "search"], SPACE)
+                .on(&["workitem", "query"], SPRINTS)
+                .on(&["workitem", "create", "--dry-run"], r#"{"dry_run":true}"#),
+        );
+        let created = tracker
+            .create_from_template(
+                &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
+                "t",
+                "",
+                WriteMode::DryRun,
+            )
+            .unwrap();
+        assert_eq!(created.item, None);
+        assert!(
+            runner
+                .calls()
+                .iter()
+                .all(|c| c[1] != "update" && c[0] != "user")
+        );
+    }
+
+    #[test]
+    fn role_failure_after_creation_is_a_warning_not_an_error() {
+        let (tracker, _) = meegle(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], TEMPLATE)
+                .on(&["project", "search"], SPACE)
+                .on(&["workitem", "query"], SPRINTS)
+                .on(&["workitem", "create"], r#"{"data":{"work_item_id":"7"}}"#)
+                .on(&["meta-types"], TYPES)
+                .fail(&["user", "me"], "未登录"),
+        );
+        let created = tracker
+            .create_from_template(
+                &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
+                "t",
+                "",
+                WriteMode::Execute,
+            )
+            .unwrap();
+        assert_eq!(created.item.unwrap().reference.id, "7");
+        assert_eq!(created.warnings.len(), 1);
+        assert!(created.warnings[0].contains("未登录"));
+    }
+
+    #[test]
+    fn a_template_missing_required_fields_explains_what_to_fix() {
+        let (tracker, _) = meegle(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], TEMPLATE)
+                .on(&["project", "search"], SPACE)
+                .on(&["workitem", "query"], SPRINTS)
+                .fail(
+                    &["workitem", "create"],
+                    r#"{"error":{"message":"error=ErrFieldRequired,message={field_name}({field_key}) 必填,是否对外发布(field_release) 必填,retriable=false"}}"#,
+                ),
+        );
+        let error = tracker
+            .create_from_template(
+                &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
+                "t",
+                "",
+                WriteMode::Execute,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("请先在模板单上补齐"), "{error}");
+        assert!(
+            error.contains("是否对外发布(field_release) 必填"),
+            "{error}"
+        );
+        assert!(!error.contains("retriable"), "{error}");
+    }
+
+    fn create_with(runner: ScriptedRunner) -> Result<Created> {
+        let (tracker, _) = meegle(runner);
+        tracker.create_from_template(
+            &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
+            "t",
+            "",
+            WriteMode::Execute,
+        )
+    }
+
+    #[test]
+    fn an_unreadable_create_answer_is_uncertain_not_failed() {
+        for answer in ["not json", r#"{"data":{"work_item":{"id":7}}}"#] {
+            let error = create_with(
+                ScriptedRunner::default()
+                    .on(&["workitem", "get"], TEMPLATE)
+                    .on(&["project", "search"], SPACE)
+                    .on(&["workitem", "query"], SPRINTS)
+                    .on(&["workitem", "create"], answer),
+            )
+            .unwrap_err();
+            assert!(
+                error.downcast_ref::<CreateUncertain>().is_some(),
+                "{answer}: {error}"
+            );
+            assert!(error.to_string().contains("不要直接重试"));
+        }
+        let error = create_with(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], TEMPLATE)
+                .on(&["project", "search"], SPACE)
+                .on(&["workitem", "query"], SPRINTS)
+                .fail(&["workitem", "create"], "meegle 超过 60 秒没有返回"),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<CreateUncertain>().is_some(), "{error}");
+    }
+
+    #[test]
+    fn a_failed_sprint_lookup_still_creates_with_a_warning() {
+        let created = create_with(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], TEMPLATE)
+                .on(&["project", "search"], SPACE)
+                .fail(&["workitem", "query"], "no sprint type")
+                .on(&["workitem", "create"], r#"{"work_item_id":5}"#)
+                .on(&["meta-types"], TYPES)
+                .on(&["user", "me"], r#"{"user_key":"k"}"#)
+                .on(&["workitem", "update"], "{}"),
+        )
+        .unwrap();
+        assert_eq!(created.item.unwrap().reference.id, "5");
+        assert_eq!(created.warnings.len(), 1);
+        assert!(created.warnings[0].contains("规划迭代没填"));
+    }
+
+    #[test]
+    fn civil_dates_match_known_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_748), (2026, 10, 22));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert!(is_dotted_date(&today_dotted()));
     }
 
     #[test]

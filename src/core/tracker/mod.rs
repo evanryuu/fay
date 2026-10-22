@@ -134,6 +134,17 @@ pub struct WriteOutcome {
     pub response: Value,
 }
 
+/// Result of creating a work item. The item exists once `item` is Some, even if `warnings`
+/// reports follow-up steps (such as role assignment) that failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Created {
+    /// None for a dry run.
+    pub item: Option<WorkItem>,
+    pub warnings: Vec<String>,
+    /// The tracker's create response, or the rendered request for a dry run.
+    pub response: Value,
+}
+
 pub trait Tracker: Send + Sync {
     fn kind(&self) -> TrackerKind;
     /// Open work assigned to the signed-in user, across all spaces.
@@ -143,6 +154,15 @@ pub trait Tracker: Send + Sync {
     fn resolve_url(&self, url: &str) -> Result<Option<ItemRef>>;
     fn comment(&self, reference: &ItemRef, markdown: &str, mode: WriteMode)
     -> Result<WriteOutcome>;
+    /// Creates an item in the template's space by copying the template's choice fields (options,
+    /// tags, priority) and replacing title and description. Free-text fields are not copied.
+    fn create_from_template(
+        &self,
+        template: &ItemRef,
+        title: &str,
+        description: &str,
+        mode: WriteMode,
+    ) -> Result<Created>;
 }
 
 #[cfg(test)]
