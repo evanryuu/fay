@@ -17,6 +17,7 @@ use std::{
     fs::OpenOptions,
     io::{BufRead, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 /// Shown to the agent by the MCP client; the single place that describes the requirement workflow.
@@ -34,7 +35,10 @@ pub struct Server {
     store: Store,
     task_id: String,
     event_file: Option<PathBuf>,
-    trackers: Trackers,
+    /// The site the trackers were built for, and the trackers. Only rebuilt when `follow_settings`.
+    trackers: Mutex<(Option<String>, Trackers)>,
+    /// The user may set or change the site while the agent session is already running.
+    follow_settings: bool,
     slack: Option<Slack>,
 }
 
@@ -50,9 +54,22 @@ impl Server {
             store,
             task_id,
             event_file,
-            trackers,
+            trackers: Mutex::new((None, trackers)),
+            follow_settings: false,
             slack,
         }
+    }
+
+    /// Current trackers; rereads the saved site on every call so a site set mid-session takes effect.
+    fn trackers(&self) -> Trackers {
+        let mut current = self.trackers.lock().unwrap();
+        if self.follow_settings {
+            let site = self.store.tracker_site(TrackerKind::Meegle).ok().flatten();
+            if current.0 != site {
+                *current = (site, Trackers::detect(&self.store));
+            }
+        }
+        current.1.clone()
     }
 
     /// Serves until stdin closes. Notifications (messages without an id) get no reply.
@@ -182,7 +199,7 @@ impl Server {
     }
 
     fn todos(&self) -> Result<String> {
-        let todos = self.trackers.todos();
+        let todos = self.trackers().todos();
         let mut text = todos
             .items
             .iter()
@@ -255,7 +272,11 @@ impl Server {
     }
 
     fn resolve(&self, url: &str) -> Result<crate::tracker::ItemRef> {
-        let detected = self.trackers.detect_refs(url);
+        let trackers = self.trackers();
+        if trackers.is_empty() {
+            bail!(not_set_up("项目管理工具"));
+        }
+        let detected = trackers.detect_refs(url);
         if let Some((_, error)) = detected.failures.into_iter().next() {
             return Err(error);
         }
@@ -266,10 +287,11 @@ impl Server {
             .ok_or_else(|| anyhow!("没有识别出工作项链接：{url}"))
     }
 
-    fn tracker(&self, kind: TrackerKind) -> Result<&std::sync::Arc<dyn crate::tracker::Tracker>> {
-        self.trackers
+    fn tracker(&self, kind: TrackerKind) -> Result<std::sync::Arc<dyn crate::tracker::Tracker>> {
+        self.trackers()
             .get(kind)
-            .with_context(|| format!("这台电脑没有可用的 {}", kind.label()))
+            .cloned()
+            .with_context(|| not_set_up(kind.label()))
     }
 
     /// The fay window refreshes its link bar when it sees this line in the run's event file.
@@ -284,15 +306,22 @@ impl Server {
 
 /// Entry point for `fay --mcp <data root> <task id>`.
 pub fn serve(data_root: &Path, task_id: String) -> Result<()> {
-    let server = Server::new(
+    let mut server = Server::new(
         Store::open(data_root)?,
         task_id,
         std::env::var_os("FAY_EVENT_FILE").map(PathBuf::from),
-        Trackers::detect(),
+        Trackers::default(),
         Slack::detect(),
     );
+    server.follow_settings = true;
     let stdin = std::io::stdin();
     server.run(stdin.lock(), std::io::stdout())
+}
+
+fn not_set_up(tracker: &str) -> String {
+    format!(
+        "还没有可用的 {tracker}。请用户在 fay 的「待办」页填写团队的 {tracker} 地址，并安装、登录对应的命令行工具。"
+    )
 }
 
 /// The agent may wrap the link in text like `<…>` or 「模板：…」; the UI dialog only accepts a bare link.

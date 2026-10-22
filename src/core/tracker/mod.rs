@@ -190,7 +190,7 @@ mod tests {
                 kind: None,
                 stage: None,
                 due: None,
-                url: Some("https://project.larksuite.com/demo/story/detail/1".into()),
+                url: Some("https://meegle.example.com/demo/story/detail/1".into()),
             },
             description: "## 背景\n没有提示".into(),
             people: vec![Person {
@@ -201,7 +201,7 @@ mod tests {
         };
         let brief = detail.brief();
         assert!(brief.starts_with("# 上传失败提示\n"));
-        assert!(brief.contains("Meegle：https://project.larksuite.com/demo/story/detail/1"));
+        assert!(brief.contains("Meegle：https://meegle.example.com/demo/story/detail/1"));
         assert!(brief.contains("- Product Manager：Alice"));
         assert!(brief.ends_with("没有提示\n"));
     }

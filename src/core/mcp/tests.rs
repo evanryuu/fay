@@ -17,9 +17,7 @@ fn work_item(id: &str, title: &str) -> WorkItem {
         kind: Some("story".into()),
         stage: None,
         due: None,
-        url: Some(format!(
-            "https://project.larksuite.com/demo/story/detail/{id}"
-        )),
+        url: Some(format!("https://meegle.example.com/demo/story/detail/{id}")),
     }
 }
 
@@ -163,7 +161,7 @@ fn creating_without_a_template_asks_for_one_then_remembers_it() {
     assert!(error && text.contains("template_url"), "{text}");
     assert!(h.meegle.created.lock().unwrap().is_empty());
 
-    let template = "https://project.larksuite.com/demo/story/detail/1001";
+    let template = "https://meegle.example.com/demo/story/detail/1001";
     let (text, error) = call(
         &h.server,
         "fay_create_requirement",
@@ -206,7 +204,7 @@ fn linking_reads_the_item_and_shows_up_in_the_conversation() {
     let (text, error) = call(
         &h.server,
         "fay_link_work_item",
-        json!({"url":"https://project.larksuite.com/demo/story/detail/7"}),
+        json!({"url":"https://meegle.example.com/demo/story/detail/7"}),
     );
     assert!(!error && text.contains("已有需求"), "{text}");
     let (text, _) = call(&h.server, "fay_conversation", json!({}));

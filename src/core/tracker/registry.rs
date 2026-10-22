@@ -1,5 +1,6 @@
 //! All configured trackers as one source of todos and links.
 use super::{ItemRef, Tracker, TrackerKind, WorkItem, link, meegle::Meegle};
+use crate::storage::store::Store;
 use anyhow::Error;
 use std::sync::Arc;
 
@@ -19,10 +20,15 @@ impl Trackers {
         Self { trackers }
     }
 
-    /// Trackers whose CLI is installed on this machine.
-    pub fn detect() -> Self {
+    /// Trackers the user has set a site for and whose CLI is installed on this machine.
+    pub fn detect(store: &Store) -> Self {
         let mut trackers: Vec<Arc<dyn Tracker>> = Vec::new();
-        if let Some(meegle) = Meegle::detect() {
+        if let Some(meegle) = store
+            .tracker_site(TrackerKind::Meegle)
+            .ok()
+            .flatten()
+            .and_then(|site| Meegle::detect(&site))
+        {
             trackers.push(Arc::new(meegle));
         }
         Self::new(trackers)
@@ -157,9 +163,9 @@ mod tests {
     fn detect_refs_dedupes_and_ignores_unknown_urls() {
         let trackers = Trackers::new(vec![Arc::new(Fake { todos: Ok(vec![]) })]);
         let detected = trackers.detect_refs(
-            "见 https://project.larksuite.com/secret/story/detail/1 和 \
-             https://project.larksuite.com/demo/story/detail/7 和 \
-             https://example.com 以及 https://project.larksuite.com/demo/story/detail/7?x=1",
+            "见 https://meegle.example.com/secret/story/detail/1 和 \
+             https://meegle.example.com/demo/story/detail/7 和 \
+             https://example.com 以及 https://meegle.example.com/demo/story/detail/7?x=1",
         );
         assert_eq!(
             detected.refs,

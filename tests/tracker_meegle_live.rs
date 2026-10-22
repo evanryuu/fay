@@ -1,11 +1,16 @@
 //! Smoke test against the real, signed-in `meegle` CLI. Read-only, except a comment dry run.
-//! Run with `cargo test --no-default-features --test tracker_meegle_live -- --ignored --nocapture`.
+//! Set FAY_LIVE_MEEGLE_SITE to your team's Meegle address, then run `cargo test --no-default-features --test tracker_meegle_live -- --ignored --nocapture`.
 use fay::tracker::{Tracker, WriteMode, meegle::Meegle, registry::Trackers};
+
+fn live_meegle() -> Meegle {
+    let site = std::env::var("FAY_LIVE_MEEGLE_SITE").expect("FAY_LIVE_MEEGLE_SITE not set");
+    Meegle::detect(&site).expect("meegle CLI not found")
+}
 
 #[test]
 #[ignore = "needs a signed-in meegle CLI and network access"]
 fn reads_todos_and_details_from_real_meegle() {
-    let meegle = Meegle::detect().expect("meegle CLI not found");
+    let meegle = live_meegle();
     let todos = meegle.my_todos().expect("todos");
     println!("{} todos", todos.len());
     assert!(
@@ -54,7 +59,7 @@ fn creates_a_work_item_from_a_template() {
         println!("FAY_LIVE_TEMPLATE_URL not set; skipped");
         return;
     };
-    let meegle = Meegle::detect().expect("meegle CLI not found");
+    let meegle = live_meegle();
     let template = meegle
         .resolve_url(&template_url)
         .expect("resolve")
@@ -73,7 +78,11 @@ fn creates_a_work_item_from_a_template() {
     let detail = meegle.item(&item.reference).expect("read back");
     assert_eq!(detail.item.title, "[测试] fay 照模板建单，可删除");
     println!("people: {:?}", detail.people);
-    assert!(created.warnings.is_empty(), "warnings: {:?}", created.warnings);
+    assert!(
+        created.warnings.is_empty(),
+        "warnings: {:?}",
+        created.warnings
+    );
     assert!(
         !detail.people.is_empty(),
         "roles staffed on the template are taken by the creator"

@@ -9,7 +9,8 @@ pub(super) fn create_tables(connection: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS work_item_links (task_id TEXT NOT NULL, item TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task_id,item));
          CREATE INDEX IF NOT EXISTS work_item_links_item ON work_item_links(item);
          CREATE TABLE IF NOT EXISTS todo_snapshots (tracker TEXT PRIMARY KEY, body TEXT NOT NULL, fetched_ms INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS tracker_templates (tracker TEXT PRIMARY KEY, url TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS tracker_templates (tracker TEXT PRIMARY KEY, url TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS tracker_sites (tracker TEXT PRIMARY KEY, url TEXT NOT NULL);",
     )?;
     Ok(())
 }
@@ -48,6 +49,53 @@ impl Store {
             "INSERT INTO tracker_templates(tracker,url) VALUES(?1,?2) ON CONFLICT(tracker) DO UPDATE SET url=excluded.url",
             params![tracker.key(), url],
         )?;
+        Ok(())
+    }
+
+    /// The team's own site for a tracker, e.g. `https://project.example.com`. None until the user sets it.
+    pub fn tracker_site(&self, tracker: TrackerKind) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT url FROM tracker_sites WHERE tracker=?1",
+                [tracker.key()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// `None` removes the site. A different site also drops that tracker's cached todos and template,
+    /// which belong to the old team.
+    pub fn set_tracker_site(&self, tracker: TrackerKind, url: Option<&str>) -> Result<()> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        let old: Option<String> = transaction
+            .query_row(
+                "SELECT url FROM tracker_sites WHERE tracker=?1",
+                [tracker.key()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if old.as_deref() != url {
+            transaction.execute(
+                "DELETE FROM todo_snapshots WHERE tracker=?1",
+                [tracker.key()],
+            )?;
+            transaction.execute(
+                "DELETE FROM tracker_templates WHERE tracker=?1",
+                [tracker.key()],
+            )?;
+        }
+        match url {
+            Some(url) => transaction.execute(
+                "INSERT INTO tracker_sites(tracker,url) VALUES(?1,?2) ON CONFLICT(tracker) DO UPDATE SET url=excluded.url",
+                params![tracker.key(), url],
+            )?,
+            None => transaction.execute("DELETE FROM tracker_sites WHERE tracker=?1", [tracker.key()])?,
+        };
+        transaction.commit()?;
         Ok(())
     }
 
@@ -165,9 +213,7 @@ mod tests {
             kind: Some("story".into()),
             stage: None,
             due: None,
-            url: Some(format!(
-                "https://project.larksuite.com/demo/story/detail/{id}"
-            )),
+            url: Some(format!("https://meegle.example.com/demo/story/detail/{id}")),
         }
     }
 
@@ -245,6 +291,42 @@ mod tests {
                 .as_deref(),
             Some("https://a/2")
         );
+    }
+
+    #[test]
+    fn the_tracker_site_is_unset_until_the_user_saves_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.tracker_site(TrackerKind::Meegle).unwrap(), None);
+        let site = Some("https://meegle.example.com");
+        store.set_tracker_site(TrackerKind::Meegle, site).unwrap();
+        assert_eq!(
+            store.tracker_site(TrackerKind::Meegle).unwrap().as_deref(),
+            site
+        );
+        store
+            .save_todo_snapshot(TrackerKind::Meegle, &[item("1")], 10)
+            .unwrap();
+        store
+            .set_tracker_template(
+                TrackerKind::Meegle,
+                "https://meegle.example.com/demo/story/detail/1",
+            )
+            .unwrap();
+
+        // Saving the same site again keeps the old team's data.
+        store.set_tracker_site(TrackerKind::Meegle, site).unwrap();
+        assert!(store.todo_snapshot(TrackerKind::Meegle).unwrap().is_some());
+
+        // A different team's site drops the cached todos and template that came from the old one.
+        store
+            .set_tracker_site(TrackerKind::Meegle, Some("https://other.example.com"))
+            .unwrap();
+        assert_eq!(store.todo_snapshot(TrackerKind::Meegle).unwrap(), None);
+        assert_eq!(store.tracker_template(TrackerKind::Meegle).unwrap(), None);
+
+        store.set_tracker_site(TrackerKind::Meegle, None).unwrap();
+        assert_eq!(store.tracker_site(TrackerKind::Meegle).unwrap(), None);
     }
 
     #[test]
