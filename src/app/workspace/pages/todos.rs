@@ -30,12 +30,21 @@ pub(crate) struct TodoState {
     pub(crate) pending: Option<WorkItem>,
     /// 用户在表单里取消关联的那一条：预填的需求里带着它的链接，识别链接时要跳过它
     pub(crate) declined: Option<ItemRef>,
+    /// 新会话表单里勾了「同时建需求单」；每建一次会话就复位，免得之后的会话都去建单
+    pub(crate) create_requirement: bool,
 }
 
 /// 提交新会话那一刻确定的关联意图，之后表单怎么变都不影响这一次
 pub(crate) struct LinkIntent {
     pending: Option<WorkItem>,
     declined: Option<ItemRef>,
+}
+
+impl LinkIntent {
+    /// 从待办开始的会话已经关联了那条需求，不需要再建单
+    pub(crate) fn started_from_todo(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 impl Workspace {
