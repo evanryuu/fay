@@ -831,6 +831,9 @@ impl Workspace {
         let archived = view.task.is_archived();
         let pending = view.task.needs_attention();
         let can_complete = !view.task.is_external();
+        // 归档页和外部会话页不显示关联栏，关联了也看不到，所以不提供
+        let linkable = !archived && can_complete;
+        let creating_item = self.todo.creating_item.is_some();
         let busy = view.archiving || self.tasks.iter().any(|v| v.archiving);
         let worktree = view.task.worktree().to_path_buf();
         let workspace = cx.entity().downgrade();
@@ -862,6 +865,21 @@ impl Workspace {
                     } else {
                         |this, id, _, cx| this.set_pending(id, true, cx)
                     })),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("在 Meegle 建需求单…")
+                        .disabled(!linkable || creating_item)
+                        .on_click(act(|this, id, window, cx| {
+                            this.request_create_work_item(id, window, cx)
+                        })),
+                )
+                .item(
+                    PopupMenuItem::new("关联 Meegle 工作项…")
+                        .disabled(!linkable)
+                        .on_click(act(|this, id, window, cx| {
+                            this.request_link_work_item(id, window, cx)
+                        })),
                 )
                 .separator()
                 .item(

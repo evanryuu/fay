@@ -86,7 +86,7 @@ pub struct DetectedRefs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::{ItemDetail, WriteMode, WriteOutcome, meegle::parse_url};
+    use crate::tracker::{Created, ItemDetail, WriteMode, WriteOutcome, meegle::parse_url};
     use anyhow::{Result, anyhow, bail};
 
     struct Fake {
@@ -112,6 +112,15 @@ mod tests {
             }
         }
         fn comment(&self, _: &ItemRef, _: &str, _: WriteMode) -> Result<WriteOutcome> {
+            bail!("unused")
+        }
+        fn create_from_template(
+            &self,
+            _: &ItemRef,
+            _: &str,
+            _: &str,
+            _: WriteMode,
+        ) -> Result<Created> {
             bail!("unused")
         }
     }

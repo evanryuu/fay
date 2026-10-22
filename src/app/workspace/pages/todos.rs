@@ -12,8 +12,12 @@ pub(crate) struct TodoState {
     fetched_ms: Option<i64>,
     refreshing: bool,
     error: Option<String>,
-    /// 工作项 key → 已关联的会话数
-    links: BTreeMap<String, usize>,
+    /// 会话和工作项的关联，待办页和会话页共用
+    pub(crate) index: LinkIndex,
+    /// 每次重新读取关联加一，晚回来的旧结果直接丢弃
+    pub(crate) index_generation: u64,
+    /// 正在为哪个会话建单；建单要调好几次命令，期间不允许再点一次
+    pub(crate) creating_item: Option<String>,
     /// 正在读详情、准备开始会话的那一条
     starting: Option<String>,
     /// 「开始会话」读详情失败的原因，和刷新失败分开显示，互不覆盖
@@ -63,17 +67,17 @@ impl Workspace {
                         );
                     }
                 }
-                (items, fetched, link_counts(&store))
+                (items, fetched)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                let (items, fetched, links) = cached;
+                let (items, fetched) = cached;
                 // 刷新先回来就不用旧缓存覆盖
                 if this.todo.fetched_ms.is_none() && fetched.is_some() {
                     this.todo.items = items;
                     this.todo.fetched_ms = fetched;
                 }
-                this.todo.links = links;
+                this.reload_link_index(cx);
                 cx.notify();
             });
         })
@@ -102,13 +106,13 @@ impl Workspace {
                         .collect();
                     let _ = store.save_todo_snapshot(kind, &items, now);
                 }
-                (todos, now, link_counts(&store))
+                (todos, now)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                let (todos, now, links) = result;
+                let (todos, now) = result;
                 this.todo.refreshing = false;
-                this.todo.links = links;
+                this.reload_link_index(cx);
                 this.todo.error = (!todos.failures.is_empty()).then(|| {
                     todos
                         .failures
@@ -206,7 +210,7 @@ impl Workspace {
         let trackers = self.trackers.clone();
         let store = self.store.clone();
         cx.spawn(async move |this, cx| {
-            let links = smol::unblock(move || {
+            smol::unblock(move || {
                 if let Some(item) = &pending {
                     let _ = store.link_work_item(&Link::new(&task_id, item, LinkSource::Todo));
                 }
@@ -223,11 +227,10 @@ impl Workspace {
                         .unwrap_or_else(|| untitled(reference));
                     let _ = store.link_work_item(&Link::new(&task_id, &item, LinkSource::Url));
                 }
-                link_counts(&store)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.todo.links = links;
+                this.reload_link_index(cx);
                 cx.notify();
             });
         })
@@ -399,7 +402,7 @@ impl Workspace {
 
     fn todo_row(&self, item: &WorkItem, cx: &mut Context<Self>) -> AnyElement {
         let key = item.reference.key();
-        let linked = self.todo.links.get(&key).copied().unwrap_or(0);
+        let linked = self.todo.index.counts.get(&key).copied().unwrap_or(0);
         let starting = self.todo.starting.as_deref() == Some(key.as_str());
         let busy = self.todo.starting.is_some() || self.creating;
         let meta = [
@@ -508,14 +511,26 @@ impl Workspace {
     }
 }
 
-fn link_counts(store: &Store) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
+/// 关联按两个方向建好索引：待办页按工作项数会话，会话页按会话列出工作项
+#[derive(Default)]
+pub(crate) struct LinkIndex {
+    pub(crate) counts: BTreeMap<String, usize>,
+    pub(crate) by_task: BTreeMap<String, Vec<Link>>,
+}
+
+pub(crate) fn link_index(store: &Store) -> LinkIndex {
+    let mut index = LinkIndex::default();
     if let Ok(links) = store.all_links() {
         for link in links.links {
-            *counts.entry(link.item.key()).or_insert(0) += 1;
+            *index.counts.entry(link.item.key()).or_insert(0) += 1;
+            index
+                .by_task
+                .entry(link.task_id.clone())
+                .or_default()
+                .push(link);
         }
     }
-    counts
+    index
 }
 
 /// 任务描述里贴的链接不一定在待办列表里，先用单号当标题，看板以后再补全
