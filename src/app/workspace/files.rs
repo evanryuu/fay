@@ -39,10 +39,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ix) = self
-            .index()
-            .filter(|_| !self.show_form && !self.searching && !self.inbox)
-        else {
+        let Some(ix) = self.index().filter(|_| !self.covering_page()) else {
             cx.propagate();
             return;
         };

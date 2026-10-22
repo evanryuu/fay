@@ -66,6 +66,8 @@ impl Workspace {
         }
         self.creating = true;
         self.error = None;
+        let link_prompt = prompt.clone();
+        let link_intent = self.take_link_intent();
         let mut task = AgentTask::new(title, prompt, repository.clone(), self.agent, executable);
         cx.spawn_in(window, async move |this, cx| {
             let result = smol::unblock(move || -> anyhow::Result<AgentTask> {
@@ -81,6 +83,7 @@ impl Workspace {
                 match result {
                     Ok(task) => {
                         let id = task.id().to_owned();
+                        this.link_new_conversation(id.clone(), link_prompt, link_intent, cx);
                         this.add_view(task, window, cx);
                         this.select(id, window, cx);
                         this.show_form = false;

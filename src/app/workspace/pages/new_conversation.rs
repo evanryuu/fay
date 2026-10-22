@@ -26,6 +26,7 @@ impl Workspace {
                         .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("新会话"))
                         .child(div().text_sm().text_color(cx.theme().muted_foreground)
                             .child("写下任务，Agent 会在独立 worktree 中开始工作。")))
+                    .children(self.pending_todo_notice(cx))
                     .child(h_flex().gap_3()
                         .child(Icon::new(IconName::FolderClosed).size_4().text_color(cx.theme().muted_foreground))
                         .child(div().flex_1().min_w_0().truncate()

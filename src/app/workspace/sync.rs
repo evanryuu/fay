@@ -139,11 +139,7 @@ impl Workspace {
             if phase_changed || event.status == Status::Running {
                 self.tasks[ix].task.record_activity(event.at_ms);
             }
-            if self.selected.as_deref() == Some(self.tasks[ix].task.id())
-                && !self.show_form
-                && !self.searching
-                && !self.inbox
-            {
+            if self.selected.as_deref() == Some(self.tasks[ix].task.id()) && !self.covering_page() {
                 let task = &self.tasks[ix].task;
                 self.tabs
                     .open(task, self.tasks.iter().map(|view| &view.task));
@@ -161,11 +157,7 @@ impl Workspace {
             } else if phase_changed && event.status == Status::Waiting {
                 self.send_completion_notice(Ticket::waiting(&self.tasks[ix].task), cx);
             }
-            if self.selected.as_deref() == Some(self.tasks[ix].task.id())
-                && !self.show_form
-                && !self.searching
-                && !self.inbox
-            {
+            if self.selected.as_deref() == Some(self.tasks[ix].task.id()) && !self.covering_page() {
                 self.load_archive(ix, window, cx);
             }
         }
@@ -464,9 +456,7 @@ impl Workspace {
                             tasks.iter().enumerate().map(|(i, t)| (t.id(), i)).collect();
                         this.tasks
                             .sort_by_key(|v| order.get(v.task.id()).copied().unwrap_or(usize::MAX));
-                        if !this.show_form
-                            && !this.searching
-                            && !this.inbox
+                        if !this.covering_page()
                             && let Some(task) = this.index().map(|ix| this.tasks[ix].task.clone())
                         {
                             this.tabs
