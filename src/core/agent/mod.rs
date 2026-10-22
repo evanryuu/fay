@@ -24,6 +24,8 @@ pub enum Event {
     History(Box<Task>),
     Failed(String),
     Exited(bool),
+    /// fay MCP 改了这个会话关联的工作项
+    LinksChanged,
 }
 #[derive(Clone, Debug)]
 pub struct Envelope {
@@ -134,6 +136,18 @@ pub fn launch(
             )?;
             command.arg("--settings");
             command.arg(settings);
+            // 不加 --strict-mcp-config：用户自己配的 MCP 照常加载，这里只是多一个 fay
+            let mcp = run_root.join("claude-mcp.json");
+            fs::write(
+                &mcp,
+                serde_json::to_vec_pretty(&json!({"mcpServers":{"fay":{
+                    "command": helper,
+                    "args": ["--mcp", data_root, task.id()],
+                    "env": {"FAY_EVENT_FILE": event_file},
+                }}}))?,
+            )?;
+            command.arg("--mcp-config");
+            command.arg(mcp);
             if let Some(session) = task.session() {
                 command.args(["--resume", session]);
             } else {
@@ -244,6 +258,7 @@ export default function (pi: any) {
                                 Some("running" | "prompt") => send(Event::Running),
                                 Some("waiting") => send(Event::Waiting),
                                 Some("completed") => send(Event::Completed),
+                                Some("links") => send(Event::LinksChanged),
                                 Some("failed") => {
                                     send(Event::Failed("CLI 报告本轮失败，请查看终端".into()))
                                 }

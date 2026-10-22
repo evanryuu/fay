@@ -49,6 +49,10 @@ fn main() -> anyhow::Result<()> {
         }
         return fay::agent::record_notification(std::path::Path::new(&args[2]), &args[3], &payload);
     }
+    if args.get(1).is_some_and(|arg| arg == "--mcp") {
+        anyhow::ensure!(args.len() >= 4, "用法：fay --mcp <数据目录> <会话 ID>");
+        return fay::mcp::serve(std::path::Path::new(&args[2]), args[3].clone());
+    }
     let data_root = std::env::var_os("FAY_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| {

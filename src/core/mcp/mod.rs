@@ -1,0 +1,375 @@
+//! fay's MCP server: lets the agent inside a fay conversation read tracker items and Slack threads,
+//! create requirements and link them to that conversation. Spoken over stdio, one JSON message per line.
+pub mod slack;
+
+use crate::{
+    storage::store::Store,
+    tracker::{
+        TrackerKind, WriteMode,
+        link::{Link, LinkSource},
+        registry::Trackers,
+    },
+};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use slack::Slack;
+use std::{
+    fs::OpenOptions,
+    io::{BufRead, Write},
+    path::{Path, PathBuf},
+};
+
+/// Shown to the agent by the MCP client; the single place that describes the requirement workflow.
+const INSTRUCTIONS: &str = "你运行在 fay 的一个会话里。fay 的工具把这个会话和项目管理工具（目前是 Meegle）连起来，建单、关联都会挂到当前会话上。
+- 用户贴 Slack 讨论链接、要建需求时：先用 fay_read_slack_thread 读完整讨论；整理出标题（30 字以内）和描述（## 背景、## 目标、## 验收标准、## 影响范围，只用讨论里的信息，不知道的写「待确认」，不编造数字和日期）；把草稿给用户看，用户确认后再调用 fay_create_requirement。建好后把链接告诉用户。
+- 用户贴 Meegle 工作项链接、要开始做时：用 fay_work_item 读完整需求，再用 fay_link_work_item 把它关联到当前会话。
+- 建单、关联、写评论都是团队可见的写操作，没有用户明确同意不要调用。
+- 需求模板第一次使用时要用户提供模板单链接（template_url），之后 fay 会记住。
+- fay_create_requirement 被中断、超时或报「结果不确定」时，先用 fay_conversation 看单是不是已经建好，不要直接重试，否则会建出两张单。";
+
+/// Newest first; an unknown client version gets the newest.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+pub struct Server {
+    store: Store,
+    task_id: String,
+    event_file: Option<PathBuf>,
+    trackers: Trackers,
+    slack: Option<Slack>,
+}
+
+impl Server {
+    pub fn new(
+        store: Store,
+        task_id: String,
+        event_file: Option<PathBuf>,
+        trackers: Trackers,
+        slack: Option<Slack>,
+    ) -> Self {
+        Self {
+            store,
+            task_id,
+            event_file,
+            trackers,
+            slack,
+        }
+    }
+
+    /// Serves until stdin closes. Notifications (messages without an id) get no reply.
+    pub fn run(&self, reader: impl BufRead, mut writer: impl Write) -> Result<()> {
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                write_line(
+                    &mut writer,
+                    &error_reply(Value::Null, -32700, "无法解析的 JSON"),
+                )?;
+                continue;
+            };
+            let Some(id) = message.get("id").cloned() else {
+                continue;
+            };
+            let method = message["method"].as_str().unwrap_or_default();
+            let reply = match self.handle(method, &message["params"]) {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Err((code, text)) => error_reply(id, code, &text),
+            };
+            write_line(&mut writer, &reply)?;
+        }
+        Ok(())
+    }
+
+    fn handle(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": params["protocolVersion"]
+                    .as_str()
+                    .filter(|v| PROTOCOL_VERSIONS.contains(v))
+                    .unwrap_or(PROTOCOL_VERSIONS[0]),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "fay", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": INSTRUCTIONS,
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let arguments = &params["arguments"];
+                // Tool failures are results the agent can read and relay, not protocol errors.
+                Ok(match self.call(name, arguments) {
+                    Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
+                    Err(error) => json!({
+                        "content": [{ "type": "text", "text": format!("{error:#}") }],
+                        "isError": true,
+                    }),
+                })
+            }
+            _ => Err((-32601, format!("不支持的方法：{method}"))),
+        }
+    }
+
+    fn call(&self, name: &str, arguments: &Value) -> Result<String> {
+        let arg = |key: &str| -> Result<String> {
+            arguments[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .with_context(|| format!("缺少参数 {key}"))
+        };
+        match name {
+            "fay_conversation" => self.conversation(),
+            "fay_read_slack_thread" => self
+                .slack
+                .as_ref()
+                .context(
+                    "这台电脑没有安装 slackctl，读不了 Slack。可以让用户把讨论内容直接粘贴进来。",
+                )?
+                .read_thread(&arg("url")?),
+            "fay_work_item" => {
+                let reference = self.resolve(&arg("url")?)?;
+                Ok(self.tracker(reference.tracker)?.item(&reference)?.brief())
+            }
+            "fay_todos" => self.todos(),
+            "fay_link_work_item" => {
+                let reference = self.resolve(&arg("url")?)?;
+                let item = self.tracker(reference.tracker)?.item(&reference)?.item;
+                self.store
+                    .link_work_item(&Link::new(&self.task_id, &item, LinkSource::Manual))?;
+                self.notify_links_changed();
+                Ok(format!("已关联到当前会话：{}", item.title))
+            }
+            "fay_create_requirement" => self.create_requirement(
+                &arg("title")?,
+                arguments["description"].as_str().unwrap_or_default(),
+                arguments["template_url"].as_str(),
+            ),
+            "fay_comment_work_item" => {
+                let reference = self.resolve(&arg("url")?)?;
+                let markdown = arg("markdown")?;
+                self.tracker(reference.tracker)?
+                    .comment(&reference, &markdown, WriteMode::Execute)
+                    .context("评论可能已经发出，先在 Meegle 上看一眼再决定要不要重发")?;
+                Ok("评论已发出。".into())
+            }
+            _ => bail!("没有这个工具：{name}"),
+        }
+    }
+
+    fn conversation(&self) -> Result<String> {
+        let links = self.store.links_for_task(&self.task_id)?;
+        let mut text = format!("当前会话 ID：{}\n", self.task_id);
+        if links.links.is_empty() {
+            text.push_str("还没有关联任何工作项。");
+        } else {
+            text.push_str("已关联的工作项：\n");
+            for link in &links.links {
+                text.push_str(&format!(
+                    "- {}：{}{}\n",
+                    link.item.tracker.label(),
+                    link.title,
+                    link.url
+                        .as_deref()
+                        .map(|u| format!(" {u}"))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+        Ok(text)
+    }
+
+    fn todos(&self) -> Result<String> {
+        let todos = self.trackers.todos();
+        let mut text = todos
+            .items
+            .iter()
+            .map(|item| {
+                format!(
+                    "- {}{}{}",
+                    item.title,
+                    item.stage
+                        .as_deref()
+                        .map(|s| format!("（{s}）"))
+                        .unwrap_or_default(),
+                    item.url
+                        .as_deref()
+                        .map(|u| format!(" {u}"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (kind, error) in &todos.failures {
+            text.push_str(&format!("\n{} 读取失败：{error:#}", kind.label()));
+        }
+        if text.trim().is_empty() {
+            text = "没有待办。".into();
+        }
+        Ok(text)
+    }
+
+    fn create_requirement(
+        &self,
+        title: &str,
+        description: &str,
+        template_url: Option<&str>,
+    ) -> Result<String> {
+        let template_url = match template_url.map(str::trim).filter(|u| !u.is_empty()) {
+            Some(text) => bare_url(text),
+            None => self.store.tracker_template(TrackerKind::Meegle)?.context(
+                "还没有设置需求模板。请让用户提供模板单的 Meegle 链接，作为 template_url 传进来。",
+            )?,
+        };
+        let template = self.resolve(&template_url)?;
+        let created = self.tracker(template.tracker)?.create_from_template(
+            &template,
+            title,
+            description,
+            WriteMode::Execute,
+        )?;
+        let item = created.item.context("Meegle 没有返回新建的工作项")?;
+        // The item exists now; local bookkeeping failures are reported, never turned into "failed".
+        let mut warnings = created.warnings;
+        if let Err(error) =
+            self.store
+                .link_work_item(&Link::new(&self.task_id, &item, LinkSource::Created))
+        {
+            warnings.push(format!("没能关联到当前会话：{error:#}"));
+        }
+        let _ = self
+            .store
+            .set_tracker_template(template.tracker, &template_url);
+        self.notify_links_changed();
+        let mut text = format!(
+            "已建单：{}\n{}",
+            item.title,
+            item.url.as_deref().unwrap_or("（没有拿到链接）")
+        );
+        for warning in warnings {
+            text.push_str(&format!("\n提醒：{warning}"));
+        }
+        Ok(text)
+    }
+
+    fn resolve(&self, url: &str) -> Result<crate::tracker::ItemRef> {
+        let detected = self.trackers.detect_refs(url);
+        if let Some((_, error)) = detected.failures.into_iter().next() {
+            return Err(error);
+        }
+        detected
+            .refs
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("没有识别出工作项链接：{url}"))
+    }
+
+    fn tracker(&self, kind: TrackerKind) -> Result<&std::sync::Arc<dyn crate::tracker::Tracker>> {
+        self.trackers
+            .get(kind)
+            .with_context(|| format!("这台电脑没有可用的 {}", kind.label()))
+    }
+
+    /// The fay window refreshes its link bar when it sees this line in the run's event file.
+    fn notify_links_changed(&self) {
+        if let Some(path) = &self.event_file
+            && let Ok(mut file) = OpenOptions::new().append(true).open(path)
+        {
+            let _ = file.write_all(b"{\"event\":\"links\"}\n");
+        }
+    }
+}
+
+/// Entry point for `fay --mcp <data root> <task id>`.
+pub fn serve(data_root: &Path, task_id: String) -> Result<()> {
+    let server = Server::new(
+        Store::open(data_root)?,
+        task_id,
+        std::env::var_os("FAY_EVENT_FILE").map(PathBuf::from),
+        Trackers::detect(),
+        Slack::detect(),
+    );
+    let stdin = std::io::stdin();
+    server.run(stdin.lock(), std::io::stdout())
+}
+
+/// The agent may wrap the link in text like `<…>` or 「模板：…」; the UI dialog only accepts a bare link.
+fn bare_url(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || "<>|()（）「」，：,".contains(c))
+        .find(|token| crate::tracker::meegle::parse_url(token).is_some())
+        .unwrap_or(text)
+        .to_string()
+}
+
+fn write_line(writer: &mut impl Write, value: &Value) -> Result<()> {
+    writer.write_all(value.to_string().as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn error_reply(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn tool_definitions() -> Value {
+    let text = |description: &str| json!({ "type": "string", "description": description });
+    json!([
+        {
+            "name": "fay_conversation",
+            "description": "当前 fay 会话的 ID 和已关联的工作项。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "fay_read_slack_thread",
+            "description": "读取一个 Slack 讨论线程的全部消息（作者、正文、附件名）。用来把 Slack 讨论整理成需求。",
+            "inputSchema": { "type": "object", "properties": { "url": text("Slack 消息链接") }, "required": ["url"] },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "fay_work_item",
+            "description": "读取一个工作项的完整需求：标题、负责人、描述。",
+            "inputSchema": { "type": "object", "properties": { "url": text("工作项链接") }, "required": ["url"] },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "fay_todos",
+            "description": "列出分配给当前用户、还没完成的工作项。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "fay_link_work_item",
+            "description": "把一个已有的工作项关联到当前 fay 会话。",
+            "inputSchema": { "type": "object", "properties": { "url": text("工作项链接") }, "required": ["url"] },
+        },
+        {
+            "name": "fay_create_requirement",
+            "description": "照需求模板新建一张需求单并关联到当前会话：复制模板的选项、标签和优先级，规划迭代取最近一期，模板里有人的角色设为当前用户。团队可见，先让用户确认标题和描述。中断或超时后先用 fay_conversation 确认有没有建成，再决定是否重试。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": text("需求标题"),
+                    "description": text("Markdown 描述：背景、目标、验收标准、影响范围"),
+                    "template_url": text("需求模板单的链接；不传就用上次用过的模板"),
+                },
+                "required": ["title"],
+            },
+        },
+        {
+            "name": "fay_comment_work_item",
+            "description": "在工作项下发一条评论。团队可见，先让用户确认内容。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "url": text("工作项链接"), "markdown": text("评论内容，Markdown") },
+                "required": ["url", "markdown"],
+            },
+        },
+    ])
+}
+
+#[cfg(test)]
+mod tests;

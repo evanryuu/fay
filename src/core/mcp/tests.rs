@@ -1,0 +1,238 @@
+use super::*;
+use crate::tracker::{
+    Created, ItemDetail, ItemRef, Tracker, WorkItem, WriteOutcome, meegle::parse_url,
+};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct FakeMeegle {
+    created: Mutex<Vec<(ItemRef, String)>>,
+}
+
+fn work_item(id: &str, title: &str) -> WorkItem {
+    WorkItem {
+        reference: ItemRef::new(TrackerKind::Meegle, "p_demo", id),
+        title: title.into(),
+        space_name: None,
+        kind: Some("story".into()),
+        stage: None,
+        due: None,
+        url: Some(format!(
+            "https://project.larksuite.com/demo/story/detail/{id}"
+        )),
+    }
+}
+
+impl Tracker for FakeMeegle {
+    fn kind(&self) -> TrackerKind {
+        TrackerKind::Meegle
+    }
+    fn my_todos(&self) -> Result<Vec<WorkItem>> {
+        Ok(vec![work_item("1", "待办一")])
+    }
+    fn item(&self, reference: &ItemRef) -> Result<ItemDetail> {
+        Ok(ItemDetail {
+            item: work_item(&reference.id, "已有需求"),
+            description: "背景：已有".into(),
+            people: vec![],
+        })
+    }
+    fn resolve_url(&self, url: &str) -> Result<Option<ItemRef>> {
+        Ok(parse_url(url).map(|p| ItemRef::new(TrackerKind::Meegle, "p_demo", p.id)))
+    }
+    fn comment(&self, _: &ItemRef, _: &str, mode: WriteMode) -> Result<WriteOutcome> {
+        Ok(WriteOutcome {
+            executed: mode == WriteMode::Execute,
+            response: json!({}),
+        })
+    }
+    fn create_from_template(
+        &self,
+        template: &ItemRef,
+        title: &str,
+        _: &str,
+        _: WriteMode,
+    ) -> Result<Created> {
+        self.created
+            .lock()
+            .unwrap()
+            .push((template.clone(), title.into()));
+        Ok(Created {
+            item: Some(work_item("99", title)),
+            warnings: vec![],
+            response: json!({}),
+        })
+    }
+}
+
+struct Harness {
+    _directory: tempfile::TempDir,
+    server: Server,
+    meegle: Arc<FakeMeegle>,
+    events: PathBuf,
+}
+
+fn harness() -> Harness {
+    let directory = tempfile::tempdir().unwrap();
+    let events = directory.path().join("events.jsonl");
+    std::fs::write(&events, "").unwrap();
+    let meegle = Arc::new(FakeMeegle::default());
+    let server = Server::new(
+        Store::open(directory.path()).unwrap(),
+        "task-1".into(),
+        Some(events.clone()),
+        Trackers::new(vec![meegle.clone()]),
+        None,
+    );
+    Harness {
+        _directory: directory,
+        server,
+        meegle,
+        events,
+    }
+}
+
+/// Feeds JSON-RPC lines and returns every reply, in order.
+fn exchange(server: &Server, messages: &[Value]) -> Vec<Value> {
+    let input = messages
+        .iter()
+        .map(|m| m.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut output = Vec::new();
+    server.run(input.as_bytes(), &mut output).unwrap();
+    String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn call(server: &Server, name: &str, arguments: Value) -> (String, bool) {
+    let replies = exchange(
+        server,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+        ],
+    );
+    let result = &replies[0]["result"];
+    (
+        result["content"][0]["text"].as_str().unwrap().to_string(),
+        result["isError"].as_bool().unwrap_or(false),
+    )
+}
+
+#[test]
+fn handshake_lists_tools_and_ignores_notifications() {
+    let h = harness();
+    let replies = exchange(
+        &h.server,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"resources/list"}),
+        ],
+    );
+    assert_eq!(replies.len(), 3, "the notification gets no reply");
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
+    assert!(
+        replies[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("fay_create_requirement")
+    );
+    let names: Vec<&str> = replies[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"fay_create_requirement") && names.contains(&"fay_read_slack_thread"));
+    assert_eq!(replies[2]["error"]["code"], -32601);
+}
+
+#[test]
+fn creating_without_a_template_asks_for_one_then_remembers_it() {
+    let h = harness();
+    let (text, error) = call(
+        &h.server,
+        "fay_create_requirement",
+        json!({"title":"上传失败提示"}),
+    );
+    assert!(error && text.contains("template_url"), "{text}");
+    assert!(h.meegle.created.lock().unwrap().is_empty());
+
+    let template = "https://project.larksuite.com/demo/story/detail/1001";
+    let (text, error) = call(
+        &h.server,
+        "fay_create_requirement",
+        json!({"title":"上传失败提示","description":"背景","template_url":format!("模板：<{template}>")}),
+    );
+    assert!(!error, "{text}");
+    assert!(text.contains("detail/99"), "{text}");
+    assert_eq!(h.meegle.created.lock().unwrap()[0].0.id, "1001");
+
+    let links = h.server.store.links_for_task("task-1").unwrap().links;
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].source, LinkSource::Created);
+    assert_eq!(
+        h.server
+            .store
+            .tracker_template(TrackerKind::Meegle)
+            .unwrap()
+            .as_deref(),
+        Some(template)
+    );
+    assert!(
+        std::fs::read_to_string(&h.events)
+            .unwrap()
+            .contains("\"links\"")
+    );
+
+    // The remembered template is used when the agent does not pass one.
+    let (_, error) = call(
+        &h.server,
+        "fay_create_requirement",
+        json!({"title":"第二个"}),
+    );
+    assert!(!error);
+    assert_eq!(h.meegle.created.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn linking_reads_the_item_and_shows_up_in_the_conversation() {
+    let h = harness();
+    let (text, error) = call(
+        &h.server,
+        "fay_link_work_item",
+        json!({"url":"https://project.larksuite.com/demo/story/detail/7"}),
+    );
+    assert!(!error && text.contains("已有需求"), "{text}");
+    let (text, _) = call(&h.server, "fay_conversation", json!({}));
+    assert!(
+        text.contains("task-1") && text.contains("已有需求"),
+        "{text}"
+    );
+    let (text, error) = call(
+        &h.server,
+        "fay_link_work_item",
+        json!({"url":"https://example.com"}),
+    );
+    assert!(error && text.contains("没有识别出"), "{text}");
+}
+
+#[test]
+fn tool_failures_are_readable_results() {
+    let h = harness();
+    let (text, error) = call(
+        &h.server,
+        "fay_read_slack_thread",
+        json!({"url":"https://x.slack.com/archives/C1/p1000002"}),
+    );
+    assert!(error && text.contains("slackctl"), "{text}");
+    let (text, error) = call(&h.server, "fay_link_work_item", json!({}));
+    assert!(error && text.contains("缺少参数 url"), "{text}");
+    let (text, error) = call(&h.server, "no_such_tool", json!({}));
+    assert!(error && text.contains("没有这个工具"), "{text}");
+}
