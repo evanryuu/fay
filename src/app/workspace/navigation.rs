@@ -28,6 +28,7 @@ impl Workspace {
             self.show_form = false;
             self.searching = false;
             self.inbox = false;
+            self.todos_open = false;
             self.focus.focus(window, cx);
             cx.notify();
         }
@@ -36,7 +37,7 @@ impl Workspace {
     pub(crate) fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.tabs.close(id);
         if self.selected.as_deref() == Some(id) {
-            if self.show_form || self.searching || self.inbox {
+            if self.covering_page() {
                 self.selected = next;
                 cx.notify();
                 return;
@@ -46,10 +47,12 @@ impl Workspace {
                 let show_form = self.show_form;
                 let searching = self.searching;
                 let inbox = self.inbox;
+                let todos_open = self.todos_open;
                 self.select(next, window, cx);
                 self.show_form = show_form;
                 self.searching = searching;
                 self.inbox = inbox;
+                self.todos_open = todos_open;
             } else {
                 self.selected = None;
                 self.focus.focus(window, cx);
@@ -100,6 +103,7 @@ impl Workspace {
         }
         cx.dismiss_system_notification(&format!("fay-task-{id}"));
         self.searching = false;
+        self.todos_open = false;
         self.selected = Some(id);
         self.show_form = false;
         if let Some(ix) = self.index() {
@@ -149,10 +153,16 @@ impl Workspace {
         if self.creating {
             return;
         }
+        // 表单已经开着时（比如在侧栏换项目）保留待关联的待办；新打开的表单不带旧关联
+        if !self.show_form {
+            self.todo.pending = None;
+            self.todo.declined = None;
+        }
         self.searching = false;
         self.show_form = true;
         self.worktree_filter = None;
         self.inbox = false;
+        self.todos_open = false;
         self.archived = false;
         self.error = None;
         if let Some(project) = &self.project_filter {

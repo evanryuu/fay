@@ -4,6 +4,7 @@ impl Workspace {
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.searching = true;
         self.show_form = false;
+        self.todos_open = false;
         self.search_query
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.search_query

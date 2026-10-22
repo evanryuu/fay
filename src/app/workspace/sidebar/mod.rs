@@ -312,6 +312,23 @@ impl Workspace {
                             })),
                     )
                     .child(
+                        Button::new("todos")
+                            .ghost()
+                            .w_full()
+                            .selected(self.todos_open)
+                            .accessibility_label(self.todo_label())
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(Icon::new(gpui_kit::assets::IconName::ListTodo).size_4())
+                                    .child(div().flex_1().text_left().child(self.todo_label())),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_todos(window, cx);
+                            })),
+                    )
+                    .child(
                         gpui_kit::component::collapsible::Collapsible::new()
                             .open(self.projects_open)
                             .child(
@@ -722,8 +739,10 @@ impl Workspace {
         let view = &self.tasks[ix];
         let id = view.task.id().to_owned();
         let status = view.task.status();
-        let selected =
-            self.selected.as_deref() == Some(id.as_str()) && !self.show_form && !self.searching;
+        let selected = self.selected.as_deref() == Some(id.as_str())
+            && !self.show_form
+            && !self.searching
+            && !self.todos_open;
         let menu = self.conversation_menu(ix, cx);
         div()
             .id(SharedString::from(format!("task-row-{id}")))

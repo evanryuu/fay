@@ -28,7 +28,7 @@ impl Workspace {
                     this.open_conversation(id.clone(), window, cx);
                 }
             }))
-            .when(!self.show_form && !self.searching && !self.inbox, |bar| {
+            .when(!self.covering_page(), |bar| {
                 bar.when_some(selected, |bar, index| bar.selected_index(index))
             })
             .children(visible.iter().map(|view| {

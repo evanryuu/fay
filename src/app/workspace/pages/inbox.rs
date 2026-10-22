@@ -4,6 +4,7 @@ impl Workspace {
     pub(crate) fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.worktree_filter = None;
         self.inbox = true;
+        self.todos_open = false;
         self.archived = false;
         self.project_filter = None;
         self.searching = false;

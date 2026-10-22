@@ -2,7 +2,15 @@ use gpui_kit::*;
 
 gpui_kit::assets::icon_assets!(
     AppIcons,
-    [CirclePause, Clock, Circle, SunMoon, Archive, Pencil]
+    [
+        CirclePause,
+        Clock,
+        Circle,
+        SunMoon,
+        Archive,
+        Pencil,
+        ListTodo
+    ]
 );
 
 pub struct FayAssets;
@@ -53,6 +61,8 @@ mod tests {
             IconName::FolderClosed,
             IconName::ChevronRight,
             IconName::ChevronDown,
+            IconName::ListTodo,
+            IconName::RefreshCw,
         ] {
             assert!(!FayAssets.load(&icon.path()).unwrap().unwrap().is_empty());
         }

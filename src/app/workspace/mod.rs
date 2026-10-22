@@ -24,6 +24,7 @@ use fay::{
         task::{AgentKind, Closure, Status, Task as AgentTask},
     },
     storage::store::Store,
+    tracker::registry::Trackers,
     vcs::worktree,
 };
 use gpui_kit::component::{
@@ -104,6 +105,9 @@ pub struct Workspace {
     new_options_open: bool,
     inbox: bool,
     inbox_clock: Option<Task<()>>,
+    todos_open: bool,
+    todo: pages::todos::TodoState,
+    trackers: Trackers,
     archived: bool,
     project_filter: Option<PathBuf>,
     projects_open: bool,
@@ -253,6 +257,9 @@ impl Workspace {
             new_options_open: false,
             inbox: false,
             inbox_clock: None,
+            todos_open: false,
+            todo: Default::default(),
+            trackers: Trackers::detect(),
             archived: false,
             project_filter: None,
             projects_open: true,
@@ -335,6 +342,11 @@ impl Workspace {
         this.import_history(window, cx);
         this.start_external_monitor(window, cx);
         this
+    }
+
+    /// 新会话表单、搜索、待处理、待办这类整页视图盖住了选中的会话时为 true
+    pub(crate) fn covering_page(&self) -> bool {
+        self.show_form || self.searching || self.inbox || self.todos_open
     }
 
     pub(crate) fn index(&self) -> Option<usize> {
@@ -426,7 +438,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let terminal_page = !self.show_form && !self.searching && !self.inbox;
+        let terminal_page = !self.covering_page();
         for view in &self.tasks {
             let visible = terminal_page
                 && self.selected.as_deref() == Some(view.task.id())
@@ -452,9 +464,7 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::save_file))
             .on_action(cx.listener(|this, _: &CloseConversationTab, window, cx| {
-                if !this.show_form
-                    && !this.searching
-                    && !this.inbox
+                if !this.covering_page()
                     && let Some(id) = this.selected.clone()
                 {
                     this.close_tab(&id, window, cx);
@@ -553,11 +563,13 @@ impl Render for Workspace {
 
 impl Workspace {
     fn page(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let terminal_page = !self.show_form && !self.searching && !self.inbox;
+        let terminal_page = !self.covering_page();
         let content_key = if self.searching {
             "search".to_owned()
         } else if self.show_form {
             "new".to_owned()
+        } else if self.todos_open {
+            "todos".to_owned()
         } else if self.inbox {
             "inbox".to_owned()
         } else {
@@ -567,6 +579,8 @@ impl Workspace {
             self.search_content(cx)
         } else if self.show_form {
             self.form(cx)
+        } else if self.todos_open {
+            self.todos_content(cx)
         } else if self.inbox {
             self.inbox_content(cx)
         } else if let Some(ix) = self.index() {
