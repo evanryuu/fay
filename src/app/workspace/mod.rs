@@ -1,8 +1,8 @@
 use crate::{
     actions::{
         CloseConversationTab, CloseSearch, ExternalClaudeSync, FollowSystemAppearance, NewTask,
-        NextConversationTab, PreviousConversationTab, Quit, SaveFile, SearchConversations,
-        SearchFiles, UseDarkAppearance, UseLightAppearance,
+        NextConversationTab, PreviousConversationTab, Quit, ReopenClosedConversationTab, SaveFile,
+        SearchConversations, SearchFiles, UseDarkAppearance, UseLightAppearance,
     },
     appearance::Appearance,
     components::{
@@ -462,6 +462,11 @@ impl Render for Workspace {
                     cx.propagate();
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &ReopenClosedConversationTab, window, cx| {
+                    this.reopen_closed_tab(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &NextConversationTab, window, cx| {
                 this.cycle_tab(false, window, cx)
             }))

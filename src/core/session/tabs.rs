@@ -10,7 +10,12 @@ pub struct ConversationTabs {
     ids: Vec<String>,
     selected: Option<String>,
     last_selected: BTreeMap<PathBuf, String>,
+    /// Recently closed tabs, most recent last, for Command-Shift-T.
+    closed: Vec<String>,
 }
+
+/// Enough to undo a burst of accidental closes without growing forever.
+const CLOSED_HISTORY: usize = 20;
 
 impl ConversationTabs {
     pub fn sync<'a>(&mut self, tasks: impl Iterator<Item = &'a Task>) {
@@ -19,6 +24,8 @@ impl ConversationTabs {
         self.ids
             .retain(|id| tasks.iter().any(|task| task.id() == id));
         self.last_selected.retain(|_, id| self.ids.contains(id));
+        self.closed
+            .retain(|id| tasks.iter().any(|task| task.id() == id));
         if self
             .selected
             .as_ref()
@@ -74,6 +81,11 @@ impl ConversationTabs {
     pub fn close(&mut self, id: &str) -> Option<String> {
         if let Some(index) = self.ids.iter().position(|item| item == id) {
             self.ids.remove(index);
+            self.closed.retain(|closed| closed != id);
+            self.closed.push(id.to_owned());
+            if self.closed.len() > CLOSED_HISTORY {
+                self.closed.remove(0);
+            }
             self.last_selected.retain(|_, selected| selected != id);
             if self.selected.as_deref() == Some(id) {
                 self.selected = self
@@ -84,6 +96,21 @@ impl ConversationTabs {
             }
         }
         self.selected.clone()
+    }
+
+    /// The most recently closed conversation that still exists and is not open again already.
+    /// Removes it from the history; the caller opens it like any other conversation.
+    pub fn take_recently_closed<'a>(
+        &mut self,
+        tasks: impl Iterator<Item = &'a Task>,
+    ) -> Option<String> {
+        self.sync(tasks);
+        while let Some(id) = self.closed.pop() {
+            if !self.ids.contains(&id) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     pub fn adjacent(&self, backwards: bool) -> Option<String> {
@@ -106,7 +133,7 @@ impl ConversationTabs {
 
 #[cfg(test)]
 mod tests {
-    use super::ConversationTabs;
+    use super::{CLOSED_HISTORY, ConversationTabs};
     use crate::session::task::{AgentKind, Task};
 
     fn task(path: &str) -> Task {
@@ -231,6 +258,47 @@ mod tests {
         assert_eq!(tabs.switch(tasks[0].checkout(), tasks.iter(), true), None);
         assert_eq!(tabs.ids(), &[tasks[0].id()]);
     }
+    #[test]
+    fn recently_closed_tabs_reopen_newest_first_and_skip_open_or_deleted_ones() {
+        let tasks = [task("/a"), task("/b"), task("/c"), task("/d")];
+        let mut tabs = ConversationTabs::default();
+        for task in &tasks {
+            tabs.open(task, tasks.iter());
+        }
+        tabs.close(tasks[0].id());
+        tabs.close(tasks[1].id());
+        tabs.close(tasks[2].id());
+        // Reopened from the sidebar in the meantime: not offered again.
+        tabs.open(&tasks[2], tasks.iter());
+        assert_eq!(
+            tabs.take_recently_closed(tasks.iter()).as_deref(),
+            Some(tasks[1].id())
+        );
+        // Deleted conversations are dropped from the history.
+        let remaining = [tasks[2].clone(), tasks[3].clone()];
+        assert_eq!(tabs.take_recently_closed(remaining.iter()), None);
+    }
+
+    #[test]
+    fn closing_the_same_tab_twice_remembers_it_once_and_history_is_bounded() {
+        let tasks: Vec<_> = (0..CLOSED_HISTORY + 5).map(|_| task("/p")).collect();
+        let mut tabs = ConversationTabs::default();
+        tabs.open(&tasks[0], tasks.iter());
+        tabs.close(tasks[0].id());
+        tabs.open(&tasks[0], tasks.iter());
+        tabs.close(tasks[0].id());
+        assert_eq!(tabs.closed, [tasks[0].id()]);
+        for task in &tasks[1..] {
+            tabs.open(task, tasks.iter());
+            tabs.close(task.id());
+        }
+        assert_eq!(tabs.closed.len(), CLOSED_HISTORY);
+        assert_eq!(
+            tabs.closed.last().map(String::as_str),
+            tasks.last().map(|t| t.id())
+        );
+    }
+
     #[test]
     fn changed_checkout_keeps_background_tabs_and_global_close_and_cycle() {
         let mut tasks = [task("/project-a"), task("/project-b"), task("/project-c")];
