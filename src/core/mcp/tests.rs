@@ -203,7 +203,28 @@ fn an_unlinked_conversation_lists_the_trackers_the_agent_can_offer() {
     let h = harness();
     let (text, _) = call(&h.server, "fay_conversation", json!({}));
     assert!(
-        text.contains("还没有关联") && text.contains("Meegle"),
+        text.contains("还没有决定") && text.contains("Meegle"),
+        "{text}"
+    );
+
+    let (text, error) = call(&h.server, "fay_decline_requirement", json!({}));
+    assert!(!error && text.contains("不会再问"), "{text}");
+    let (text, _) = call(&h.server, "fay_conversation", json!({}));
+    assert!(
+        text.contains("不需要需求单") && !text.contains("还没有决定"),
+        "{text}"
+    );
+
+    // Asking for one later still works and replaces the decline.
+    let template = "https://meegle.example.com/demo/story/detail/1001";
+    call(
+        &h.server,
+        "fay_create_requirement",
+        json!({"title":"后来又要了","template_url":template}),
+    );
+    let (text, _) = call(&h.server, "fay_conversation", json!({}));
+    assert!(
+        text.contains("这个会话的需求单") && text.contains("后来又要了"),
         "{text}"
     );
 
@@ -216,7 +237,7 @@ fn an_unlinked_conversation_lists_the_trackers_the_agent_can_offer() {
         None,
     );
     let (text, _) = call(&bare, "fay_conversation", json!({}));
-    assert!(text.contains("不需要问用户建单"), "{text}");
+    assert!(text.contains("不需要问用户"), "{text}");
 }
 
 #[test]

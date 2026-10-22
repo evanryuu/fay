@@ -8,6 +8,7 @@ use std::{
 };
 
 mod work_items;
+pub use work_items::Requirement;
 
 pub struct Store {
     connection: Mutex<Connection>,
