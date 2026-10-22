@@ -1,4 +1,6 @@
 use crate::workspace::*;
+use fay::tracker::TrackerKind;
+use gpui_kit::component::checkbox::Checkbox;
 
 impl Workspace {
     pub(crate) fn form(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -55,6 +57,17 @@ impl Workspace {
                                     cx.notify();
                                 }))
                         }))))
+                    .when(self.trackers.get(TrackerKind::Meegle).is_some() && self.todo.pending.is_none(), |el| el.child(v_flex().gap_1()
+                        .child(Checkbox::new("create-requirement")
+                            .label("同时在 Meegle 建需求单")
+                            .checked(self.todo.create_requirement)
+                            .disabled(self.creating)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.todo.create_requirement = *checked;
+                                cx.notify();
+                            })))
+                        .child(div().pl_6().text_xs().text_color(cx.theme().muted_foreground)
+                            .child("会话建好后，用任务第一行做标题、任务内容做描述，照需求模板建单并关联到这个会话。团队成员都能看到。还没有设置模板时，会先弹窗请你填写。"))))
                     .child(v_flex().gap_4().items_start()
                         .child(Button::new("new-options").ghost().small()
                             .icon(if self.new_options_open { IconName::ChevronDown } else { IconName::ChevronRight })

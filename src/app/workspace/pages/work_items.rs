@@ -97,6 +97,40 @@ impl Workspace {
         });
     }
 
+    /// 新会话表单勾了「同时建需求单」：有保存的模板就直接建，没有就弹出建单窗口让用户填模板
+    pub(crate) fn create_requirement_for_new_conversation(
+        &mut self,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.todo.creating_item.is_some() {
+            self.notice(
+                "这个会话没有建需求单",
+                "上一张需求单还在创建中。等它建好后，在侧边栏这个会话的右键菜单里选「建需求单」。",
+                window,
+                cx,
+            );
+            return;
+        }
+        let template = self
+            .store
+            .tracker_template(TrackerKind::Meegle)
+            .ok()
+            .flatten();
+        let task = self
+            .tasks
+            .iter()
+            .find(|view| view.task.id() == task_id)
+            .map(|view| (view.task.title().to_owned(), view.task.prompt().to_owned()));
+        match (template, task) {
+            (Some(template), Some((title, prompt))) => {
+                self.create_work_item(task_id, title, prompt, template, window, cx)
+            }
+            _ => self.request_create_work_item(&task_id, window, cx),
+        }
+    }
+
     fn create_work_item(
         &mut self,
         task_id: String,

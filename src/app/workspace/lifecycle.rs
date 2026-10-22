@@ -68,6 +68,7 @@ impl Workspace {
         self.error = None;
         let link_prompt = prompt.clone();
         let link_intent = self.take_link_intent();
+        let create_requirement = self.todo.create_requirement && !link_intent.started_from_todo();
         let mut task = AgentTask::new(title, prompt, repository.clone(), self.agent, executable);
         cx.spawn_in(window, async move |this, cx| {
             let result = smol::unblock(move || -> anyhow::Result<AgentTask> {
@@ -85,7 +86,7 @@ impl Workspace {
                         let id = task.id().to_owned();
                         this.link_new_conversation(id.clone(), link_prompt, link_intent, cx);
                         this.add_view(task, window, cx);
-                        this.select(id, window, cx);
+                        this.select(id.clone(), window, cx);
                         this.show_form = false;
                         this.inbox = false;
                         this.archived = false;
@@ -94,6 +95,10 @@ impl Workspace {
                         this.run(ix, window, cx);
                         this.title.update(cx, |s, cx| s.set_value("", window, cx));
                         this.prompt.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.todo.create_requirement = false;
+                        if create_requirement {
+                            this.create_requirement_for_new_conversation(id, window, cx);
+                        }
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 }
