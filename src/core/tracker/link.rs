@@ -73,14 +73,14 @@ mod tests {
 
     #[test]
     fn extracts_urls_from_markdown_and_chat_text() {
-        let text = "看下 https://project.larksuite.com/demo/story/detail/1，\
-            还有 [PRD](https://foo.larksuite.com/wiki/abc) 和 <https://a.com/x|label>. \
-            重复 https://project.larksuite.com/demo/story/detail/1";
+        let text = "看下 https://meegle.example.com/demo/story/detail/1，\
+            还有 [PRD](https://docs.example.com/wiki/abc) 和 <https://a.com/x|label>. \
+            重复 https://meegle.example.com/demo/story/detail/1";
         assert_eq!(
             urls(text),
             vec![
-                "https://project.larksuite.com/demo/story/detail/1",
-                "https://foo.larksuite.com/wiki/abc",
+                "https://meegle.example.com/demo/story/detail/1",
+                "https://docs.example.com/wiki/abc",
                 "https://a.com/x",
             ]
         );

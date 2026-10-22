@@ -1,9 +1,13 @@
 use crate::workspace::*;
 use fay::tracker::{
-    ItemRef, WorkItem,
+    ItemRef, TrackerKind, WorkItem,
     link::{Link, LinkSource},
+    meegle::site_origin,
+    registry::Trackers,
 };
 use gpui_kit::{assets::IconName as AssetIcon, component::link::Link as UrlLink};
+
+pub(crate) const MEEGLE_SETUP: &str = "在「待办」页右上角点「Meegle 地址」，填写你们团队的 Meegle 地址。还需要安装并登录 meegle 命令行工具：npm install -g @lark-project/meegle，然后运行 meegle auth login。";
 
 /// 待办页的状态。工作项以 Meegle 为准，这里只放上次拉到的列表和界面进度
 #[derive(Default)]
@@ -84,6 +88,89 @@ impl Workspace {
         .detach();
     }
 
+    /// 团队的 Meegle 地址由使用者自己填，代码里不预设任何地址
+    pub(crate) fn request_tracker_site(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self
+            .store
+            .tracker_site(TrackerKind::Meegle)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let site = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://project.example.com")
+                .default_value(saved)
+        });
+        let owner = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (owner, site) = (owner.clone(), site.clone());
+            dialog
+                .confirm()
+                .title("Meegle 地址")
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Input::new(&site).aria_label("Meegle 地址"))
+                        .child(div().text_xs().child(
+                            "以 https:// 开头。也可以直接粘贴一条工作项链接，只会保存其中的网站地址。",
+                        )),
+                )
+                .ok_text("保存")
+                .cancel_text("取消")
+                .on_ok(move |_, window, cx| {
+                    let typed = site.read(cx).value().trim().to_owned();
+                    // 留空保存就是删掉地址
+                    let origin = if typed.is_empty() {
+                        None
+                    } else if let Some(origin) = site_origin(&typed) {
+                        Some(origin)
+                    } else {
+                        let owner = owner.clone();
+                        // 当前弹窗关闭之后再弹提示，两个弹窗不叠在一起
+                        window.defer(cx, move |window, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.notice(
+                                    "Meegle 地址格式不对",
+                                    &format!("需要以 https:// 开头，例如 https://project.example.com。你填的是：{typed}"),
+                                    window,
+                                    cx,
+                                )
+                            });
+                        });
+                        return true;
+                    };
+                    let _ = owner.update(cx, |this, cx| this.save_tracker_site(origin, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn save_tracker_site(
+        &mut self,
+        origin: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self
+            .store
+            .set_tracker_site(TrackerKind::Meegle, origin.as_deref())
+        {
+            self.notice("没能保存 Meegle 地址", &format!("{error:#}"), window, cx);
+            return;
+        }
+        // 换了地址，旧地址下的待办不再可信
+        self.todo.items.clear();
+        self.todo.fetched_ms = None;
+        self.todo.error = None;
+        self.trackers = Trackers::detect(&self.store);
+        if origin.is_some() && self.trackers.is_empty() {
+            self.notice("地址已保存", MEEGLE_SETUP, window, cx);
+        } else {
+            self.refresh_todos(window, cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn refresh_todos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.todo.refreshing || self.trackers.is_empty() {
             return;
@@ -91,9 +178,20 @@ impl Workspace {
         self.todo.refreshing = true;
         let trackers = self.trackers.clone();
         let store = self.store.clone();
+        let sites_of = |store: &Store, kinds: &[TrackerKind]| -> Vec<Option<String>> {
+            kinds
+                .iter()
+                .map(|kind| store.tracker_site(*kind).ok().flatten())
+                .collect()
+        };
+        let sites = sites_of(&store, &trackers.kinds());
         cx.spawn_in(window, async move |this, cx| {
             let result = smol::unblock(move || {
                 let todos = trackers.todos();
+                // 读取期间换了地址，这批是旧团队的待办，界面和缓存都不要
+                if sites_of(&store, &trackers.kinds()) != sites {
+                    return None;
+                }
                 let now = chrono::Local::now().timestamp_millis();
                 // 只保存成功的来源，失败的来源保留上一次的缓存
                 let failed: Vec<_> = todos.failures.iter().map(|(kind, _)| *kind).collect();
@@ -106,12 +204,15 @@ impl Workspace {
                         .collect();
                     let _ = store.save_todo_snapshot(kind, &items, now);
                 }
-                (todos, now)
+                Some((todos, now))
             })
             .await;
-            let _ = this.update(cx, |this, cx| {
-                let (todos, now) = result;
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.todo.refreshing = false;
+                let Some((todos, now)) = result else {
+                    this.refresh_todos(window, cx);
+                    return;
+                };
                 this.reload_link_index(cx);
                 this.todo.error = (!todos.failures.is_empty()).then(|| {
                     todos
@@ -344,6 +445,14 @@ impl Workspace {
                                     }),
                             ),
                     )
+                    .child(
+                        Button::new("tracker-site")
+                            .ghost()
+                            .label("Meegle 地址")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_tracker_site(window, cx)
+                            })),
+                    )
                     .when(!self.trackers.is_empty(), |el| {
                         el.child(
                             Button::new("refresh-todos")
@@ -476,10 +585,7 @@ impl Workspace {
 
     fn todo_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let (title, body) = if self.trackers.is_empty() {
-            (
-                "没有找到 Meegle 命令行工具",
-                "安装并登录后，分配给你的工作项会显示在这里：npm install -g @lark-project/meegle，然后运行 meegle auth login。",
-            )
+            ("Meegle 还不能用", MEEGLE_SETUP)
         } else if self.todo.refreshing {
             ("正在读取待办…", "第一次读取需要几秒。")
         } else if self.todo.error.is_some() {

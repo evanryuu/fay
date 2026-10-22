@@ -243,6 +243,7 @@ impl Workspace {
         let sidebar = Part::new(&workspace, |this, cx| this.sidebar(cx), cx);
         let conversation_list = Part::new(&workspace, |this, cx| this.conversation_list(cx), cx);
         let page = Part::new(&workspace, |this, cx| this.page(cx), cx);
+        let trackers = Trackers::detect(&store);
         let mut this = Self {
             store,
             persist,
@@ -259,7 +260,7 @@ impl Workspace {
             inbox_clock: None,
             todos_open: false,
             todo: Default::default(),
-            trackers: Trackers::detect(),
+            trackers,
             archived: false,
             project_filter: None,
             projects_open: true,

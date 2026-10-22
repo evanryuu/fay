@@ -11,7 +11,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const HOSTS: [&str; 3] = ["project.larksuite.com", "project.feishu.cn", "meegle.com"];
 const PAGE_SIZE: u64 = 50;
 /// Caps a runaway loop, not a real workload: 40 pages is 2000 todos.
 const MAX_PAGES: u32 = 40;
@@ -45,15 +44,11 @@ impl Meegle {
         }
     }
 
-    /// `None` when the CLI is not installed. Sign-in problems surface on the first call instead.
-    pub fn detect() -> Option<Self> {
-        find_executable("meegle").map(|program| {
-            Self::new(
-                program,
-                Arc::new(SystemRunner::default()),
-                "https://project.larksuite.com",
-            )
-        })
+    /// `site` is the team's own Meegle address from settings. `None` when the CLI is not installed;
+    /// sign-in problems surface on the first call instead.
+    pub fn detect(site: &str) -> Option<Self> {
+        find_executable("meegle")
+            .map(|program| Self::new(program, Arc::new(SystemRunner::default()), site))
     }
 
     fn call(&self, args: &[&str]) -> Result<Value> {
@@ -319,7 +314,9 @@ impl Tracker for Meegle {
     fn resolve_url(&self, url: &str) -> Result<Option<ItemRef>> {
         // The CLI is signed in to one tenant; a simple_name from another host may name an unrelated space.
         let own_host = self.host.split("://").last().unwrap_or(&self.host);
-        let Some(parsed) = parse_url(url).filter(|parsed| parsed.host == own_host) else {
+        let Some(parsed) =
+            parse_url(url).filter(|parsed| parsed.host.eq_ignore_ascii_case(own_host))
+        else {
             return Ok(None);
         };
         let space = self.space(&parsed.simple_name)?;
@@ -659,15 +656,12 @@ pub struct ParsedUrl {
     pub id: String,
 }
 
-/// `https://project.larksuite.com/<space>/<type>/detail/<id>`, tolerating query strings and fragments.
+/// `https://<site>/<space>/<type>/detail/<id>` on any host; callers check the host is the configured site.
 pub fn parse_url(url: &str) -> Option<ParsedUrl> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let (host, path) = rest.split_once('/')?;
-    if !HOSTS.contains(&host) {
-        return None;
-    }
     let path = path.split(['?', '#']).next()?;
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     match parts.as_slice() {
@@ -679,6 +673,17 @@ pub fn parse_url(url: &str) -> Option<ParsedUrl> {
         }),
         _ => None,
     }
+}
+
+/// What the user typed as the site, e.g. a work item link copied from the browser, reduced to `https://host`.
+pub fn site_origin(input: &str) -> Option<String> {
+    let rest = input.trim().strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    let valid = host.contains('.')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.:".contains(&b));
+    valid.then(|| format!("https://{host}"))
 }
 
 fn text(value: &Value) -> String {
@@ -722,7 +727,7 @@ mod tests {
         let tracker = Meegle::new(
             "/usr/bin/meegle".into(),
             runner.clone(),
-            "https://project.larksuite.com",
+            "https://meegle.example.com",
         );
         (tracker, runner)
     }
@@ -746,11 +751,26 @@ mod tests {
     }
 
     #[test]
+    fn the_site_setting_accepts_a_pasted_link_and_rejects_non_https() {
+        assert_eq!(
+            site_origin(" https://Meegle.Example.com/demo/story/detail/1?x=1 ").as_deref(),
+            Some("https://meegle.example.com")
+        );
+        assert_eq!(
+            site_origin("https://meegle.example.com").as_deref(),
+            Some("https://meegle.example.com")
+        );
+        assert_eq!(site_origin("http://meegle.example.com"), None);
+        assert_eq!(site_origin("meegle.example.com"), None);
+        assert_eq!(site_origin("https://localhost"), None);
+    }
+
+    #[test]
     fn resolve_url_ignores_other_tenants() {
         let (tracker, runner) = meegle(ScriptedRunner::default().on(&["project", "search"], SPACE));
         assert_eq!(
             tracker
-                .resolve_url("https://project.feishu.cn/demo/story/detail/1")
+                .resolve_url("https://other.example.com/demo/story/detail/1")
                 .unwrap(),
             None
         );
@@ -855,7 +875,7 @@ mod tests {
         assert_eq!(item.title, "上传失败提示");
         assert_eq!(
             item.url.as_deref(),
-            Some("https://project.larksuite.com/demo/story/detail/99")
+            Some("https://meegle.example.com/demo/story/detail/99")
         );
         assert!(created.warnings.is_empty());
 
@@ -1053,22 +1073,21 @@ mod tests {
     #[test]
     fn parses_work_item_urls() {
         assert_eq!(
-            parse_url("https://project.larksuite.com/demo/story/detail/1002?tab=1#c"),
+            parse_url("https://meegle.example.com/demo/story/detail/1002?tab=1#c"),
             Some(ParsedUrl {
-                host: "project.larksuite.com".into(),
+                host: "meegle.example.com".into(),
                 simple_name: "demo".into(),
                 type_name: "story".into(),
                 id: "1002".into()
             })
         );
-        assert!(parse_url("https://project.feishu.cn/x/issue/detail/1").is_some());
-        assert_eq!(parse_url("https://example.com/demo/story/detail/1"), None);
+        assert!(parse_url("https://other.example.com/x/issue/detail/1").is_some());
         assert_eq!(
-            parse_url("https://project.larksuite.com/demo/story/detail/abc"),
+            parse_url("https://meegle.example.com/demo/story/detail/abc"),
             None
         );
         assert_eq!(
-            parse_url("https://project.larksuite.com/demo/storyView/x"),
+            parse_url("https://meegle.example.com/demo/storyView/x"),
             None
         );
     }
@@ -1088,11 +1107,11 @@ mod tests {
         assert_eq!(todos[0].due.as_deref(), Some("2026-11-01"));
         assert_eq!(
             todos[0].url.as_deref(),
-            Some("https://project.larksuite.com/demo/story/detail/1002")
+            Some("https://meegle.example.com/demo/story/detail/1002")
         );
         assert_eq!(
             todos[1].url.as_deref(),
-            Some("https://project.larksuite.com/demo/pro/detail/1003")
+            Some("https://meegle.example.com/demo/pro/detail/1003")
         );
         assert_eq!(todos[1].due, None);
         // Space and type metadata are fetched once and cached.
@@ -1166,7 +1185,7 @@ mod tests {
         assert_eq!(detail.people[0].role, "Product Manager");
         assert_eq!(
             detail.item.url.as_deref(),
-            Some("https://project.larksuite.com/demo/story/detail/1002")
+            Some("https://meegle.example.com/demo/story/detail/1002")
         );
     }
 
@@ -1187,7 +1206,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             detail.item.url.as_deref(),
-            Some("https://project.larksuite.com/demo/pro/detail/1003")
+            Some("https://meegle.example.com/demo/pro/detail/1003")
         );
     }
 
@@ -1195,7 +1214,7 @@ mod tests {
     fn resolve_url_canonicalizes_the_space_key() {
         let (tracker, _) = meegle(ScriptedRunner::default().on(&["project", "search"], SPACE));
         let resolved = tracker
-            .resolve_url("https://project.larksuite.com/demo/story/detail/1002")
+            .resolve_url("https://meegle.example.com/demo/story/detail/1002")
             .unwrap();
         assert_eq!(
             resolved,

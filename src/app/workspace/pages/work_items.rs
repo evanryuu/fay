@@ -1,4 +1,4 @@
-use super::todos::link_index;
+use super::todos::{MEEGLE_SETUP, link_index};
 use crate::workspace::*;
 use fay::tracker::{
     ItemRef, TrackerKind, WorkItem, WriteMode,
@@ -36,7 +36,7 @@ impl Workspace {
             return;
         };
         if self.trackers.get(TrackerKind::Meegle).is_none() {
-            self.notice("没有找到 Meegle 命令行工具", "安装并登录 meegle 后才能建单：npm install -g @lark-project/meegle，然后运行 meegle auth login。", window, cx);
+            self.notice("Meegle 还不能用", MEEGLE_SETUP, window, cx);
             return;
         }
         let saved_template = self
@@ -172,12 +172,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.trackers.is_empty() {
-            self.notice(
-                "没有找到 Meegle 命令行工具",
-                "安装并登录 meegle 后才能关联工作项。",
-                window,
-                cx,
-            );
+            self.notice("Meegle 还不能用", MEEGLE_SETUP, window, cx);
             return;
         }
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("粘贴 Meegle 工作项链接"));
@@ -321,7 +316,13 @@ impl Workspace {
         )
     }
 
-    fn notice(&mut self, title: &str, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn notice(
+        &mut self,
+        title: &str,
+        body: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (title, body) = (title.to_owned(), body.to_owned());
         window.open_alert_dialog(cx, move |dialog, _, _| {
             dialog
