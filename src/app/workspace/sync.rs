@@ -5,7 +5,7 @@ impl Workspace {
         let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
             let initial = smol::unblock(move || {
-                let enabled = external::enabled(store.root());
+                let enabled = external::enabled_on_launch(store.root());
                 let setup = if enabled {
                     std::env::current_exe()
                         .map_err(anyhow::Error::from)

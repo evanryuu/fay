@@ -412,3 +412,55 @@ fn hook_writers_enqueue_concurrently_without_losing_events() {
     assert_eq!(rows.len(), 8);
     assert!(rows.windows(2).all(|w| w[0].0 < w[1].0));
 }
+
+#[test]
+fn installing_removes_hooks_left_by_deleted_fay_data_directories() {
+    let f = Fixture::new();
+    let live = f.root.parent().unwrap().join("other fay/bin/fay-hook");
+    fs::create_dir_all(live.parent().unwrap()).unwrap();
+    fs::write(&live, "").unwrap();
+    let hook = |helper: &str| json!({"hooks":[{"type":"command","command":format!("'{helper}' --external-claude-event '/x' '/y'")}]});
+    fs::create_dir_all(&f.home).unwrap();
+    fs::write(
+        f.home.join("settings.json"),
+        serde_json::to_vec(&json!({"hooks":{"Stop":[
+            hook("/tmp/deleted fay/bin/fay-hook"),
+            hook(live.to_str().unwrap()),
+            {"hooks":[{"type":"command","command":"echo unrelated"}]}
+        ]}}))
+        .unwrap(),
+    )
+    .unwrap();
+    external::configure(&f.root, &f.home, Path::new("/usr/bin/true"), true).unwrap();
+    let commands: Vec<String> = read_settings(&f.home)["hooks"]["Stop"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["hooks"].as_array().unwrap().clone())
+        .map(|hook| hook["command"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !commands.iter().any(|c| c.contains("deleted fay")),
+        "{commands:?}"
+    );
+    assert!(
+        commands.iter().any(|c| c.contains("other fay")),
+        "another live Fay keeps its hook"
+    );
+    assert!(commands.iter().any(|c| c == "echo unrelated"));
+    assert!(
+        commands.iter().any(|c| c.contains("Fay data")),
+        "this Fay's own hook is installed"
+    );
+}
+
+#[test]
+fn only_the_default_data_directory_installs_hooks_without_being_asked() {
+    let f = Fixture::new();
+    assert!(!external::enabled_on_launch(&f.root));
+    external::configure(&f.root, &f.home, Path::new("/usr/bin/true"), true).unwrap();
+    assert!(
+        external::enabled_on_launch(&f.root),
+        "an explicit choice is kept"
+    );
+}

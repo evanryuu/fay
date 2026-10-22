@@ -119,7 +119,10 @@ pub fn configure(root: &Path, home: &Path, executable: &Path, enabled: bool) -> 
         entries.retain_mut(|entry| {
             if let Some(handlers) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
                 let count = handlers.len();
-                handlers.retain(|hook| hook["command"] != owned);
+                handlers.retain(|hook| {
+                    let command = hook["command"].as_str().unwrap_or_default();
+                    command != owned && !orphaned(command)
+                });
                 return handlers.len() == count || !handlers.is_empty();
             }
             true
@@ -178,10 +181,32 @@ pub fn configure(root: &Path, home: &Path, executable: &Path, enabled: bool) -> 
     Ok(())
 }
 
-pub fn enabled(root: &Path) -> bool {
+fn saved_choice(root: &Path) -> Option<bool> {
     fs::read_to_string(root.join("external-claude-enabled"))
+        .ok()
         .map(|s| s.trim() != "false")
-        .unwrap_or(true)
+}
+
+/// Whether hooks from this data directory should record events.
+pub fn enabled(root: &Path) -> bool {
+    saved_choice(root).unwrap_or(true)
+}
+
+/// Whether the app should install its hooks on launch. Only the default data directory opts in
+/// unasked: a temporary directory would leave a hook in the global settings that outlives it.
+pub fn enabled_on_launch(root: &Path) -> bool {
+    saved_choice(root).unwrap_or_else(|| root == crate::storage::default_root())
+}
+
+/// A hook another Fay data directory installed whose helper no longer exists, e.g. a deleted test directory.
+fn orphaned(command: &str) -> bool {
+    let Some((helper, _)) = command.split_once(&format!(" {FLAG} ")) else {
+        return false;
+    };
+    let Some(helper) = helper.strip_prefix('\'').and_then(|h| h.strip_suffix('\'')) else {
+        return false;
+    };
+    !Path::new(&helper.replace("'\\''", "'")).exists()
 }
 
 struct Lock(File);
