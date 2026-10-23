@@ -288,8 +288,8 @@ impl Workspace {
         .detach();
     }
 
-    /// 会话页顶部：这个会话关联了哪些工作项。没有关联时不占位置
-    pub(crate) fn linked_items_bar(
+    /// 会话页标题栏右侧、工具按钮下面：关联的工作项和它的 Slack 来源。没有关联时不占位置
+    pub(crate) fn linked_items_line(
         &self,
         task_id: &str,
         cx: &mut Context<Self>,
@@ -300,47 +300,62 @@ impl Workspace {
         if links.is_empty() && !creating {
             return None;
         }
+        let muted = cx.theme().muted_foreground;
         Some(
             h_flex()
-                .flex_wrap()
-                .gap_x_4()
-                .gap_y_1()
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
+                .justify_end()
+                .gap_4()
+                .min_w_0()
+                .max_w(rems(36.))
+                .overflow_hidden()
                 .text_xs()
                 .when(creating, |el| {
-                    el.child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("正在 Meegle 建单…"),
-                    )
+                    el.child(div().text_color(muted).child("正在 Meegle 建单…"))
                 })
                 .children(links.iter().map(|link| {
                     let key = link.item.key();
                     let (task_id, item) = (link.task_id.clone(), link.item.clone());
+                    let title = link.title.clone();
                     h_flex()
-                        .gap_2()
+                        .gap_1p5()
                         .min_w_0()
                         .child(
                             div()
-                                .text_color(cx.theme().muted_foreground)
+                                .flex_shrink_0()
+                                .text_color(muted)
                                 .child(link.item.tracker.label()),
                         )
-                        .child(div().max_w(rems(24.)).truncate().child(link.title.clone()))
-                        .when_some(link.url.clone(), |el, url| {
-                            el.child(
+                        .child(match link.url.clone() {
+                            Some(url) => {
                                 UrlLink::new(SharedString::from(format!("linked-url-{key}")))
                                     .href(url)
-                                    .child("打开"),
-                            )
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(title.clone())
+                                    .into_any_element()
+                            }
+                            None => div()
+                                .min_w_0()
+                                .truncate()
+                                .child(title.clone())
+                                .into_any_element(),
+                        })
+                        .when_some(link.slack_url.clone(), |el, url| {
+                            el.child(div().flex_shrink_0().text_color(muted).child("· 来自"))
+                                .child(
+                                    UrlLink::new(SharedString::from(format!("linked-slack-{key}")))
+                                        .href(url)
+                                        .flex_shrink_0()
+                                        .child("Slack 讨论"),
+                                )
                         })
                         .child(
                             Button::new(SharedString::from(format!("unlink-{key}")))
                                 .ghost()
                                 .xsmall()
-                                .label("取消关联")
+                                .icon(IconName::Close)
+                                .accessibility_label(format!("取消关联「{title}」"))
+                                .tooltip("取消关联")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.unlink_work_item(task_id.clone(), item.clone(), window, cx)
                                 })),

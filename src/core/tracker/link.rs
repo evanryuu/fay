@@ -25,6 +25,9 @@ pub struct Link {
     pub url: Option<String>,
     pub source: LinkSource,
     pub linked_ms: i64,
+    /// The Slack thread the item was written from, when the agent filed it from one.
+    #[serde(default)]
+    pub slack_url: Option<String>,
 }
 
 impl Link {
@@ -36,6 +39,7 @@ impl Link {
             url: item.url.clone(),
             source,
             linked_ms: crate::session::task::now_ms(),
+            slack_url: None,
         }
     }
 }

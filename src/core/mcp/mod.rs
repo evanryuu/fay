@@ -25,7 +25,7 @@ const INSTRUCTIONS: &str = "你运行在 fay 的一个会话里。fay 的工具�
 - 用户第一次交给你开发任务时（写代码、修 bug、做功能；提问、查资料、闲聊不算），开始动手前先调用 fay_conversation。只有它说「还没有决定需求单」并且列出了可用的项目管理工具时，才用一句话问用户：要新建一张需求单、关联一张已有的单，还是不需要。问完就等用户回答。用户说不需要，就调用 fay_decline_requirement 记下来。其他情况直接开始干活，不要提这件事。
 - fay_conversation 说用户已经表示不需要需求单时，不要再问；用户之后主动要求建单或关联，照常执行。
 - 用户要新建需求单时：根据任务内容起草标题和描述，给用户看过、用户确认后再调用 fay_create_requirement。
-- 用户贴 Slack 讨论链接、要建需求时：先用 fay_read_slack_thread 读完整讨论；整理出标题（30 字以内）和描述（## 背景、## 目标、## 验收标准、## 影响范围，只用讨论里的信息，不知道的写「待确认」，不编造数字和日期）；把草稿给用户看，用户确认后再调用 fay_create_requirement。建好后把链接告诉用户。
+- 用户贴 Slack 讨论链接、要建需求时：先用 fay_read_slack_thread 读完整讨论；整理出标题（30 字以内）和描述（## 背景、## 目标、## 验收标准、## 影响范围，只用讨论里的信息，不知道的写「待确认」，不编造数字和日期）；把草稿给用户看，用户确认后再调用 fay_create_requirement，并把这条讨论的链接作为 slack_url 传进去。建好后把链接告诉用户。
 - 用户贴 Meegle 工作项链接、要开始做时：用 fay_work_item 读完整需求，再用 fay_link_work_item 把它关联到当前会话。
 - 建单、关联、写评论都是团队可见的写操作，没有用户明确同意不要调用。
 - 需求模板第一次使用时要用户提供模板单链接（template_url），之后 fay 会记住。
@@ -166,6 +166,7 @@ impl Server {
                 &arg("title")?,
                 arguments["description"].as_str().unwrap_or_default(),
                 arguments["template_url"].as_str(),
+                arguments["slack_url"].as_str(),
             ),
             "fay_decline_requirement" => {
                 self.store.decline_requirement(&self.task_id)?;
@@ -264,7 +265,14 @@ impl Server {
         title: &str,
         description: &str,
         template_url: Option<&str>,
+        slack_url: Option<&str>,
     ) -> Result<String> {
+        // Checked before filing: once the item exists in Meegle a bad link can no longer stop it.
+        let slack_url = match slack_url.map(str::trim).filter(|u| !u.is_empty()) {
+            Some(url) if slack::parse_permalink(url).is_some() => Some(url.to_owned()),
+            Some(url) => bail!("slack_url 不是 Slack 消息链接：{url}"),
+            None => None,
+        };
         let template_url = match template_url.map(str::trim).filter(|u| !u.is_empty()) {
             Some(text) => bare_url(text),
             None => self.store.tracker_template(TrackerKind::Meegle)?.context(
@@ -281,10 +289,11 @@ impl Server {
         let item = created.item.context("Meegle 没有返回新建的工作项")?;
         // The item exists now; local bookkeeping failures are reported, never turned into "failed".
         let mut warnings = created.warnings;
-        if let Err(error) =
-            self.store
-                .link_work_item(&Link::new(&self.task_id, &item, LinkSource::Created))
-        {
+        let link = Link {
+            slack_url,
+            ..Link::new(&self.task_id, &item, LinkSource::Created)
+        };
+        if let Err(error) = self.store.link_work_item(&link) {
             warnings.push(format!("没能关联到当前会话：{error:#}"));
         }
         let _ = self
@@ -415,6 +424,7 @@ fn tool_definitions() -> Value {
                     "title": text("需求标题"),
                     "description": text("Markdown 描述：背景、目标、验收标准、影响范围"),
                     "template_url": text("需求模板单的链接；不传就用上次用过的模板"),
+                    "slack_url": text("需求是从 Slack 讨论整理来的，就传这条讨论的链接；fay 会在会话页显示来源"),
                 },
                 "required": ["title"],
             },
