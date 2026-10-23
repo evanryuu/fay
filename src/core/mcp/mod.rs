@@ -27,6 +27,7 @@ const INSTRUCTIONS: &str = "你运行在 fay 的一个会话里。fay 的工具�
 - 用户要新建需求单时：根据任务内容起草标题和描述，给用户看过、用户确认后再调用 fay_create_requirement。
 - 用户贴 Slack 讨论链接、要建需求时：先用 fay_read_slack_thread 读完整讨论；整理出标题（30 字以内）和描述（## 背景、## 目标、## 验收标准、## 影响范围，只用讨论里的信息，不知道的写「待确认」，不编造数字和日期）；把草稿给用户看，用户确认后再调用 fay_create_requirement，并把这条讨论的链接作为 slack_url 传进去。建好后把链接告诉用户。
 - 用户贴 Meegle 工作项链接、要开始做时：用 fay_work_item 读完整需求，再用 fay_link_work_item 把它关联到当前会话。
+- 会话关联了需求单时，每做完一件需要让同事知道的事（例如发布到 canary 或生产、MR 已合入、bug 已修复、方案有变化），起草一句进度评论，写清改了什么、现在到了哪一步，例如「优化了基金详情页样式，已发布到 canary」。把草稿给用户看，问一句要不要评论到需求单，用户同意后再调用 fay_comment_work_item（不传 url 就会发到这个会话的需求单）。只是本地改了代码、还没有发布或合入的，不要问。
 - 建单、关联、写评论都是团队可见的写操作，没有用户明确同意不要调用。
 - 需求模板第一次使用时要用户提供模板单链接（template_url），之后 fay 会记住。
 - fay_create_requirement 被中断、超时或报「结果不确定」时，先用 fay_conversation 看单是不是已经建好，不要直接重试，否则会建出两张单。";
@@ -178,12 +179,21 @@ impl Server {
                 })
             }
             "fay_comment_work_item" => {
-                let reference = self.resolve(&arg("url")?)?;
                 let markdown = arg("markdown")?;
+                let (reference, title) = match arg("url") {
+                    Ok(url) => (self.resolve(&url)?, None),
+                    Err(_) => match self.store.requirement(&self.task_id)? {
+                        Requirement::Linked(link) => (link.item, Some(link.title)),
+                        _ => bail!("这个会话还没有关联需求单。请传 url 指定要评论的工作项。"),
+                    },
+                };
                 self.tracker(reference.tracker)?
                     .comment(&reference, &markdown, WriteMode::Execute)
                     .context("评论可能已经发出，先在 Meegle 上看一眼再决定要不要重发")?;
-                Ok("评论已发出。".into())
+                Ok(match title {
+                    Some(title) => format!("评论已发到需求单「{title}」。"),
+                    None => "评论已发出。".into(),
+                })
             }
             _ => bail!("没有这个工具：{name}"),
         }
@@ -439,8 +449,8 @@ fn tool_definitions() -> Value {
             "description": "在工作项下发一条评论。团队可见，先让用户确认内容。",
             "inputSchema": {
                 "type": "object",
-                "properties": { "url": text("工作项链接"), "markdown": text("评论内容，Markdown") },
-                "required": ["url", "markdown"],
+                "properties": { "url": text("工作项链接；不传就评论到当前会话的需求单"), "markdown": text("评论内容，Markdown") },
+                "required": ["markdown"],
             },
         },
     ])
