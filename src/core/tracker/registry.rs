@@ -125,6 +125,7 @@ mod tests {
             _: &ItemRef,
             _: &str,
             _: &str,
+            _: &[String],
             _: WriteMode,
         ) -> Result<Created> {
             bail!("unused")

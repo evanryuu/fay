@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct FakeMeegle {
     created: Mutex<Vec<(ItemRef, String)>>,
+    roles: Mutex<Vec<Vec<String>>>,
     comments: Mutex<Vec<(ItemRef, String)>>,
 }
 
@@ -59,12 +60,14 @@ impl Tracker for FakeMeegle {
         template: &ItemRef,
         title: &str,
         _: &str,
+        roles: &[String],
         _: WriteMode,
     ) -> Result<Created> {
         self.created
             .lock()
             .unwrap()
             .push((template.clone(), title.into()));
+        self.roles.lock().unwrap().push(roles.to_vec());
         Ok(Created {
             item: Some(work_item("99", title)),
             warnings: vec![],
@@ -166,7 +169,7 @@ fn creating_without_a_template_asks_for_one_then_remembers_it() {
     let (text, error) = call(
         &h.server,
         "fay_create_requirement",
-        json!({"title":"上传失败提示"}),
+        json!({"roles":["H5"],"title":"上传失败提示"}),
     );
     assert!(error && text.contains("template_url"), "{text}");
     assert!(h.meegle.created.lock().unwrap().is_empty());
@@ -175,7 +178,7 @@ fn creating_without_a_template_asks_for_one_then_remembers_it() {
     let (text, error) = call(
         &h.server,
         "fay_create_requirement",
-        json!({"title":"上传失败提示","description":"背景","template_url":format!("模板：<{template}>")}),
+        json!({"roles":["H5"],"title":"上传失败提示","description":"背景","template_url":format!("模板：<{template}>")}),
     );
     assert!(!error, "{text}");
     assert!(text.contains("detail/99"), "{text}");
@@ -202,10 +205,35 @@ fn creating_without_a_template_asks_for_one_then_remembers_it() {
     let (_, error) = call(
         &h.server,
         "fay_create_requirement",
-        json!({"title":"第二个"}),
+        json!({"roles":["H5"],"title":"第二个"}),
     );
     assert!(!error);
     assert_eq!(h.meegle.created.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn creating_requires_the_roles_the_agent_analysed_and_passes_them_through() {
+    let h = harness();
+    let template = "https://meegle.example.com/demo/story/detail/1001";
+    for arguments in [
+        json!({"title":"没分析角色","template_url":template}),
+        json!({"title":"没分析角色","template_url":template,"roles":[" "]}),
+    ] {
+        let (text, error) = call(&h.server, "fay_create_requirement", arguments);
+        assert!(error && text.contains("roles"), "{text}");
+    }
+    assert!(h.meegle.created.lock().unwrap().is_empty());
+
+    let (text, error) = call(
+        &h.server,
+        "fay_create_requirement",
+        json!({"title":"只改前端","template_url":template,"roles":["Product Manager"," H5 "]}),
+    );
+    assert!(!error, "{text}");
+    assert_eq!(
+        h.meegle.roles.lock().unwrap()[0],
+        vec!["Product Manager".to_string(), "H5".to_string()]
+    );
 }
 
 #[test]
@@ -215,7 +243,7 @@ fn a_requirement_filed_from_slack_keeps_the_thread_and_a_wrong_link_files_nothin
     let (text, error) = call(
         &h.server,
         "fay_create_requirement",
-        json!({"title":"从 Slack 来的","template_url":template,"slack_url":"https://example.com/not-slack"}),
+        json!({"roles":["H5"],"title":"从 Slack 来的","template_url":template,"slack_url":"https://example.com/not-slack"}),
     );
     assert!(error && text.contains("slack_url"), "{text}");
     assert!(h.meegle.created.lock().unwrap().is_empty());
@@ -224,7 +252,7 @@ fn a_requirement_filed_from_slack_keeps_the_thread_and_a_wrong_link_files_nothin
     let (text, error) = call(
         &h.server,
         "fay_create_requirement",
-        json!({"title":"从 Slack 来的","template_url":template,"slack_url":thread}),
+        json!({"roles":["H5"],"title":"从 Slack 来的","template_url":template,"slack_url":thread}),
     );
     assert!(!error, "{text}");
     let links = h.server.store.links_for_task("task-1").unwrap().links;
@@ -280,7 +308,7 @@ fn an_unlinked_conversation_lists_the_trackers_the_agent_can_offer() {
     call(
         &h.server,
         "fay_create_requirement",
-        json!({"title":"后来又要了","template_url":template}),
+        json!({"roles":["H5"],"title":"后来又要了","template_url":template}),
     );
     let (text, _) = call(&h.server, "fay_conversation", json!({}));
     assert!(
