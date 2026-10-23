@@ -336,3 +336,21 @@ fn tool_failures_are_readable_results() {
     let (text, error) = call(&h.server, "no_such_tool", json!({}));
     assert!(error && text.contains("没有这个工具"), "{text}");
 }
+
+#[test]
+fn the_prompt_hint_only_nudges_an_undecided_conversation_with_a_tracker() {
+    let slack = "https://x.slack.com/archives/C0123456789/p1792580000280199 处理下这个问题";
+    let hint = requirement_hint(&Requirement::Undecided, true, slack).unwrap();
+    assert!(
+        hint.contains("mcp__fay__fay_conversation") && hint.contains("fay_read_slack_thread"),
+        "{hint}"
+    );
+    let plain = requirement_hint(&Requirement::Undecided, true, "修一下登录页").unwrap();
+    assert!(!plain.contains("Slack"), "{plain}");
+
+    assert_eq!(
+        requirement_hint(&Requirement::Undecided, false, slack),
+        None
+    );
+    assert_eq!(requirement_hint(&Requirement::Declined, true, slack), None);
+}

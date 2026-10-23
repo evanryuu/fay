@@ -368,6 +368,31 @@ pub fn serve(data_root: &Path, task_id: String) -> Result<()> {
     server.run(stdin.lock(), std::io::stdout())
 }
 
+/// Entry point for `fay --prompt-hint <data root> <task id>`, a UserPromptSubmit hook. Agents skim past
+/// MCP instructions among other servers', so the first step is repeated next to the user's message.
+pub fn prompt_hint(data_root: &Path, task_id: &str, payload: &str) -> Option<String> {
+    let store = Store::open(data_root).ok()?;
+    let has_tracker = !Trackers::detect(&store).is_empty();
+    let prompt = serde_json::from_str::<Value>(payload).ok()?["prompt"]
+        .as_str()?
+        .to_owned();
+    requirement_hint(&store.requirement(task_id).ok()?, has_tracker, &prompt)
+}
+
+fn requirement_hint(requirement: &Requirement, has_tracker: bool, prompt: &str) -> Option<String> {
+    if *requirement != Requirement::Undecided || !has_tracker {
+        return None;
+    }
+    let mut hint = "fay：这个会话还没有决定需求单。如果这条消息是开发任务（写代码、修 bug、做功能），动手前先调用 mcp__fay__fay_conversation，按 fay 的说明问用户要新建需求单、关联已有的单还是不需要。".to_owned();
+    if crate::tracker::link::urls(prompt)
+        .iter()
+        .any(|url| slack::parse_permalink(url).is_some())
+    {
+        hint.push_str("消息里的 Slack 讨论用 mcp__fay__fay_read_slack_thread 读取；如果要建需求单，把这条讨论的链接作为 slack_url 传给 fay_create_requirement。");
+    }
+    Some(hint)
+}
+
 fn not_set_up(tracker: &str) -> String {
     format!(
         "还没有可用的 {tracker}。请用户在 fay 的「待办」页填写团队的 {tracker} 地址，并安装、登录对应的命令行工具。"
