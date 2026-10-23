@@ -49,6 +49,25 @@ fn main() -> anyhow::Result<()> {
         }
         return fay::agent::record_notification(std::path::Path::new(&args[2]), &args[3], &payload);
     }
+    if args.get(1).is_some_and(|arg| arg == "--prompt-hint") {
+        use std::io::Read;
+        // A failing hook must never block the user's message, so every error just means no hint.
+        let mut payload = String::new();
+        if args.len() >= 4
+            && std::io::stdin()
+                .take(1024 * 1024)
+                .read_to_string(&mut payload)
+                .is_ok()
+            && let Some(hint) =
+                fay::mcp::prompt_hint(std::path::Path::new(&args[2]), &args[3], &payload)
+        {
+            println!(
+                "{}",
+                serde_json::json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": hint}})
+            );
+        }
+        return Ok(());
+    }
     if args.get(1).is_some_and(|arg| arg == "--mcp") {
         anyhow::ensure!(args.len() >= 4, "用法：fay --mcp <数据目录> <会话 ID>");
         return fay::mcp::serve(std::path::Path::new(&args[2]), args[3].clone());

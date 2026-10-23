@@ -129,6 +129,10 @@ pub fn launch(
             let hook = |event: &str| json!([{ "hooks": [{"type":"command", "command": format!("{} --agent-event {} {}", quote(&helper), quote(&event_file), event), "timeout": 5}] }]);
             let settings = run_root.join("claude-hooks.json");
             let mut hooks = json!({"SessionStart":hook("session"), "UserPromptSubmit":hook("prompt"), "Stop":hook("completed"), "StopFailure":hook("failed"), "PermissionRequest":hook("waiting"), "PostToolUse":hook("running"), "PostToolUseFailure":hook("running")});
+            hooks["UserPromptSubmit"][0]["hooks"]
+                .as_array_mut()
+                .expect("hook() builds a hooks array")
+                .push(json!({"type":"command", "command": format!("{} --prompt-hint {} {}", quote(&helper), quote(data_root), quote(Path::new(task.id()))), "timeout": 5}));
             hooks["Notification"] = json!([{ "matcher":"permission_prompt|elicitation_dialog", "hooks":[{"type":"command", "command":format!("{} --agent-event {} waiting",quote(&helper),quote(&event_file)), "timeout":5}]}]);
             fs::write(
                 &settings,
