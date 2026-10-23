@@ -156,11 +156,14 @@ pub trait Tracker: Send + Sync {
     -> Result<WriteOutcome>;
     /// Creates an item in the template's space by copying the template's choice fields (options,
     /// tags, priority) and replacing title and description. Free-text fields are not copied.
+    /// The creator takes exactly `roles` (names or keys of the template's roles), never the
+    /// template's own staffing; an unknown role fails before anything is written.
     fn create_from_template(
         &self,
         template: &ItemRef,
         title: &str,
         description: &str,
+        roles: &[String],
         mode: WriteMode,
     ) -> Result<Created>;
 }

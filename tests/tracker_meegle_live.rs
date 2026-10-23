@@ -69,6 +69,7 @@ fn creates_a_work_item_from_a_template() {
             &template,
             "[测试] fay 照模板建单，可删除",
             "fay 冒烟测试自动创建，验证复制模板字段。",
+            &["Product Manager".to_string()],
             WriteMode::Execute,
         )
         .expect("create");

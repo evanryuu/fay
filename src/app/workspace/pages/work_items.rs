@@ -155,10 +155,12 @@ impl Workspace {
                     anyhow::anyhow!("这不是当前 Meegle 租户的工作项链接：{template_url}")
                 })?;
                 // Meegle 的演练模式不做服务端校验，必填字段不全只会在真建时报错，报错原样给用户看
+                // 这里没有 agent 分析需求涉及哪些角色，所以不设角色，提醒用户去 Meegle 上补
                 let created = tracker.create_from_template(
                     &template,
                     &title,
                     &description,
+                    &[],
                     WriteMode::Execute,
                 )?;
                 let item = created

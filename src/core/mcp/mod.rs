@@ -25,7 +25,8 @@ const INSTRUCTIONS: &str = "你运行在 fay 的一个会话里。fay 的工具�
 - 用户第一次交给你开发任务时（写代码、修 bug、做功能；提问、查资料、闲聊不算），开始动手前先调用 fay_conversation。只有它说「还没有决定需求单」并且列出了可用的项目管理工具时，才用一句话问用户：要新建一张需求单、关联一张已有的单，还是不需要。问完就等用户回答。用户说不需要，就调用 fay_decline_requirement 记下来。其他情况直接开始干活，不要提这件事。
 - fay_conversation 说用户已经表示不需要需求单时，不要再问；用户之后主动要求建单或关联，照常执行。
 - 用户要新建需求单时：根据任务内容起草标题和描述，给用户看过、用户确认后再调用 fay_create_requirement。
-- 用户贴 Slack 讨论链接、要建需求时：先用 fay_read_slack_thread 读完整讨论；整理出标题（30 字以内）和描述（## 背景、## 目标、## 验收标准、## 影响范围，只用讨论里的信息，不知道的写「待确认」，不编造数字和日期）；把草稿给用户看，用户确认后再调用 fay_create_requirement，并把这条讨论的链接作为 slack_url 传进去。建好后把链接告诉用户。
+- 起草需求单时要分析这个需求实际涉及哪些角色：产品、后端、H5、客户端、Web、QA 各要不要，每个写一句理由（例如「只改前端输入框，不涉及后端」）。不要照抄模板单上的角色，模板上有人不代表这次需要。角色清单和标题、描述一起给用户确认，确认后作为 roles 传给 fay_create_requirement；角色名不对时 fay 会报错并列出模板里可选的角色名，按列表改过再传。
+- 用户贴 Slack 讨论链接、要建需求时：先用 fay_read_slack_thread 读完整讨论；整理出标题（30 字以内）、描述（## 背景、## 目标、## 验收标准、## 影响范围，只用讨论里的信息，不知道的写「待确认」，不编造数字和日期）和涉及的角色；把草稿给用户看，用户确认后再调用 fay_create_requirement，并把这条讨论的链接作为 slack_url 传进去。建好后把链接告诉用户。
 - 用户贴 Meegle 工作项链接、要开始做时：用 fay_work_item 读完整需求，再用 fay_link_work_item 把它关联到当前会话。
 - 会话关联了需求单时，每做完一件需要让同事知道的事（例如发布到 canary 或生产、MR 已合入、bug 已修复、方案有变化），起草一句进度评论，写清改了什么、现在到了哪一步，例如「优化了基金详情页样式，已发布到 canary」。把草稿给用户看，问一句要不要评论到需求单，用户同意后再调用 fay_comment_work_item（不传 url 就会发到这个会话的需求单）。只是本地改了代码、还没有发布或合入的，不要问。
 - 建单、关联、写评论都是团队可见的写操作，没有用户明确同意不要调用。
@@ -166,6 +167,7 @@ impl Server {
             "fay_create_requirement" => self.create_requirement(
                 &arg("title")?,
                 arguments["description"].as_str().unwrap_or_default(),
+                &roles(arguments)?,
                 arguments["template_url"].as_str(),
                 arguments["slack_url"].as_str(),
             ),
@@ -274,6 +276,7 @@ impl Server {
         &self,
         title: &str,
         description: &str,
+        roles: &[String],
         template_url: Option<&str>,
         slack_url: Option<&str>,
     ) -> Result<String> {
@@ -294,6 +297,7 @@ impl Server {
             &template,
             title,
             description,
+            roles,
             WriteMode::Execute,
         )?;
         let item = created.item.context("Meegle 没有返回新建的工作项")?;
@@ -407,6 +411,25 @@ fn bare_url(text: &str) -> String {
         .to_string()
 }
 
+/// Required and non-empty, so the agent has to decide which roles this requirement involves.
+fn roles(arguments: &Value) -> Result<Vec<String>> {
+    let roles: Vec<String> = arguments["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+        .map(str::to_string)
+        .collect();
+    if roles.is_empty() {
+        bail!(
+            "缺少参数 roles。先分析这个需求涉及哪些角色（产品、后端、H5、客户端、Web、QA），和用户确认后作为 roles 传进来，不要照抄模板单上的角色。"
+        );
+    }
+    Ok(roles)
+}
+
 fn write_line(writer: &mut impl Write, value: &Value) -> Result<()> {
     writer.write_all(value.to_string().as_bytes())?;
     writer.write_all(b"\n")?;
@@ -452,7 +475,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "fay_create_requirement",
-            "description": "照需求模板新建一张需求单并关联到当前会话：复制模板的选项、标签和优先级，规划迭代取最近一期，模板里有人的角色设为当前用户。团队可见，先让用户确认标题和描述。中断或超时后先用 fay_conversation 确认有没有建成，再决定是否重试。",
+            "description": "照需求模板新建一张需求单并关联到当前会话：复制模板的选项、标签和优先级，规划迭代取最近一期，roles 里的角色设为当前用户（不照抄模板单上的角色）。团队可见，先让用户确认标题、描述和角色。中断或超时后先用 fay_conversation 确认有没有建成，再决定是否重试。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -460,8 +483,13 @@ fn tool_definitions() -> Value {
                     "description": text("Markdown 描述：背景、目标、验收标准、影响范围"),
                     "template_url": text("需求模板单的链接；不传就用上次用过的模板"),
                     "slack_url": text("需求是从 Slack 讨论整理来的，就传这条讨论的链接；fay 会在会话页显示来源"),
+                    "roles": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "这个需求实际涉及的角色名，按需求内容分析得出、用户确认过，例如 [\"Product Manager\", \"H5\"]",
+                    },
                 },
-                "required": ["title"],
+                "required": ["title", "roles"],
             },
         },
         {

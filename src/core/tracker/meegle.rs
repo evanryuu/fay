@@ -357,6 +357,7 @@ impl Tracker for Meegle {
         template: &ItemRef,
         title: &str,
         description: &str,
+        roles: &[String],
         mode: WriteMode,
     ) -> Result<Created> {
         if title.trim().is_empty() {
@@ -379,6 +380,7 @@ impl Tracker for Meegle {
             .context("需求模板缺少流程模板 ID，无法照它建单")?;
         let type_key =
             id_text(&attribute["work_item_type"]["key"]).context("需求模板缺少工作项类型")?;
+        let role_keys = template_role_keys(attribute, roles)?;
         let space = self.space(&template.space)?;
         let mut warnings = Vec::new();
         // The sprint is optional for the API; a lookup problem must not block creating the item.
@@ -445,17 +447,10 @@ impl Tracker for Meegle {
         let id = id_text(&response["work_item_id"])
             .or_else(|| id_text(&response["data"]["work_item_id"]))
             .ok_or_else(|| CreateUncertain(response.to_string()))?;
-        // The template names which roles must be staffed; the person creating the item takes them.
-        let roles: Vec<String> = attribute["role_members"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|role| role["members"].as_array().is_some_and(|m| !m.is_empty()))
-            .filter_map(|role| id_text(&role["key"]))
-            .collect();
-        if !roles.is_empty()
-            && let Err(error) = self.assign_self(&space.key, &id, &roles)
-        {
+        if role_keys.is_empty() {
+            warnings
+                .push("没有指定角色，需求单上的角色都是空的，请在 Meegle 上按需求补上。".into());
+        } else if let Err(error) = self.assign_self(&space.key, &id, &role_keys) {
             warnings.push(format!("单已建好，但设置角色失败：{error:#}"));
         }
         // A custom type's raw key makes a URL that 404s, so no URL beats a wrong one.
@@ -698,6 +693,37 @@ fn id_text(value: &Value) -> Option<String> {
     non_empty(text(value))
 }
 
+/// Maps the requested role names (or keys) onto the template's role keys, case-insensitively.
+fn template_role_keys(attribute: &Value, wanted: &[String]) -> Result<Vec<String>> {
+    let available: Vec<(String, String)> = attribute["role_members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|role| Some((id_text(&role["key"])?, text(&role["name"]))))
+        .collect();
+    let mut keys = Vec::new();
+    let mut unknown = Vec::new();
+    for name in wanted.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        match available
+            .iter()
+            .find(|(key, label)| key.eq_ignore_ascii_case(name) || label.eq_ignore_ascii_case(name))
+        {
+            Some((key, _)) if !keys.contains(key) => keys.push(key.clone()),
+            Some(_) => {}
+            None => unknown.push(name.to_string()),
+        }
+    }
+    if !unknown.is_empty() {
+        let names: Vec<&str> = available.iter().map(|(_, label)| label.as_str()).collect();
+        bail!(
+            "需求模板里没有这些角色：{}。可选的角色：{}",
+            unknown.join("、"),
+            names.join("、")
+        );
+    }
+    Ok(keys)
+}
+
 fn non_empty(value: String) -> Option<String> {
     (!value.trim().is_empty()).then_some(value)
 }
@@ -851,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn create_from_template_copies_choices_not_text_and_takes_template_roles() {
+    fn create_from_template_copies_choices_not_text_and_takes_only_the_requested_roles() {
         let (tracker, runner) = meegle(
             ScriptedRunner::default()
                 .on(&["workitem", "get"], TEMPLATE)
@@ -867,6 +893,7 @@ mod tests {
                 &ItemRef::new(TrackerKind::Meegle, "p_demo", "1001"),
                 "  上传失败提示  ",
                 "背景：没有提示",
+                &["developer".to_string()],
                 WriteMode::Execute,
             )
             .unwrap();
@@ -916,15 +943,15 @@ mod tests {
             );
         }
 
-        // Only roles the template staffs are taken by the creator.
+        // The creator takes the requested role, not the one the template happens to staff.
         let update = runner
             .calls()
             .into_iter()
             .find(|c| c[1] == "update")
             .unwrap();
         let params = &update[update.iter().position(|a| a == "--params").unwrap() + 1];
-        assert!(params.contains("role_pm") && params.contains("me-key"));
-        assert!(!params.contains("role_dev"));
+        assert!(params.contains("role_dev") && params.contains("me-key"));
+        assert!(!params.contains("role_pm"));
     }
 
     #[test]
@@ -941,6 +968,7 @@ mod tests {
                 &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
                 "t",
                 "",
+                &["Developer".to_string()],
                 WriteMode::DryRun,
             )
             .unwrap();
@@ -969,12 +997,69 @@ mod tests {
                 &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
                 "t",
                 "",
+                &["Developer".to_string()],
                 WriteMode::Execute,
             )
             .unwrap();
         assert_eq!(created.item.unwrap().reference.id, "7");
         assert_eq!(created.warnings.len(), 1);
         assert!(created.warnings[0].contains("未登录"));
+    }
+
+    #[test]
+    fn an_unknown_role_fails_before_the_item_is_created_and_lists_the_choices() {
+        let (tracker, runner) = meegle(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], TEMPLATE)
+                .on(&["project", "search"], SPACE),
+        );
+        let error = tracker
+            .create_from_template(
+                &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
+                "t",
+                "",
+                &["后端".to_string()],
+                WriteMode::Execute,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("后端") && error.contains("Product Manager、Developer"),
+            "{error}"
+        );
+        assert!(runner.calls().iter().all(|c| c[1] != "create"));
+    }
+
+    #[test]
+    fn creating_without_roles_assigns_nobody_and_says_so() {
+        let (tracker, runner) = meegle(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], TEMPLATE)
+                .on(&["project", "search"], SPACE)
+                .on(&["workitem", "query"], SPRINTS)
+                .on(&["workitem", "create"], r#"{"work_item_id":99}"#)
+                .on(&["meta-types"], TYPES),
+        );
+        let created = tracker
+            .create_from_template(
+                &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
+                "t",
+                "",
+                &[],
+                WriteMode::Execute,
+            )
+            .unwrap();
+        assert!(
+            created.warnings[0].contains("没有指定角色"),
+            "{:?}",
+            created.warnings
+        );
+        assert!(
+            runner
+                .calls()
+                .iter()
+                .all(|c| c[1] != "update" && c[0] != "user")
+        );
     }
 
     #[test]
@@ -994,6 +1079,7 @@ mod tests {
                 &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
                 "t",
                 "",
+                &[],
                 WriteMode::Execute,
             )
             .unwrap_err()
@@ -1012,6 +1098,7 @@ mod tests {
             &ItemRef::new(TrackerKind::Meegle, "p_demo", "1"),
             "t",
             "",
+            &["Developer".to_string()],
             WriteMode::Execute,
         )
     }
