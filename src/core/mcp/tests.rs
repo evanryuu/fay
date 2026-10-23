@@ -199,6 +199,29 @@ fn creating_without_a_template_asks_for_one_then_remembers_it() {
 }
 
 #[test]
+fn a_requirement_filed_from_slack_keeps_the_thread_and_a_wrong_link_files_nothing() {
+    let h = harness();
+    let template = "https://meegle.example.com/demo/story/detail/1001";
+    let (text, error) = call(
+        &h.server,
+        "fay_create_requirement",
+        json!({"title":"从 Slack 来的","template_url":template,"slack_url":"https://example.com/not-slack"}),
+    );
+    assert!(error && text.contains("slack_url"), "{text}");
+    assert!(h.meegle.created.lock().unwrap().is_empty());
+
+    let thread = "https://x.slack.com/archives/C0123456789/p1792580000280199";
+    let (text, error) = call(
+        &h.server,
+        "fay_create_requirement",
+        json!({"title":"从 Slack 来的","template_url":template,"slack_url":thread}),
+    );
+    assert!(!error, "{text}");
+    let links = h.server.store.links_for_task("task-1").unwrap().links;
+    assert_eq!(links[0].slack_url.as_deref(), Some(thread));
+}
+
+#[test]
 fn an_unlinked_conversation_lists_the_trackers_the_agent_can_offer() {
     let h = harness();
     let (text, _) = call(&h.server, "fay_conversation", json!({}));

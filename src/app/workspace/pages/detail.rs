@@ -20,8 +20,6 @@ impl Workspace {
         let conversation = v_flex()
             .size_full()
             .min_h_0()
-            .children(self.linked_items_bar(view.task.id(), cx))
-            // 上方可能有关联栏，终端只占剩下的高度
             .when_some(view.agent_terminal.clone(), |el, terminal| {
                 el.child(div().flex_1().min_h_0().child(terminal))
             })
@@ -170,125 +168,156 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap_1()
+                        v_flex()
+                            .flex_shrink_0()
+                            .items_end()
+                            .gap_0p5()
                             .child(
-                                Button::new("toggle-code")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::PanelRight)
-                                    .selected(view.show_code)
-                                    .toggled(view.show_code)
-                                    .accessibility_label(if view.show_code {
-                                        "收起文件与编辑器"
-                                    } else {
-                                        "打开文件与编辑器"
-                                    })
-                                    .tooltip(if view.show_code {
-                                        "收起文件与编辑器"
-                                    } else {
-                                        "文件与编辑器"
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(ix) = this.index() {
-                                            this.tasks[ix].show_code = !this.tasks[ix].show_code;
-                                            if this.tasks[ix].show_code {
-                                                let id = this.tasks[ix].task.id().to_owned();
-                                                this.refresh_files(id, window, cx);
-                                            }
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("toggle-terminal")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::SquareTerminal)
-                                    .selected(view.shown_terminal().is_some())
-                                    .toggled(view.shown_terminal().is_some())
-                                    .disabled(
-                                        !view.shown_terminal().is_some()
-                                            && (view.archiving || view.task.is_archived()),
-                                    )
-                                    .accessibility_label(if view.shown_terminal().is_some() {
-                                        "收起终端"
-                                    } else {
-                                        "打开终端"
-                                    })
-                                    .tooltip(if view.shown_terminal().is_some() {
-                                        "收起终端，里面的进程继续运行"
-                                    } else {
-                                        "在工作目录打开终端"
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_terminal(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(self.rename_action(ix, cx))
-                            .child(self.pending_action(ix, cx))
-                            .child(
-                                Button::new("copy-worktree")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Copy)
-                                    .accessibility_label("复制工作目录路径")
-                                    .tooltip("复制工作目录路径")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(ix) = this.index() {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                this.tasks[ix]
-                                                    .task
-                                                    .worktree()
-                                                    .to_string_lossy()
-                                                    .into_owned(),
-                                            ));
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("finish-conversation")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::CircleCheck)
-                                    .accessibility_label("完成并归档…")
-                                    .tooltip("完成并归档…")
-                                    .disabled(view.archiving)
-                                    .on_click(cx.listener({
-                                        let id = view.task.id().to_owned();
-                                        move |this, _, window, cx| {
-                                            this.request_archive(
-                                                &id,
-                                                Closure::Completed,
-                                                window,
-                                                cx,
+                                h_flex()
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("toggle-code")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::PanelRight)
+                                                    .selected(view.show_code)
+                                                    .toggled(view.show_code)
+                                                    .accessibility_label(if view.show_code {
+                                                        "收起文件与编辑器"
+                                                    } else {
+                                                        "打开文件与编辑器"
+                                                    })
+                                                    .tooltip(if view.show_code {
+                                                        "收起文件与编辑器"
+                                                    } else {
+                                                        "文件与编辑器"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            if let Some(ix) = this.index() {
+                                                                this.tasks[ix].show_code =
+                                                                    !this.tasks[ix].show_code;
+                                                                if this.tasks[ix].show_code {
+                                                                    let id = this.tasks[ix]
+                                                                        .task
+                                                                        .id()
+                                                                        .to_owned();
+                                                                    this.refresh_files(
+                                                                        id, window, cx,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
                                             )
-                                        }
-                                    })),
+                                            .child(
+                                                Button::new("toggle-terminal")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::SquareTerminal)
+                                                    .selected(view.shown_terminal().is_some())
+                                                    .toggled(view.shown_terminal().is_some())
+                                                    .disabled(
+                                                        !view.shown_terminal().is_some()
+                                                            && (view.archiving
+                                                                || view.task.is_archived()),
+                                                    )
+                                                    .accessibility_label(
+                                                        if view.shown_terminal().is_some() {
+                                                            "收起终端"
+                                                        } else {
+                                                            "打开终端"
+                                                        },
+                                                    )
+                                                    .tooltip(if view.shown_terminal().is_some() {
+                                                        "收起终端，里面的进程继续运行"
+                                                    } else {
+                                                        "在工作目录打开终端"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.toggle_terminal(window, cx)
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(self.rename_action(ix, cx))
+                                            .child(self.pending_action(ix, cx))
+                                            .child(
+                                                Button::new("copy-worktree")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Copy)
+                                                    .accessibility_label("复制工作目录路径")
+                                                    .tooltip("复制工作目录路径")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(ix) = this.index() {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    this.tasks[ix]
+                                                                        .task
+                                                                        .worktree()
+                                                                        .to_string_lossy()
+                                                                        .into_owned(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("finish-conversation")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::CircleCheck)
+                                                    .accessibility_label("完成并归档…")
+                                                    .tooltip("完成并归档…")
+                                                    .disabled(view.archiving)
+                                                    .on_click(cx.listener({
+                                                        let id = view.task.id().to_owned();
+                                                        move |this, _, window, cx| {
+                                                            this.request_archive(
+                                                                &id,
+                                                                Closure::Completed,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("archive-conversation")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(gpui_kit::assets::IconName::Archive)
+                                                    .accessibility_label("归档…")
+                                                    .tooltip("归档…")
+                                                    .disabled(view.archiving)
+                                                    .on_click(cx.listener({
+                                                        let id = view.task.id().to_owned();
+                                                        move |this, _, window, cx| {
+                                                            this.request_archive(
+                                                                &id,
+                                                                Closure::Archived,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        }
+                                                    })),
+                                            ),
+                                    ),
                             )
-                            .child(
-                                Button::new("archive-conversation")
-                                    .ghost()
-                                    .small()
-                                    .icon(gpui_kit::assets::IconName::Archive)
-                                    .accessibility_label("归档…")
-                                    .tooltip("归档…")
-                                    .disabled(view.archiving)
-                                    .on_click(cx.listener({
-                                        let id = view.task.id().to_owned();
-                                        move |this, _, window, cx| {
-                                            this.request_archive(&id, Closure::Archived, window, cx)
-                                        }
-                                    })),
-                            ),
+                            .children(self.linked_items_line(view.task.id(), cx)),
                     ),
             )
             .child(div().flex_1().min_h_0().child(body))
