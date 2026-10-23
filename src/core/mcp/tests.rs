@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct FakeMeegle {
     created: Mutex<Vec<(ItemRef, String)>>,
+    comments: Mutex<Vec<(ItemRef, String)>>,
 }
 
 fn work_item(id: &str, title: &str) -> WorkItem {
@@ -38,7 +39,16 @@ impl Tracker for FakeMeegle {
     fn resolve_url(&self, url: &str) -> Result<Option<ItemRef>> {
         Ok(parse_url(url).map(|p| ItemRef::new(TrackerKind::Meegle, "p_demo", p.id)))
     }
-    fn comment(&self, _: &ItemRef, _: &str, mode: WriteMode) -> Result<WriteOutcome> {
+    fn comment(
+        &self,
+        reference: &ItemRef,
+        markdown: &str,
+        mode: WriteMode,
+    ) -> Result<WriteOutcome> {
+        self.comments
+            .lock()
+            .unwrap()
+            .push((reference.clone(), markdown.into()));
         Ok(WriteOutcome {
             executed: mode == WriteMode::Execute,
             response: json!({}),
@@ -219,6 +229,33 @@ fn a_requirement_filed_from_slack_keeps_the_thread_and_a_wrong_link_files_nothin
     assert!(!error, "{text}");
     let links = h.server.store.links_for_task("task-1").unwrap().links;
     assert_eq!(links[0].slack_url.as_deref(), Some(thread));
+}
+
+#[test]
+fn a_comment_without_a_url_goes_to_the_conversation_requirement() {
+    let h = harness();
+    let (text, error) = call(
+        &h.server,
+        "fay_comment_work_item",
+        json!({"markdown":"已发布到 canary"}),
+    );
+    assert!(error && text.contains("url"), "{text}");
+    assert!(h.meegle.comments.lock().unwrap().is_empty());
+
+    call(
+        &h.server,
+        "fay_link_work_item",
+        json!({"url":"https://meegle.example.com/demo/story/detail/7"}),
+    );
+    let (text, error) = call(
+        &h.server,
+        "fay_comment_work_item",
+        json!({"markdown":"优化了基金详情页样式，已发布到 canary"}),
+    );
+    assert!(!error && text.contains("已有需求"), "{text}");
+    let comments = h.meegle.comments.lock().unwrap();
+    assert_eq!(comments[0].0.id, "7");
+    assert_eq!(comments[0].1, "优化了基金详情页样式，已发布到 canary");
 }
 
 #[test]
