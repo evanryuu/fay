@@ -128,7 +128,7 @@ pub fn configure(root: &Path, home: &Path, executable: &Path, enabled: bool) -> 
             true
         });
         if enabled {
-            let mut entry = json!({"hooks":[{"type":"command","command":owned,"timeout":2}]});
+            let mut entry = json!({"hooks":[{"type":"command","command":owned,"timeout":10}]});
             if *event == "Notification" {
                 entry["matcher"] =
                     "permission_prompt|elicitation_dialog|elicitation_url_dialog".into();
@@ -140,10 +140,16 @@ pub fn configure(root: &Path, home: &Path, executable: &Path, enabled: bool) -> 
     if enabled {
         let helper = root.join("bin/fay-hook");
         fs::create_dir_all(helper.parent().unwrap())?;
-        let temporary = helper.with_extension(uuid::Uuid::new_v4().to_string());
-        fs::copy(executable, &temporary)?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
-        fs::rename(temporary, helper)?;
+        // macOS checks a new executable's signature on its first run, which can outlast the hook timeout, so keep an identical helper.
+        let unchanged = fs::metadata(&helper).ok().map(|m| m.len())
+            == fs::metadata(executable).ok().map(|m| m.len())
+            && fs::read(&helper).ok() == Some(fs::read(executable)?);
+        if !unchanged {
+            let temporary = helper.with_extension(uuid::Uuid::new_v4().to_string());
+            fs::copy(executable, &temporary)?;
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
+            fs::rename(temporary, helper)?;
+        }
     }
     let mut bytes = serde_json::to_vec_pretty(&value)?;
     bytes.push(b'\n');
