@@ -464,3 +464,24 @@ fn only_the_default_data_directory_installs_hooks_without_being_asked() {
         "an explicit choice is kept"
     );
 }
+
+#[test]
+fn relaunching_keeps_an_identical_hook_helper_and_replaces_a_changed_one() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    let helper = f.root.join("bin/fay-hook");
+    external::configure(&f.root, &f.home, Path::new("/usr/bin/true"), true).unwrap();
+    let first = fs::metadata(&helper).unwrap().ino();
+    external::configure(&f.root, &f.home, Path::new("/usr/bin/true"), true).unwrap();
+    assert_eq!(fs::metadata(&helper).unwrap().ino(), first);
+    external::configure(&f.root, &f.home, Path::new("/usr/bin/false"), true).unwrap();
+    assert_eq!(
+        fs::read(&helper).unwrap(),
+        fs::read("/usr/bin/false").unwrap()
+    );
+    let settings = read_settings(&f.home);
+    assert_eq!(
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+        10
+    );
+}
