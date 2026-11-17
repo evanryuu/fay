@@ -187,35 +187,16 @@ impl Workspace {
         self.tasks[ix].task.start();
         self.save_task(ix);
         let task = self.tasks[ix].task.clone();
-        match agent::launch(
-            &task,
-            self.store.root(),
-            self.events.clone(),
-            crate::components::terminal_view::palette(cx.theme()),
-        ) {
+        let launched = match &self.daemon {
+            Ok(client) => {
+                client.launch(&task, crate::components::terminal_view::palette(cx.theme()))
+            }
+            Err(error) => Err(anyhow::anyhow!(error.clone())),
+        };
+        match launched {
             Ok(terminal) => {
-                let view = cx.new(|cx| TerminalView::new(terminal, window, cx));
-                // A return key goes straight to the CLI; this only updates the sidebar's activity state.
-                let id = task.id().to_owned();
-                let run = task.run();
-                self._subscriptions.push(cx.subscribe(
-                    &view,
-                    move |this, _, _: &crate::components::terminal_view::Submitted, cx| {
-                        if let Some(ix) = this.tasks.iter().position(|v| {
-                            v.task.id() == id
-                                && v.task.accepts_events(run)
-                                && v.terminal_run == Some(run)
-                                && !v.archiving
-                        }) {
-                            this.tasks[ix].task.record_input();
-                            this.save_task(ix);
-                            cx.notify();
-                        }
-                    },
-                ));
+                let view = self.attach_agent(ix, terminal, task.run(), window, cx);
                 view.read(cx).focus_handle().focus(window, cx);
-                self.tasks[ix].terminal_run = Some(task.run());
-                self.tasks[ix].agent_terminal = Some(view);
             }
             Err(error) => {
                 self.tasks[ix].task.transition(Status::Failed);
@@ -224,6 +205,61 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    fn attach_agent(
+        &mut self,
+        ix: usize,
+        terminal: Arc<RemoteTerminal>,
+        run: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
+        let view = cx.new(|cx| TerminalView::new(terminal, window, cx));
+        // A return key goes straight to the CLI; this only updates the sidebar's activity state.
+        let id = self.tasks[ix].task.id().to_owned();
+        self._subscriptions.push(cx.subscribe(
+            &view,
+            move |this, _, _: &crate::components::terminal_view::Submitted, cx| {
+                if let Some(ix) = this.tasks.iter().position(|v| {
+                    v.task.id() == id
+                        && v.task.accepts_events(run)
+                        && v.terminal_run == Some(run)
+                        && !v.archiving
+                }) {
+                    this.tasks[ix].task.record_input();
+                    this.save_task(ix);
+                    cx.notify();
+                }
+            },
+        ));
+        self.tasks[ix].terminal_run = Some(run);
+        self.tasks[ix].agent_terminal = Some(view.clone());
+        view
+    }
+
+    /// 窗口重新打开时接回后台服务里的终端；窗口异常退出留下的 shell 没有人会再用，直接结束
+    pub(crate) fn reattach(
+        &mut self,
+        terminals: Vec<TerminalInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(client) = self.daemon.clone() else {
+            return;
+        };
+        for info in terminals {
+            let ix = self.tasks.iter().position(|v| v.task.id() == info.task_id);
+            match client.attach(&info) {
+                Ok(terminal) if info.kind == Kind::Agent => {
+                    if let Some(ix) = ix {
+                        self.attach_agent(ix, terminal, info.run, window, cx);
+                    }
+                }
+                Ok(terminal) => terminal.shutdown(),
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
     }
 
     pub(crate) fn set_pending(&mut self, id: &str, pending: bool, cx: &mut Context<Self>) {
@@ -262,14 +298,18 @@ impl Workspace {
         }
         if !alive {
             let path = self.tasks[ix].task.worktree().to_path_buf();
-            match fay::terminal::Terminal::open(
-                &path,
-                crate::components::terminal_view::palette(cx.theme()),
-            ) {
+            let id = self.tasks[ix].task.id().to_owned();
+            let opened = match &self.daemon {
+                Ok(client) => client.shell(
+                    &id,
+                    &path,
+                    crate::components::terminal_view::palette(cx.theme()),
+                ),
+                Err(error) => Err(anyhow::anyhow!(error.clone())),
+            };
+            match opened {
                 Ok(terminal) => {
-                    let id = self.tasks[ix].task.id().to_owned();
-                    let view =
-                        cx.new(|cx| TerminalView::new(Arc::new(terminal), window, cx).hideable());
+                    let view = cx.new(|cx| TerminalView::new(terminal, window, cx).hideable());
                     let hide = cx.subscribe_in(
                         &view,
                         window,
@@ -309,60 +349,106 @@ impl Workspace {
         cx.notify();
     }
 
+    /// 退出只关窗口，Agent 留在后台服务里继续运行
     pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tasks.iter().any(|v| v.archiving) {
             self.error = Some("正在归档会话，请完成后再退出。".into());
             cx.notify();
             return;
         }
-        let active = self.tasks.iter().any(|v| {
-            [&v.agent_terminal, &v.terminal]
-                .into_iter()
-                .flatten()
-                .any(|t| !t.read(cx).terminal().closed())
-        });
-        let dirty = self.tasks.iter().any(|v| v.dirty);
-        if !active && !dirty {
-            self.finish_quit(cx);
+        if !self.tasks.iter().any(|v| v.dirty) {
+            self.finish_quit(false, cx);
             return;
         }
         let view = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let view = view.clone();
-            dialog.confirm().title("退出 fay？")
-                .child("正在运行的 Agent 和终端会停止，未保存的编辑会丢失。任务、会话记录和 worktree 会保留。")
-                .ok_text("停止任务并退出").cancel_text("继续工作")
-                .on_ok(move |_, _, cx| { let _ = view.update(cx, |this, cx| this.finish_quit(cx)); true })
+            dialog
+                .confirm()
+                .title("退出 fay？")
+                .child("未保存的编辑会丢失。Agent 会在后台继续运行，下次打开 Fay 可以接着看。")
+                .ok_text("退出")
+                .cancel_text("继续工作")
+                .on_ok(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.finish_quit(false, cx));
+                    true
+                })
         });
     }
 
-    pub(crate) fn finish_quit(&mut self, cx: &mut Context<Self>) {
-        for ix in 0..self.tasks.len() {
-            if self.tasks[ix].task.status().active() && !self.tasks[ix].task.is_external() {
-                self.tasks[ix].task.transition(Status::Interrupted);
+    pub(crate) fn request_quit_stopping_tasks(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks.iter().any(|v| v.archiving) {
+            self.error = Some("正在归档会话，请完成后再退出。".into());
+            cx.notify();
+            return;
+        }
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog.confirm().title("停止所有任务并退出？")
+                .child("正在运行的 Agent 和终端会停止，未保存的编辑会丢失。任务、会话记录和 worktree 会保留。")
+                .ok_text("停止任务并退出").cancel_text("继续工作")
+                .on_ok(move |_, _, cx| { let _ = view.update(cx, |this, cx| this.finish_quit(true, cx)); true })
+        });
+    }
+
+    /// 先把窗口里的状态写完，再把 Agent 事件交还后台服务，两边不会同时写同一个会话
+    pub(crate) fn finish_quit(&mut self, stop_agents: bool, cx: &mut Context<Self>) {
+        if stop_agents {
+            for ix in 0..self.tasks.len() {
+                if self.tasks[ix].task.status().active() && !self.tasks[ix].task.is_external() {
+                    self.tasks[ix].task.transition(Status::Interrupted);
+                }
             }
-            self.save_task(ix);
         }
         let terminals: Vec<_> = self
             .tasks
             .iter()
-            .flat_map(|view| [&view.terminal, &view.agent_terminal])
+            .flat_map(|view| {
+                [
+                    Some(&view.terminal),
+                    stop_agents.then_some(&view.agent_terminal),
+                ]
+            })
+            .flatten()
             .flatten()
             .map(|view| view.read(cx).terminal())
             .collect();
-        let (done, wait) = mpsc::channel();
-        let _ = self.persist.send(Persist::Flush(done));
-        cx.spawn(async move |_, cx| {
-            let _ = smol::unblock(move || {
+        cx.spawn(async move |this, cx| {
+            smol::unblock(move || {
                 for terminal in terminals {
                     terminal.shutdown();
                 }
-                wait.recv_timeout(std::time::Duration::from_secs(3))
             })
             .await;
+            let _ = this.update(cx, |this, _| this.release_daemon());
             cx.update(|cx| cx.quit());
         })
         .detach();
+    }
+
+    /// 在同一次更新里写完、交还、补写，中间不会有新的保存排进队列，交还之后只剩后台服务一个写入方
+    fn release_daemon(&mut self) {
+        for ix in 0..self.tasks.len() {
+            self.save_task(ix);
+        }
+        let (done, wait) = mpsc::channel();
+        let _ = self.persist.send(Persist::Flush(done));
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(3));
+        let Ok(client) = &self.daemon else {
+            return;
+        };
+        let _ = client.release();
+        while let Ok(envelope) = self.received.try_recv() {
+            if let Some(ix) = self.event_target(&envelope) {
+                agent::apply(&mut self.tasks[ix].task, envelope.event);
+                let _ = self.store.save(&self.tasks[ix].task);
+            }
+        }
     }
 
     pub(crate) fn request_archive(

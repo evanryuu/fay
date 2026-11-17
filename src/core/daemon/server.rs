@@ -1,0 +1,476 @@
+use super::{Call, Frame, Incoming, Kind, Request, TerminalInfo, WireLine, build_id, socket_path};
+use crate::{
+    agent::{self, Envelope, Event},
+    storage::store::Store,
+    terminal::Terminal,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// 没有窗口连着、也没有活着的终端这么久之后，后台服务自己退出
+const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
+
+struct Connection {
+    writer: Mutex<UnixStream>,
+}
+
+impl Connection {
+    fn send(&self, message: &Incoming) -> bool {
+        let Ok(mut line) = serde_json::to_vec(message) else {
+            return false;
+        };
+        line.push(b'\n');
+        self.writer.lock().unwrap().write_all(&line).is_ok()
+    }
+}
+
+struct Entry {
+    task_id: String,
+    kind: Kind,
+    run: u64,
+    terminal: Arc<Terminal>,
+    watchers: Vec<Watcher>,
+}
+
+/// 通知过一次之后，等这个连接来取过一帧才再通知；隐藏的终端不取帧，也就只收到一次
+struct Watcher {
+    connection: Weak<Connection>,
+    notified: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct State {
+    terminals: BTreeMap<u64, Entry>,
+    next: u64,
+    owner: Option<Weak<Connection>>,
+    connections: usize,
+}
+
+struct Daemon {
+    root: PathBuf,
+    store: Store,
+    build: String,
+    events: async_channel::Sender<Envelope>,
+    state: Mutex<State>,
+}
+
+/// 在前台一直运行，直到空闲退出或收到 Exit；同一个数据目录只允许一个实例
+pub fn serve(root: &Path) -> Result<()> {
+    fs::create_dir_all(root)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("fayd.lock"))?;
+    ensure!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "这个数据目录已经有一个后台服务在运行"
+    );
+    let path = socket_path(root);
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).context("无法创建后台服务的 socket")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let (events, received) = async_channel::unbounded();
+    let daemon = Arc::new(Daemon {
+        root: root.to_path_buf(),
+        store: Store::open(root)?,
+        build: build_id(&std::env::current_exe()?),
+        events,
+        state: Mutex::default(),
+    });
+    let dispatcher = daemon.clone();
+    thread::spawn(move || {
+        while let Ok(envelope) = received.recv_blocking() {
+            dispatcher.dispatch(envelope);
+        }
+    });
+    let sweeper = daemon.clone();
+    thread::spawn(move || sweeper.exit_when_idle(&path, lock));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let daemon = daemon.clone();
+        thread::spawn(move || daemon.connection(stream));
+    }
+    Ok(())
+}
+
+impl Daemon {
+    /// 持有状态锁再转发或写库：窗口 Release 的回复一定排在之前转发给它的事件后面
+    fn dispatch(&self, envelope: Envelope) {
+        let state = self.state.lock().unwrap();
+        if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade)
+            && owner.send(&Incoming::Agent(envelope.clone()))
+        {
+            return;
+        }
+        if envelope.task_id.is_empty() || matches!(envelope.event, Event::LinksChanged) {
+            return;
+        }
+        let result = self.store.task(&envelope.task_id).and_then(|task| {
+            let Some(mut task) = task.filter(|task| task.accepts_events(envelope.run)) else {
+                return Ok(());
+            };
+            agent::apply(&mut task, envelope.event);
+            self.store.save(&task)
+        });
+        if let Err(error) = result {
+            eprintln!("无法保存会话 {} 的状态：{error}", envelope.task_id);
+        }
+    }
+
+    fn exit_when_idle(&self, path: &Path, _lock: fs::File) {
+        let mut idle_since = Instant::now();
+        loop {
+            thread::sleep(Duration::from_secs(30));
+            let state = self.state.lock().unwrap();
+            // 窗口异常退出留下的 shell 不算忙，否则后台服务永远不会退出
+            let busy = state.connections > 0
+                || state
+                    .terminals
+                    .values()
+                    .any(|entry| entry.kind == Kind::Agent && !entry.terminal.closed());
+            if busy {
+                idle_since = Instant::now();
+            } else if idle_since.elapsed() >= IDLE_EXIT {
+                let _ = fs::remove_file(path);
+                std::process::exit(0);
+            }
+        }
+    }
+
+    fn connection(self: Arc<Self>, stream: UnixStream) {
+        let Ok(writer) = stream.try_clone() else {
+            return;
+        };
+        let connection = Arc::new(Connection {
+            writer: Mutex::new(writer),
+        });
+        self.state.lock().unwrap().connections += 1;
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            let Ok(call) = serde_json::from_str::<Call>(&line) else {
+                eprintln!("无法解析请求：{line}");
+                continue;
+            };
+            let result = self
+                .handle(&connection, call.request)
+                .map_err(|error| error.to_string());
+            if !connection.send(&Incoming::Reply {
+                id: call.id,
+                result,
+            }) {
+                break;
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        state.connections -= 1;
+        if state
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.as_ptr() == Arc::as_ptr(&connection))
+        {
+            state.owner = None;
+        }
+    }
+
+    fn terminal(&self, id: u64) -> Result<Arc<Terminal>> {
+        self.state
+            .lock()
+            .unwrap()
+            .terminals
+            .get(&id)
+            .map(|entry| entry.terminal.clone())
+            .context("终端已经不存在")
+    }
+
+    fn handle(self: &Arc<Self>, connection: &Arc<Connection>, request: Request) -> Result<Value> {
+        Ok(match request {
+            Request::Hello { .. } => json!(self.build),
+            Request::Terminals => {
+                let state = self.state.lock().unwrap();
+                json!(
+                    state
+                        .terminals
+                        .iter()
+                        .map(|(id, entry)| TerminalInfo {
+                            id: *id,
+                            task_id: entry.task_id.clone(),
+                            kind: entry.kind,
+                            run: entry.run,
+                            closed: entry.terminal.closed(),
+                            palette: entry.terminal.palette(),
+                        })
+                        .collect::<Vec<_>>()
+                )
+            }
+            Request::Launch { task, palette } => {
+                self.stop(task.id(), Kind::Agent);
+                let terminal = agent::launch(&task, &self.root, self.events.clone(), palette)?;
+                json!(self.insert(task.id(), Kind::Agent, task.run(), terminal))
+            }
+            Request::Shell {
+                task_id,
+                cwd,
+                palette,
+            } => {
+                self.stop(&task_id, Kind::Shell);
+                let terminal = Arc::new(Terminal::open(&cwd, palette)?);
+                json!(self.insert(&task_id, Kind::Shell, 0, terminal))
+            }
+            Request::Own => {
+                let mut state = self.state.lock().unwrap();
+                // 两个窗口都写同一批会话会互相覆盖，所以只认第一个
+                if state.owner.as_ref().is_some_and(|owner| {
+                    owner.strong_count() > 0 && owner.as_ptr() != Arc::as_ptr(connection)
+                }) {
+                    bail!("另一个 Fay 窗口正在使用后台服务");
+                }
+                state.owner = Some(Arc::downgrade(connection));
+                Value::Null
+            }
+            Request::Release => {
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.as_ptr() == Arc::as_ptr(connection))
+                {
+                    state.owner = None;
+                }
+                Value::Null
+            }
+            Request::Watch { terminal } => {
+                let mut state = self.state.lock().unwrap();
+                let entry = state
+                    .terminals
+                    .get_mut(&terminal)
+                    .context("终端已经不存在")?;
+                entry.watchers.push(Watcher {
+                    connection: Arc::downgrade(connection),
+                    notified: Arc::default(),
+                });
+                json!(entry.terminal.closed())
+            }
+            Request::Write { terminal, bytes } => {
+                self.terminal(terminal)?.write(&bytes)?;
+                Value::Null
+            }
+            Request::Paste { terminal, text } => {
+                self.terminal(terminal)?.paste(&text)?;
+                Value::Null
+            }
+            Request::Resize {
+                terminal,
+                rows,
+                cols,
+            } => {
+                self.terminal(terminal)?.resize(rows, cols)?;
+                Value::Null
+            }
+            Request::Scroll { terminal, lines } => {
+                self.terminal(terminal)?.scroll(lines);
+                Value::Null
+            }
+            Request::ScrollWheel {
+                terminal,
+                lines,
+                row,
+                col,
+                shift,
+                alt,
+                control,
+            } => {
+                self.terminal(terminal)?
+                    .scroll_wheel(lines, row, col, shift, alt, control)?;
+                Value::Null
+            }
+            Request::SetPalette { terminal, palette } => {
+                self.terminal(terminal)?.set_palette(palette);
+                Value::Null
+            }
+            Request::StartSelection {
+                terminal,
+                row,
+                col,
+                right_half,
+                kind,
+            } => {
+                self.terminal(terminal)?
+                    .start_selection(row, col, right_half, kind.into());
+                Value::Null
+            }
+            Request::UpdateSelection {
+                terminal,
+                row,
+                col,
+                right_half,
+            } => json!(
+                self.terminal(terminal)?
+                    .update_selection(row, col, right_half)
+            ),
+            Request::SelectAll { terminal } => {
+                self.terminal(terminal)?.select_all();
+                Value::Null
+            }
+            Request::ClearSelection { terminal } => {
+                self.terminal(terminal)?.clear_selection();
+                Value::Null
+            }
+            Request::SelectionText { terminal } => json!(self.terminal(terminal)?.selection_text()),
+            Request::LinkAt { terminal, row, col } => {
+                json!(self.terminal(terminal)?.link_at(row, col))
+            }
+            Request::Frame { terminal } => {
+                let terminal = {
+                    let state = self.state.lock().unwrap();
+                    let entry = state.terminals.get(&terminal).context("终端已经不存在")?;
+                    // 先清标记再取画面：取画面之后的变化一定会再通知一次
+                    for watcher in &entry.watchers {
+                        if watcher.connection.as_ptr() == Arc::as_ptr(connection) {
+                            watcher.notified.store(false, Ordering::Release);
+                        }
+                    }
+                    entry.terminal.clone()
+                };
+                json!(Frame {
+                    lines: terminal
+                        .styled_screen()
+                        .iter()
+                        .map(WireLine::encode)
+                        .collect(),
+                    cursor: terminal.cursor(),
+                    application_cursor: terminal.application_cursor(),
+                })
+            }
+            Request::Text { terminal } => json!(self.terminal(terminal)?.screen()),
+            Request::Shutdown { terminal } => {
+                let entry = self.state.lock().unwrap().terminals.remove(&terminal);
+                let Some(entry) = entry else {
+                    return Ok(Value::Null);
+                };
+                entry.terminal.shutdown();
+                json!(entry.terminal.exit_success())
+            }
+            Request::Exit => {
+                let terminals: Vec<_> = {
+                    let mut state = self.state.lock().unwrap();
+                    if state
+                        .terminals
+                        .values()
+                        .any(|entry| entry.kind == Kind::Agent && !entry.terminal.closed())
+                    {
+                        bail!("还有 Agent 在运行，后台服务不能退出");
+                    }
+                    std::mem::take(&mut state.terminals).into_values().collect()
+                };
+                for entry in terminals {
+                    entry.terminal.shutdown();
+                }
+                let _ = fs::remove_file(socket_path(&self.root));
+                std::process::exit(0);
+            }
+        })
+    }
+
+    /// 同一个会话再次启动时，先停掉旧的终端，避免两个进程写同一个会话
+    fn stop(&self, task_id: &str, kind: Kind) {
+        let removed: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            let ids: Vec<_> = state
+                .terminals
+                .iter()
+                .filter(|(_, entry)| entry.task_id == task_id && entry.kind == kind)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| state.terminals.remove(&id))
+                .collect()
+        };
+        for entry in removed {
+            entry.terminal.shutdown();
+        }
+    }
+
+    fn insert(
+        self: &Arc<Self>,
+        task_id: &str,
+        kind: Kind,
+        run: u64,
+        terminal: Arc<Terminal>,
+    ) -> u64 {
+        let id = {
+            let mut state = self.state.lock().unwrap();
+            state.next += 1;
+            let id = state.next;
+            state.terminals.insert(
+                id,
+                Entry {
+                    task_id: task_id.to_owned(),
+                    kind,
+                    run,
+                    terminal: terminal.clone(),
+                    watchers: Vec::new(),
+                },
+            );
+            id
+        };
+        let daemon = Arc::downgrade(self);
+        // 每次移除终端之前都会先结束进程，所以这个线程总能等到 closed 然后退出
+        thread::spawn(move || {
+            loop {
+                terminal.wait_for_change_blocking();
+                terminal.changed();
+                let closed = terminal.closed();
+                let Some(daemon) = daemon.upgrade() else {
+                    break;
+                };
+                let watchers: Vec<_> = {
+                    let mut state = daemon.state.lock().unwrap();
+                    let Some(entry) = state.terminals.get_mut(&id) else {
+                        break;
+                    };
+                    entry
+                        .watchers
+                        .retain(|watcher| watcher.connection.strong_count() > 0);
+                    entry
+                        .watchers
+                        .iter()
+                        .filter(|watcher| closed || !watcher.notified.swap(true, Ordering::AcqRel))
+                        .filter_map(|watcher| watcher.connection.upgrade())
+                        .collect()
+                };
+                let notice = if closed {
+                    Incoming::Closed(id)
+                } else {
+                    Incoming::Changed(id)
+                };
+                for watcher in watchers {
+                    watcher.send(&notice);
+                }
+                if closed {
+                    break;
+                }
+            }
+        });
+        id
+    }
+}

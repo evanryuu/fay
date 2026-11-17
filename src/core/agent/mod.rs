@@ -1,10 +1,11 @@
 //! Launch installed interactive CLIs in a PTY. Hooks only report lifecycle events.
 use crate::{
-    session::task::{AgentKind, Task},
+    session::task::{AgentKind, Status, Task},
     terminal::{Terminal, TerminalPalette},
 };
 use anyhow::{Context, Result, bail};
 use portable_pty::CommandBuilder;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -14,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Event {
     Running,
     Waiting,
@@ -27,11 +28,57 @@ pub enum Event {
     /// fay MCP 改了这个会话关联的工作项
     LinksChanged,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Envelope {
     pub task_id: String,
     pub run: u64,
     pub event: Event,
+}
+
+/// 一个事件对会话状态造成的、调用方需要跟进的结果
+#[derive(Default)]
+pub struct Applied {
+    pub completed: bool,
+    pub waiting_started: bool,
+    pub error: Option<String>,
+}
+
+/// 窗口开着时由窗口调用，窗口关着时由后台服务调用，两边推进状态的规则只有这一份
+pub fn apply(task: &mut Task, event: Event) -> Applied {
+    let before = task.status();
+    let running = matches!(event, Event::Running);
+    let mut applied = Applied::default();
+    match event {
+        Event::Running => task.transition(Status::Running),
+        Event::Waiting => {
+            if task.status() != Status::Completed {
+                task.transition(Status::Waiting);
+            }
+        }
+        Event::LinksChanged => {}
+        Event::Session(id) => task.set_session(id),
+        Event::History(source) => task.sync_history_activity(&source),
+        Event::Completed => applied.completed = task.complete(),
+        Event::Failed(error) => {
+            task.transition(Status::Failed);
+            applied.error = Some(error);
+        }
+        Event::Exited(success) => {
+            if !matches!(task.status(), Status::Completed | Status::Interrupted) {
+                task.transition(if success {
+                    Status::Interrupted
+                } else {
+                    Status::Failed
+                });
+            }
+        }
+    }
+    if running || task.status() != before {
+        task.record_activity_now();
+    }
+    applied.waiting_started =
+        !applied.completed && task.status() == Status::Waiting && before != Status::Waiting;
+    applied
 }
 
 pub fn discover(kind: AgentKind) -> Option<PathBuf> {

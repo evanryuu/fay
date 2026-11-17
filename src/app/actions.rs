@@ -6,6 +6,7 @@ actions!(
         NewTask,
         SaveFile,
         Quit,
+        QuitStoppingTasks,
         SearchConversations,
         SearchFiles,
         CloseSearch,

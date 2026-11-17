@@ -1,0 +1,311 @@
+//! 后台服务：持有所有终端进程，窗口退出后任务继续运行；窗口通过数据目录里的 Unix socket 连接它
+mod client;
+mod server;
+
+pub use client::{Client, RemoteTerminal};
+pub use server::serve;
+
+use crate::{
+    agent::Envelope,
+    session::task::Task,
+    terminal::{ScreenLine, ScreenSpan, TerminalPalette},
+};
+use alacritty_terminal::{selection::SelectionType, vte::ansi::Color};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+fn socket_path(root: &Path) -> PathBuf {
+    root.join("fayd.sock")
+}
+
+/// 同一个可执行文件重新编译或升级后，这个值会变
+fn build_id(exe: &Path) -> String {
+    let stamp = std::fs::metadata(exe)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos());
+    format!("{}-{stamp}", env!("CARGO_PKG_VERSION"))
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Agent,
+    Shell,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TerminalInfo {
+    pub id: u64,
+    pub task_id: String,
+    pub kind: Kind,
+    pub run: u64,
+    pub closed: bool,
+    pub palette: TerminalPalette,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct Frame {
+    lines: Vec<WireLine>,
+    cursor: (usize, usize),
+    application_cursor: bool,
+}
+
+/// 一行画面在 socket 上的样子：每格一个区段转成 JSON 一屏有上 MB，所以把样式相同的连续格子合成一段
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct WireLine {
+    text: String,
+    cells: Vec<Cells>,
+}
+
+/// 列、格数、每格宽度、文字字节数、前景、背景、粗体/反色/选中；格数大于 1 时每格恰好一个字符
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct Cells(usize, usize, usize, usize, Color, Color, u8);
+
+impl WireLine {
+    fn encode(line: &ScreenLine) -> Self {
+        let mut cells: Vec<Cells> = Vec::new();
+        let mut single = false;
+        for span in &line.spans {
+            let flags = span.bold as u8 | (span.inverse as u8) << 1 | (span.selected as u8) << 2;
+            let bytes = span.range.len();
+            let one_char = line.text[span.range.clone()].chars().count() == 1;
+            if let Some(last) = cells.last_mut()
+                && single
+                && one_char
+                && last.2 == 1
+                && span.width == 1
+                && span.column == last.0 + last.1
+                && (last.4, last.5, last.6) == (span.foreground, span.background, flags)
+            {
+                last.1 += 1;
+                last.3 += bytes;
+                continue;
+            }
+            single = one_char;
+            cells.push(Cells(
+                span.column,
+                1,
+                span.width,
+                bytes,
+                span.foreground,
+                span.background,
+                flags,
+            ));
+        }
+        Self {
+            text: line.text.clone(),
+            cells,
+        }
+    }
+
+    fn decode(self) -> ScreenLine {
+        let mut spans = Vec::new();
+        let mut start = 0;
+        for Cells(column, count, width, bytes, foreground, background, flags) in self.cells {
+            // 旧版本的后台服务可能还在运行，收到对不上的数据时宁可少画几格也不能让窗口崩溃
+            let Some(segment) = self.text.get(start..start + bytes) else {
+                break;
+            };
+            let span = |range, column| ScreenSpan {
+                range,
+                column,
+                width,
+                foreground,
+                background,
+                bold: flags & 1 != 0,
+                inverse: flags & 2 != 0,
+                selected: flags & 4 != 0,
+            };
+            if count == 1 {
+                spans.push(span(start..start + bytes, column));
+            } else {
+                for (i, (offset, ch)) in segment.char_indices().enumerate() {
+                    let at = start + offset;
+                    spans.push(span(at..at + ch.len_utf8(), column + i));
+                }
+            }
+            start += bytes;
+        }
+        ScreenLine {
+            text: self.text,
+            spans,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+enum Selection {
+    Simple,
+    Block,
+    Semantic,
+    Lines,
+}
+
+impl From<SelectionType> for Selection {
+    fn from(kind: SelectionType) -> Self {
+        match kind {
+            SelectionType::Simple => Self::Simple,
+            SelectionType::Block => Self::Block,
+            SelectionType::Semantic => Self::Semantic,
+            SelectionType::Lines => Self::Lines,
+        }
+    }
+}
+
+impl From<Selection> for SelectionType {
+    fn from(kind: Selection) -> Self {
+        match kind {
+            Selection::Simple => Self::Simple,
+            Selection::Block => Self::Block,
+            Selection::Semantic => Self::Semantic,
+            Selection::Lines => Self::Lines,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "method", rename_all = "snake_case")]
+enum Request {
+    Hello {
+        build: String,
+    },
+    Terminals,
+    Launch {
+        task: Box<Task>,
+        palette: TerminalPalette,
+    },
+    Shell {
+        task_id: String,
+        cwd: PathBuf,
+        palette: TerminalPalette,
+    },
+    /// 这个连接接管 Agent 事件，后台服务不再自己写任务状态
+    Own,
+    Release,
+    Watch {
+        terminal: u64,
+    },
+    Write {
+        terminal: u64,
+        bytes: Vec<u8>,
+    },
+    Paste {
+        terminal: u64,
+        text: String,
+    },
+    Resize {
+        terminal: u64,
+        rows: u16,
+        cols: u16,
+    },
+    Scroll {
+        terminal: u64,
+        lines: i32,
+    },
+    /// 鼠标模式由终端里的程序决定，所以滚轮要交给持有终端状态的后台服务换算
+    ScrollWheel {
+        terminal: u64,
+        lines: i32,
+        row: usize,
+        col: usize,
+        shift: bool,
+        alt: bool,
+        control: bool,
+    },
+    SetPalette {
+        terminal: u64,
+        palette: TerminalPalette,
+    },
+    StartSelection {
+        terminal: u64,
+        row: usize,
+        col: usize,
+        right_half: bool,
+        kind: Selection,
+    },
+    UpdateSelection {
+        terminal: u64,
+        row: usize,
+        col: usize,
+        right_half: bool,
+    },
+    SelectAll {
+        terminal: u64,
+    },
+    ClearSelection {
+        terminal: u64,
+    },
+    SelectionText {
+        terminal: u64,
+    },
+    LinkAt {
+        terminal: u64,
+        row: usize,
+        col: usize,
+    },
+    Frame {
+        terminal: u64,
+    },
+    Text {
+        terminal: u64,
+    },
+    Shutdown {
+        terminal: u64,
+    },
+    Exit,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Call {
+    id: u64,
+    request: Request,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Incoming {
+    Reply {
+        id: u64,
+        result: Result<serde_json::Value, String>,
+    },
+    Changed(u64),
+    Closed(u64),
+    Agent(Envelope),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WireLine;
+    use crate::terminal::{Terminal, TerminalPalette};
+    use alacritty_terminal::selection::SelectionType;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn screen_lines_survive_the_socket_encoding_unchanged() {
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            r"printf 'plain ascii \033[31mred\033[1;44m bold-on-blue\033[0m 中文宽字 e\314\201 combining \033[7minverse\033[0m end\n'; printf '\033[38;2;1;2;3mtruecolor\033[0m  \033[38;5;200mindexed\033[0m'",
+        ]);
+        let terminal =
+            Terminal::spawn(command, TerminalPalette::new(0xffffff, 0, [0; 16])).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !terminal.closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        terminal.start_selection(0, 3, false, SelectionType::Simple);
+        terminal.update_selection(1, 4, true);
+        let screen = terminal.styled_screen();
+        assert!(screen[0].text.contains("中文宽字"));
+        let mut cells = 0;
+        for line in &screen {
+            let wire = WireLine::encode(line);
+            cells += wire.cells.len();
+            assert_eq!(&wire.decode(), line);
+        }
+        assert!(
+            cells * 4 < screen.iter().map(|line| line.spans.len()).sum::<usize>(),
+            "styled runs should collapse into far fewer segments than cells"
+        );
+    }
+}

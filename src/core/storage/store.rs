@@ -2,6 +2,7 @@ use crate::session::task::{AgentKind, Status, Task};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -53,15 +54,31 @@ impl Store {
         Ok(())
     }
     pub fn load(&self) -> Result<Vec<Task>> {
-        self.read_tasks(true)
+        self.load_except(&BTreeSet::new())
+    }
+
+    /// 后台服务里终端还活着的会话不算中断
+    pub fn load_except(&self, alive: &BTreeSet<String>) -> Result<Vec<Task>> {
+        self.read_tasks(Some(alive))
     }
 
     /// History synchronization must not recover processes that are still running.
     pub fn load_snapshot(&self) -> Result<Vec<Task>> {
-        self.read_tasks(false)
+        self.read_tasks(None)
     }
 
-    fn read_tasks(&self, recover: bool) -> Result<Vec<Task>> {
+    pub fn task(&self, id: &str) -> Result<Option<Task>> {
+        let body: Option<String> = self
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM tasks WHERE id=?1", [id], |row| row.get(0))
+            .optional()?;
+        body.map(|body| serde_json::from_str(&body).context("任务数据库包含无法读取的记录"))
+            .transpose()
+    }
+
+    fn read_tasks(&self, recover: Option<&BTreeSet<String>>) -> Result<Vec<Task>> {
         let connection = self.connection.lock().unwrap();
         // SQLite reads byte lengths from record metadata without loading full cached replies.
         let mut statement = connection.prepare(
@@ -89,7 +106,10 @@ impl Store {
             }
             let previous = serde_json::to_string(&task)?;
             task.restore_attention_time();
-            if recover && task.status().active() && !task.is_external() {
+            if recover.is_some_and(|alive| !alive.contains(task.id()))
+                && task.status().active()
+                && !task.is_external()
+            {
                 let read = task.read;
                 task.transition(Status::Interrupted);
                 // Startup recovery is not a new agent event; keep the saved read state.

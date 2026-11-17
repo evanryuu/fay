@@ -68,6 +68,10 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    if args.get(1).is_some_and(|arg| arg == "--daemon") {
+        anyhow::ensure!(args.len() >= 3, "用法：fay --daemon <数据目录>");
+        return fay::daemon::serve(std::path::Path::new(&args[2]));
+    }
     if args.get(1).is_some_and(|arg| arg == "--mcp") {
         anyhow::ensure!(args.len() >= 4, "用法：fay --mcp <数据目录> <会话 ID>");
         return fay::mcp::serve(std::path::Path::new(&args[2]), args[3].clone());
@@ -76,7 +80,9 @@ fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(fay::storage::default_root);
     let store = Arc::new(Store::open(&data_root)?);
-    let tasks = store.load()?;
+    // 先接管 Agent 事件再读数据库：读之前后台服务写的状态都在库里，之后的事件都会转给窗口
+    let link = workspace::DaemonLink::connect(&data_root);
+    let tasks = store.load_except(&link.alive())?;
     let appearance = appearance::Appearance::load(&data_root);
     gpui_kit::application()
         .with_assets(FayAssets)
@@ -133,6 +139,7 @@ fn main() -> anyhow::Result<()> {
                     }),
                     MenuItem::separator(),
                     MenuItem::action("退出", Quit),
+                    MenuItem::action("退出并停止所有任务", QuitStoppingTasks),
                 ],
             }]);
             let bounds = Bounds::centered(None, size(px(1440.), px(920.)), cx);
@@ -144,8 +151,9 @@ fn main() -> anyhow::Result<()> {
                 },
                 cx,
                 |window, cx| {
-                    let view = cx
-                        .new(|cx| workspace::Workspace::new(store, tasks, appearance, window, cx));
+                    let view = cx.new(|cx| {
+                        workspace::Workspace::new(store, tasks, appearance, link, window, cx)
+                    });
                     let weak = view.downgrade();
                     window.on_window_should_close(cx, move |window, cx| {
                         if let Some(view) = weak.upgrade() {
