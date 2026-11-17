@@ -324,12 +324,7 @@ impl Workspace {
             self.reload_link_index(cx);
             return;
         }
-        let Some(ix) = self.tasks.iter().position(|v| {
-            v.task.id() == envelope.task_id
-                && v.task.accepts_events(envelope.run)
-                && v.terminal_run == Some(envelope.run)
-                && !v.archiving
-        }) else {
+        let Some(ix) = self.event_target(&envelope) else {
             return;
         };
         let refresh = matches!(
@@ -337,45 +332,13 @@ impl Workspace {
             Event::Completed | Event::Failed(_) | Event::Exited(_)
         );
         let refresh_preview = refresh || matches!(envelope.event, Event::Waiting);
-        let before = self.tasks[ix].task.status();
-        let running = matches!(envelope.event, Event::Running);
-        let mut completed = false;
-        match envelope.event {
-            Event::Running => self.tasks[ix].task.transition(Status::Running),
-            Event::Waiting => {
-                if self.tasks[ix].task.status() != Status::Completed {
-                    self.tasks[ix].task.transition(Status::Waiting);
-                }
-            }
-            Event::LinksChanged => {}
-            Event::Session(id) => self.tasks[ix].task.set_session(id),
-            Event::History(source) => self.tasks[ix].task.sync_history_activity(&source),
-            Event::Completed => {
-                completed = self.tasks[ix].task.complete();
-            }
-            Event::Failed(error) => {
-                self.tasks[ix].task.transition(Status::Failed);
-                self.error = Some(error);
-            }
-            Event::Exited(success) => {
-                if !matches!(
-                    self.tasks[ix].task.status(),
-                    Status::Completed | Status::Interrupted
-                ) {
-                    self.tasks[ix].task.transition(if success {
-                        Status::Interrupted
-                    } else {
-                        Status::Failed
-                    });
-                }
-            }
+        let applied = agent::apply(&mut self.tasks[ix].task, envelope.event);
+        if let Some(error) = applied.error {
+            self.error = Some(error);
         }
-        if running || self.tasks[ix].task.status() != before {
-            self.tasks[ix].task.record_activity_now();
-        }
-        if completed {
+        if applied.completed {
             self.send_completion_notice(Ticket::completed(&self.tasks[ix].task), cx);
-        } else if self.tasks[ix].task.status() == Status::Waiting && before != Status::Waiting {
+        } else if applied.waiting_started {
             self.send_completion_notice(Ticket::waiting(&self.tasks[ix].task), cx);
         }
         self.save_task(ix);
@@ -394,6 +357,16 @@ impl Workspace {
             self.refresh_inbox_previews(window, cx);
         }
         cx.notify();
+    }
+
+    /// 只接受当前这一轮终端发出的事件，旧一轮和归档中的会话都不再改状态
+    pub(crate) fn event_target(&self, envelope: &Envelope) -> Option<usize> {
+        self.tasks.iter().position(|v| {
+            v.task.id() == envelope.task_id
+                && v.task.accepts_events(envelope.run)
+                && v.terminal_run == Some(envelope.run)
+                && !v.archiving
+        })
     }
 
     pub(crate) fn import_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {

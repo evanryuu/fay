@@ -1,0 +1,497 @@
+use super::{Call, Frame, Incoming, Kind, Request, TerminalInfo, WireLine, build_id, socket_path};
+use crate::{
+    agent::{Envelope, Event},
+    session::task::Task,
+    terminal::{ScreenLine, TerminalPalette},
+};
+use alacritty_terminal::selection::SelectionType;
+use anyhow::{Context, Result, anyhow};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs::OpenOptions,
+    io::{BufRead, BufReader, Write},
+    os::unix::{net::UnixStream, process::CommandExt},
+    path::Path,
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+type Reply = Result<Value, String>;
+
+struct Inner {
+    writer: Mutex<UnixStream>,
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
+    terminals: Mutex<HashMap<u64, Weak<Shared>>>,
+}
+
+impl Inner {
+    fn call<T: DeserializeOwned>(&self, request: Request) -> Result<T> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (reply, wait) = mpsc::channel();
+        self.pending.lock().unwrap().insert(id, reply);
+        let mut line = serde_json::to_vec(&Call { id, request })?;
+        line.push(b'\n');
+        if let Err(error) = self.writer.lock().unwrap().write_all(&line) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(anyhow!("后台服务已断开：{error}"));
+        }
+        let Ok(reply) = wait.recv_timeout(Duration::from_secs(10)) else {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(anyhow!("后台服务没有响应"));
+        };
+        let value = reply.map_err(|error| anyhow!(error))?;
+        Ok(serde_json::from_value(value)?)
+    }
+}
+
+/// 读线程持有同一个 socket 的另一份句柄，不主动关掉的话后台服务看不到这个连接结束
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self
+            .writer
+            .get_mut()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both);
+    }
+}
+
+struct Shared {
+    task_id: String,
+    kind: Kind,
+    run: u64,
+    dirty: AtomicBool,
+    closed: AtomicBool,
+    signal: async_channel::Sender<()>,
+    changes: async_channel::Receiver<()>,
+}
+
+impl Shared {
+    fn mark(&self, closed: bool) {
+        if closed {
+            self.closed.store(true, Ordering::Release);
+        }
+        self.dirty.store(true, Ordering::Release);
+        let _ = self.signal.try_send(());
+    }
+}
+
+/// 窗口这一侧的后台服务连接；Agent 事件按到达顺序送进构造时给的 channel
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+impl Client {
+    pub fn connect(root: &Path, events: async_channel::Sender<Envelope>) -> Result<Self> {
+        let stream = UnixStream::connect(socket_path(root))?;
+        let reader = BufReader::new(stream.try_clone()?);
+        let inner = Arc::new(Inner {
+            writer: Mutex::new(stream),
+            next: AtomicU64::new(1),
+            pending: Mutex::default(),
+            terminals: Mutex::default(),
+        });
+        let weak = Arc::downgrade(&inner);
+        thread::spawn(move || read(reader, weak, events));
+        Ok(Self { inner })
+    }
+
+    /// 连不上就用同一个可执行文件拉起后台服务；返回的提示说明后台服务来自旧版本
+    pub fn connect_or_spawn(
+        root: &Path,
+        exe: &Path,
+        events: async_channel::Sender<Envelope>,
+    ) -> Result<(Self, Option<String>)> {
+        let build = build_id(exe);
+        let mut restarted = false;
+        loop {
+            let client = match Self::connect(root, events.clone()) {
+                Ok(client) => client,
+                Err(_) => {
+                    spawn(root, exe)?;
+                    wait_for(|| Self::connect(root, events.clone()).ok())
+                        .context("后台服务没有启动，详情见 fayd.log")?
+                }
+            };
+            let theirs: String = client.inner.call(Request::Hello {
+                build: build.clone(),
+            })?;
+            if theirs == build {
+                return Ok((client, None));
+            }
+            let running = client
+                .terminals()?
+                .iter()
+                .filter(|info| info.kind == Kind::Agent && !info.closed)
+                .count();
+            if running > 0 || restarted {
+                return Ok((
+                    client,
+                    Some(format!(
+                        "后台服务来自旧版本 Fay，还有 {running} 个 Agent 在运行；它们都结束后重新打开 Fay 即可更新。"
+                    )),
+                ));
+            }
+            let _ = client.inner.call::<Value>(Request::Exit);
+            drop(client);
+            wait_for(|| UnixStream::connect(socket_path(root)).err())
+                .context("旧的后台服务没有退出")?;
+            restarted = true;
+        }
+    }
+
+    pub fn terminals(&self) -> Result<Vec<TerminalInfo>> {
+        self.inner.call(Request::Terminals)
+    }
+
+    /// 接管 Agent 事件；之后后台服务不再自己写任务状态
+    pub fn own(&self) -> Result<()> {
+        self.inner.call::<Value>(Request::Own).map(drop)
+    }
+
+    /// 回复到达时，之前转发给窗口的事件都已经进了 channel
+    pub fn release(&self) -> Result<()> {
+        self.inner.call::<Value>(Request::Release).map(drop)
+    }
+
+    pub fn launch(&self, task: &Task, palette: TerminalPalette) -> Result<Arc<RemoteTerminal>> {
+        let id = self.inner.call(Request::Launch {
+            task: Box::new(task.clone()),
+            palette,
+        })?;
+        self.watch(id, task.id(), Kind::Agent, task.run(), palette)
+    }
+
+    pub fn shell(
+        &self,
+        task_id: &str,
+        cwd: &Path,
+        palette: TerminalPalette,
+    ) -> Result<Arc<RemoteTerminal>> {
+        let id = self.inner.call(Request::Shell {
+            task_id: task_id.to_owned(),
+            cwd: cwd.to_path_buf(),
+            palette,
+        })?;
+        self.watch(id, task_id, Kind::Shell, 0, palette)
+    }
+
+    pub fn attach(&self, info: &TerminalInfo) -> Result<Arc<RemoteTerminal>> {
+        self.watch(info.id, &info.task_id, info.kind, info.run, info.palette)
+    }
+
+    fn watch(
+        &self,
+        id: u64,
+        task_id: &str,
+        kind: Kind,
+        run: u64,
+        palette: TerminalPalette,
+    ) -> Result<Arc<RemoteTerminal>> {
+        let (signal, changes) = async_channel::bounded(1);
+        let shared = Arc::new(Shared {
+            task_id: task_id.to_owned(),
+            kind,
+            run,
+            dirty: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
+            signal,
+            changes,
+        });
+        // 先登记再订阅，订阅回复之前到达的变化通知不会丢
+        self.inner
+            .terminals
+            .lock()
+            .unwrap()
+            .insert(id, Arc::downgrade(&shared));
+        let closed: bool = self.inner.call(Request::Watch { terminal: id })?;
+        if closed {
+            shared.mark(true);
+        }
+        Ok(Arc::new(RemoteTerminal {
+            client: self.inner.clone(),
+            id,
+            shared,
+            palette: Mutex::new(palette),
+            size: Mutex::new(None),
+            frame: Mutex::default(),
+            exit: Mutex::new(None),
+        }))
+    }
+}
+
+fn read(
+    reader: BufReader<UnixStream>,
+    inner: Weak<Inner>,
+    events: async_channel::Sender<Envelope>,
+) {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let Some(inner) = inner.upgrade() else { return };
+        let Ok(message) = serde_json::from_str::<Incoming>(&line) else {
+            continue;
+        };
+        match message {
+            Incoming::Reply { id, result } => {
+                if let Some(reply) = inner.pending.lock().unwrap().remove(&id) {
+                    let _ = reply.send(result);
+                }
+            }
+            Incoming::Changed(id) | Incoming::Closed(id) => {
+                if let Some(shared) = inner
+                    .terminals
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .and_then(Weak::upgrade)
+                {
+                    shared.mark(matches!(message, Incoming::Closed(_)));
+                }
+            }
+            Incoming::Agent(envelope) => {
+                let _ = events.send_blocking(envelope);
+            }
+        }
+    }
+    let Some(inner) = inner.upgrade() else { return };
+    // 后台服务没了，它持有的进程也都没了；按进程退出处理，会话会变成可恢复的中断状态
+    inner.pending.lock().unwrap().clear();
+    for shared in inner
+        .terminals
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(Weak::upgrade)
+    {
+        if shared.kind == Kind::Agent && !shared.closed.load(Ordering::Acquire) {
+            let _ = events.send_blocking(Envelope {
+                task_id: shared.task_id.clone(),
+                run: shared.run,
+                event: Event::Exited(true),
+            });
+        }
+        shared.mark(true);
+    }
+}
+
+fn spawn(root: &Path, exe: &Path) -> Result<()> {
+    std::fs::create_dir_all(root)?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("fayd.log"))?;
+    let mut command = Command::new(exe);
+    command
+        .arg("--daemon")
+        .arg(root)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    // 新会话让它脱离窗口进程，窗口退出时不会被一起结束
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().context("无法启动后台服务")?;
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
+fn wait_for<T>(mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(value) = probe() {
+            return Some(value);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 后台服务里一个终端在窗口这一侧的句柄；释放它不会结束进程，结束要调用 shutdown
+pub struct RemoteTerminal {
+    client: Arc<Inner>,
+    id: u64,
+    shared: Arc<Shared>,
+    palette: Mutex<TerminalPalette>,
+    size: Mutex<Option<(u16, u16)>>,
+    frame: Mutex<(Vec<ScreenLine>, (usize, usize), bool)>,
+    exit: Mutex<Option<bool>>,
+}
+
+impl RemoteTerminal {
+    fn send(&self, request: Request) -> Result<()> {
+        self.client.call::<Value>(request).map(drop)
+    }
+    pub fn palette(&self) -> TerminalPalette {
+        *self.palette.lock().unwrap()
+    }
+    pub fn set_palette(&self, palette: TerminalPalette) {
+        let mut current = self.palette.lock().unwrap();
+        if *current != palette {
+            *current = palette;
+            let _ = self.send(Request::SetPalette {
+                terminal: self.id,
+                palette,
+            });
+        }
+    }
+    pub fn exit_success(&self) -> Option<bool> {
+        *self.exit.lock().unwrap()
+    }
+    pub fn shutdown(&self) {
+        let exit = self
+            .client
+            .call::<Option<bool>>(Request::Shutdown { terminal: self.id });
+        let mut saved = self.exit.lock().unwrap();
+        // 再次结束时后台服务已经没有这个终端了，沿用第一次的结果；后台服务断开时进程也已经不在了
+        *saved = exit.ok().flatten().or(*saved).or(Some(false));
+        self.shared.mark(true);
+    }
+    /// 取自上一帧，最多晚一帧
+    pub fn cursor(&self) -> (usize, usize) {
+        self.frame.lock().unwrap().1
+    }
+    pub fn application_cursor(&self) -> bool {
+        self.frame.lock().unwrap().2
+    }
+    pub fn write(&self, bytes: &[u8]) -> Result<()> {
+        self.send(Request::Write {
+            terminal: self.id,
+            bytes: bytes.to_vec(),
+        })
+    }
+    pub fn paste(&self, text: &str) -> Result<()> {
+        self.send(Request::Paste {
+            terminal: self.id,
+            text: text.to_owned(),
+        })
+    }
+    pub fn changed(&self) -> bool {
+        self.shared.dirty.swap(false, Ordering::AcqRel)
+    }
+    pub async fn wait_for_change(&self) {
+        loop {
+            while self.shared.changes.try_recv().is_ok() {}
+            if self.shared.dirty.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = self.shared.changes.recv().await;
+        }
+    }
+    pub fn closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+    /// 界面每次绘制都会调用，尺寸没变就不发请求
+    pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
+        let mut size = self.size.lock().unwrap();
+        if *size == Some((rows, cols)) {
+            return Ok(());
+        }
+        // 先记下尺寸：失败时不在之后每次绘制里重试，否则后台服务卡住时窗口每一帧都要等
+        *size = Some((rows, cols));
+        self.send(Request::Resize {
+            terminal: self.id,
+            rows,
+            cols,
+        })
+    }
+    pub fn scroll(&self, lines: i32) {
+        let _ = self.send(Request::Scroll {
+            terminal: self.id,
+            lines,
+        });
+    }
+    pub fn scroll_wheel(
+        &self,
+        lines: i32,
+        row: usize,
+        col: usize,
+        shift: bool,
+        alt: bool,
+        control: bool,
+    ) -> Result<()> {
+        if lines == 0 {
+            return Ok(());
+        }
+        self.send(Request::ScrollWheel {
+            terminal: self.id,
+            lines,
+            row,
+            col,
+            shift,
+            alt,
+            control,
+        })
+    }
+    pub fn screen(&self) -> Vec<String> {
+        self.client
+            .call(Request::Text { terminal: self.id })
+            .unwrap_or_default()
+    }
+    pub fn start_selection(&self, row: usize, col: usize, right_half: bool, kind: SelectionType) {
+        let _ = self.send(Request::StartSelection {
+            terminal: self.id,
+            row,
+            col,
+            right_half,
+            kind: kind.into(),
+        });
+    }
+    pub fn update_selection(&self, row: usize, col: usize, right_half: bool) -> bool {
+        self.client
+            .call(Request::UpdateSelection {
+                terminal: self.id,
+                row,
+                col,
+                right_half,
+            })
+            .unwrap_or(false)
+    }
+    pub fn select_all(&self) {
+        let _ = self.send(Request::SelectAll { terminal: self.id });
+    }
+    pub fn clear_selection(&self) {
+        let _ = self.send(Request::ClearSelection { terminal: self.id });
+    }
+    pub fn selection_text(&self) -> Option<String> {
+        self.client
+            .call(Request::SelectionText { terminal: self.id })
+            .ok()
+            .flatten()
+    }
+    pub fn link_at(&self, row: usize, col: usize) -> Option<String> {
+        self.client
+            .call(Request::LinkAt {
+                terminal: self.id,
+                row,
+                col,
+            })
+            .ok()
+            .flatten()
+    }
+    /// 后台服务断开后保留最后一帧，界面不会突然变空
+    pub fn styled_screen(&self) -> Vec<ScreenLine> {
+        if let Ok(frame) = self
+            .client
+            .call::<Frame>(Request::Frame { terminal: self.id })
+        {
+            let lines = frame.lines.into_iter().map(WireLine::decode).collect();
+            *self.frame.lock().unwrap() = (lines, frame.cursor, frame.application_cursor);
+        }
+        self.frame.lock().unwrap().0.clone()
+    }
+}

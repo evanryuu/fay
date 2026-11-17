@@ -1,8 +1,9 @@
 use crate::{
     actions::{
         CloseConversationTab, CloseSearch, ExternalClaudeSync, FollowSystemAppearance, NewTask,
-        NextConversationTab, PreviousConversationTab, Quit, ReopenClosedConversationTab, SaveFile,
-        SearchConversations, SearchFiles, UseDarkAppearance, UseLightAppearance,
+        NextConversationTab, PreviousConversationTab, Quit, QuitStoppingTasks,
+        ReopenClosedConversationTab, SaveFile, SearchConversations, SearchFiles, UseDarkAppearance,
+        UseLightAppearance,
     },
     appearance::Appearance,
     components::{
@@ -14,6 +15,7 @@ use crate::{
 };
 use fay::{
     agent::{self, Envelope, Event},
+    daemon::{Client, Kind, RemoteTerminal, TerminalInfo},
     document::Document,
     integrations::external::{self, ClaudeEvent, Monitor},
     session::{
@@ -91,10 +93,59 @@ struct TaskView {
     inbox_preview_revision: u64,
 }
 
+/// 窗口启动时和后台服务建立的连接；连不上时窗口照样能浏览历史，只是不能运行 Agent
+pub struct DaemonLink {
+    client: Result<Client, String>,
+    terminals: Vec<TerminalInfo>,
+    notice: Option<String>,
+    events: async_channel::Sender<Envelope>,
+    received: async_channel::Receiver<Envelope>,
+}
+
+impl DaemonLink {
+    pub fn connect(root: &Path) -> Self {
+        let (events, received) = async_channel::unbounded();
+        let connected = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|exe| Client::connect_or_spawn(root, &exe, events.clone()))
+            .and_then(|(client, notice)| {
+                client.own()?;
+                let terminals = client.terminals()?;
+                Ok((client, terminals, notice))
+            });
+        match connected {
+            Ok((client, terminals, notice)) => Self {
+                client: Ok(client),
+                terminals,
+                notice,
+                events,
+                received,
+            },
+            Err(error) => Self {
+                client: Err(format!("无法连接后台服务，暂时不能运行 Agent：{error}")),
+                terminals: vec![],
+                notice: None,
+                events,
+                received,
+            },
+        }
+    }
+
+    pub fn alive(&self) -> BTreeSet<String> {
+        self.terminals
+            .iter()
+            .filter(|info| info.kind == Kind::Agent && !info.closed)
+            .map(|info| info.task_id.clone())
+            .collect()
+    }
+}
+
 pub struct Workspace {
     store: Arc<Store>,
     persist: mpsc::Sender<Persist>,
-    events: async_channel::Sender<Envelope>,
+    daemon: Result<Client, String>,
+    /// 退出前要把已经转过来、还没处理的事件处理完
+    received: async_channel::Receiver<Envelope>,
     tasks: Vec<TaskView>,
     selected: Option<String>,
     tabs: ConversationTabs,
@@ -176,6 +227,7 @@ impl Workspace {
         store: Arc<Store>,
         tasks: Vec<AgentTask>,
         appearance: Appearance,
+        link: DaemonLink,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -195,10 +247,17 @@ impl Workspace {
                 });
             });
         });
-        let (events, receiver) = async_channel::unbounded::<Envelope>();
+        let DaemonLink {
+            client: daemon,
+            terminals,
+            notice,
+            events,
+            received,
+        } = link;
+        let receiver = received.clone();
         let (persist, saves) = mpsc::channel();
         let db = store.clone();
-        let errors = events.clone();
+        let errors = events;
         std::thread::spawn(move || {
             for save in saves {
                 let result = match save {
@@ -247,7 +306,8 @@ impl Workspace {
         let mut this = Self {
             store,
             persist,
-            events,
+            daemon,
+            received,
             tasks: vec![],
             selected: None,
             tabs: ConversationTabs::default(),
@@ -310,6 +370,8 @@ impl Workspace {
         for task in tasks {
             this.add_view(task, window, cx);
         }
+        this.error = notice.or_else(|| this.daemon.as_ref().err().cloned());
+        this.reattach(terminals, window, cx);
         this._subscriptions
             .push(cx.observe_window_appearance(window, |this, window, cx| {
                 if this.appearance == Appearance::System {
@@ -504,6 +566,9 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
+            .on_action(cx.listener(|this, _: &QuitStoppingTasks, window, cx| {
+                this.request_quit_stopping_tasks(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &FollowSystemAppearance, window, cx| {
                 this.set_appearance(Appearance::System, window, cx)
             }))

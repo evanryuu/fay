@@ -1,0 +1,156 @@
+use fay::{
+    agent::Event,
+    daemon::{Client, Kind, RemoteTerminal},
+    session::task::{AgentKind, Status, Task},
+    storage::store::Store,
+};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+fn palette() -> fay::terminal::TerminalPalette {
+    fay::terminal::TerminalPalette::new(0xe4e4e7, 0x18181b, [0x808080; 16])
+}
+
+fn wait(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !condition() {
+        assert!(Instant::now() < deadline, "daemon fixture timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn text(terminal: &RemoteTerminal) -> String {
+    terminal
+        .styled_screen()
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn connect(data: &Path) -> (Client, async_channel::Receiver<fay::agent::Envelope>) {
+    let (tx, rx) = async_channel::unbounded();
+    let mut client = None;
+    wait(|| {
+        client = Client::connect(data, tx.clone()).ok();
+        client.is_some()
+    });
+    (client.unwrap(), rx)
+}
+
+#[test]
+fn agents_keep_running_after_the_window_disconnects_and_the_daemon_records_their_turns() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let served = data.clone();
+    std::thread::spawn(move || fay::daemon::serve(&served));
+    let mut task = Task::new(
+        "PTY fixture".into(),
+        "test".into(),
+        root.path().into(),
+        AgentKind::Claude,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tui.py"),
+    );
+    task.set_worktree(root.path().into());
+    task.start();
+
+    let (window, events) = connect(&data);
+    let store = Store::open(&data).unwrap();
+    store.save(&task).unwrap();
+    window.own().unwrap();
+    let terminal = window.launch(&task, palette()).unwrap();
+    wait(|| {
+        events
+            .try_recv()
+            .is_ok_and(|e| matches!(e.event, Event::Waiting))
+    });
+    terminal.resize(35, 110).unwrap();
+    terminal.write(b"yes\r").unwrap();
+    wait(|| {
+        events
+            .try_recv()
+            .is_ok_and(|e| e.task_id == task.id() && matches!(e.event, Event::Completed))
+    });
+    wait(|| text(&terminal).contains("TURN_DONE — 中文"));
+    let pid = std::fs::read_to_string(root.path().join("fixture.pid")).unwrap();
+    window.release().unwrap();
+    drop(terminal);
+    drop(window);
+
+    let (window, events) = connect(&data);
+    let terminals = window.terminals().unwrap();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0].kind, Kind::Agent);
+    assert_eq!(terminals[0].task_id, task.id());
+    assert_eq!(terminals[0].run, task.run());
+    assert!(!terminals[0].closed, "the CLI must outlive the window");
+    let terminal = window.attach(&terminals[0]).unwrap();
+    assert!(
+        text(&terminal).contains("TURN_DONE — 中文"),
+        "a reconnecting window sees the screen it left"
+    );
+
+    // 没有窗口接管时，后台服务自己把这一轮的结果写进数据库
+    terminal.write(b"yes\r").unwrap();
+    wait(|| store.task(task.id()).unwrap().unwrap().status() == Status::Completed);
+    assert!(
+        events.try_recv().is_err(),
+        "events go to the database, not to a window that has not taken them over"
+    );
+
+    terminal.write(b"pid\r").unwrap();
+    wait(|| text(&terminal).contains(&format!("SAME_PROCESS={pid}")));
+    terminal.shutdown();
+    assert!(terminal.exit_success().is_some());
+    assert!(terminal.closed());
+    assert_eq!(unsafe { libc::kill(pid.trim().parse().unwrap(), 0) }, -1);
+    assert!(window.terminals().unwrap().is_empty());
+}
+
+#[test]
+fn shells_reach_the_requested_directory_and_report_their_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let served = data.clone();
+    std::thread::spawn(move || fay::daemon::serve(&served));
+    let (window, _) = connect(&data);
+    let directory = root.path().canonicalize().unwrap();
+    let shell = window.shell("task", &directory, palette()).unwrap();
+    shell.write(b"pwd; exit\r").unwrap();
+    wait(|| shell.closed());
+    assert!(
+        shell
+            .screen()
+            .iter()
+            .any(|line| line.trim_end() == directory.display().to_string()),
+        "{:?}",
+        shell.screen()
+    );
+}
+
+#[test]
+fn a_second_window_cannot_take_over_events_and_stopping_twice_keeps_the_result() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let served = data.clone();
+    std::thread::spawn(move || fay::daemon::serve(&served));
+    let (first, _) = connect(&data);
+    first.own().unwrap();
+    let (second, _) = connect(&data);
+    assert!(
+        second.own().is_err(),
+        "two windows writing the same conversations would overwrite each other"
+    );
+    first.release().unwrap();
+    second.own().unwrap();
+
+    let shell = first.shell("task", root.path(), palette()).unwrap();
+    shell.shutdown();
+    let stopped = shell.exit_success();
+    assert!(stopped.is_some());
+    // 归档失败后重试会再结束一次，这时不能变成「终端尚未停止」
+    shell.shutdown();
+    assert_eq!(shell.exit_success(), stopped);
+}

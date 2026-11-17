@@ -20,7 +20,7 @@ use std::{
 };
 
 /// The application supplies one palette for both rendering and OSC color replies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TerminalPalette {
     foreground: u32,
     background: u32,
@@ -63,7 +63,7 @@ impl TerminalPalette {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ScreenSpan {
     pub range: std::ops::Range<usize>,
@@ -76,7 +76,7 @@ pub struct ScreenSpan {
     pub selected: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct ScreenLine {
     pub text: String,
@@ -317,13 +317,18 @@ impl Terminal {
     }
     /// Wait without polling; hidden and exited terminals do not require a timer.
     pub async fn wait_for_change(&self) {
-        loop {
-            while self.changes.try_recv().is_ok() {}
-            if self.dirty.load(Ordering::Acquire) {
-                return;
-            }
+        while !self.drain_changes() {
             let _ = self.changes.recv().await;
         }
+    }
+    pub fn wait_for_change_blocking(&self) {
+        while !self.drain_changes() {
+            let _ = self.changes.recv_blocking();
+        }
+    }
+    fn drain_changes(&self) -> bool {
+        while self.changes.try_recv().is_ok() {}
+        self.dirty.load(Ordering::Acquire)
     }
     pub fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)

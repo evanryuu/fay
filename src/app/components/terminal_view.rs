@@ -2,7 +2,10 @@ use alacritty_terminal::{
     selection::SelectionType,
     vte::ansi::{Color, NamedColor},
 };
-use fay::terminal::{ScreenLine, ScreenSpan, Terminal, TerminalPalette};
+use fay::{
+    daemon::RemoteTerminal,
+    terminal::{ScreenLine, ScreenSpan, TerminalPalette},
+};
 use gpui_kit::component::{
     button::*,
     menu::{ContextMenuExt, PopupMenuItem},
@@ -19,7 +22,7 @@ pub struct Submitted;
 /// 用户点了收起按钮，由持有面板的一方决定怎么隐藏
 pub struct Hide;
 pub struct TerminalView {
-    terminal: Arc<Terminal>,
+    terminal: Arc<RemoteTerminal>,
     focus: FocusHandle,
     rows: Vec<ScreenLine>,
     row_views: Vec<Entity<TerminalRow>>,
@@ -42,7 +45,9 @@ pub struct TerminalView {
 impl EventEmitter<Submitted> for TerminalView {}
 impl EventEmitter<Hide> for TerminalView {}
 impl TerminalView {
-    pub fn new(terminal: Arc<Terminal>, _: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(terminal: Arc<RemoteTerminal>, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        // 接回的终端带着上次窗口的配色，期间系统可能已经换了深浅色
+        terminal.set_palette(palette(cx.theme()));
         let theme_subscription = cx.observe_global::<Theme>(|this, cx| {
             this.terminal.set_palette(palette(cx.theme()));
             cx.notify();
@@ -73,7 +78,7 @@ impl TerminalView {
         self.hideable = true;
         self
     }
-    pub fn terminal(&self) -> Arc<Terminal> {
+    pub fn terminal(&self) -> Arc<RemoteTerminal> {
         self.terminal.clone()
     }
     pub fn focus_handle(&self) -> FocusHandle {
