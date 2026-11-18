@@ -157,6 +157,7 @@ impl Workspace {
         if !self.show_form {
             self.todo.pending = None;
             self.todo.declined = None;
+            self.todo.pending_slack = None;
         }
         self.searching = false;
         self.show_form = true;

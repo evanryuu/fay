@@ -8,6 +8,7 @@ use std::{
     sync::Mutex,
 };
 
+mod slack_todos;
 mod work_items;
 pub use work_items::Requirement;
 
@@ -38,6 +39,7 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS transcript_index (task_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);")?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS external_events (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);")?;
         work_items::create_tables(&connection)?;
+        slack_todos::create_tables(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
             root: root.to_path_buf(),

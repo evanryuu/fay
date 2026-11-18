@@ -1,13 +1,20 @@
 use crate::workspace::*;
-use fay::tracker::{
-    ItemRef, TrackerKind, WorkItem,
-    link::{Link, LinkSource},
-    meegle::site_origin,
-    registry::Trackers,
+use fay::{
+    integrations::slack_todos::{SlackTodo, SlackWatch, Source},
+    mcp::slack::Slack,
+    tracker::{
+        ItemRef, TrackerKind, WorkItem,
+        link::{Link, LinkSource},
+        meegle::site_origin,
+        registry::Trackers,
+    },
 };
-use gpui_kit::{assets::IconName as AssetIcon, component::link::Link as UrlLink};
+use gpui_kit::{
+    assets::IconName as AssetIcon,
+    component::{link::Link as UrlLink, switch::Switch},
+};
 
-pub(crate) const MEEGLE_SETUP: &str = "在「待办」页右上角点「Meegle 地址」，填写你们团队的 Meegle 地址。还需要安装并登录 meegle 命令行工具：npm install -g @lark-project/meegle，然后运行 meegle auth login。";
+pub(crate) const MEEGLE_SETUP: &str = "在「待办」页 Meegle 标题右侧点「Meegle 地址…」，填写你们团队的 Meegle 地址。还需要安装并登录 meegle 命令行工具：npm install -g @lark-project/meegle，然后运行 meegle auth login。";
 
 /// 待办页的状态。工作项以 Meegle 为准，这里只放上次拉到的列表和界面进度
 #[derive(Default)]
@@ -32,12 +39,20 @@ pub(crate) struct TodoState {
     pub(crate) declined: Option<ItemRef>,
     /// 新会话表单里勾了「同时建需求单」；每建一次会话就复位，免得之后的会话都去建单
     pub(crate) create_requirement: bool,
+    /// 还没处理的 Slack 待办，最新的在前；由后台服务写库，这里只是读出来的副本
+    slack: Vec<SlackTodo>,
+    slack_watch: SlackWatch,
+    /// 装没装 slackctl；没装时介绍里直接说明，开始按钮不能点
+    slack_cli: bool,
+    /// 从 Slack 待办打开新会话表单时记下；会话建好后这条待办算处理完
+    pub(crate) pending_slack: Option<SlackTodo>,
 }
 
 /// 提交新会话那一刻确定的关联意图，之后表单怎么变都不影响这一次
 pub(crate) struct LinkIntent {
     pending: Option<WorkItem>,
     declined: Option<ItemRef>,
+    slack: Option<SlackTodo>,
 }
 
 impl LinkIntent {
@@ -60,6 +75,7 @@ impl Workspace {
         if self.todo.fetched_ms.is_none() {
             self.load_todo_cache(window, cx);
         }
+        self.reload_slack_todos(cx);
         self.refresh_todos(window, cx);
         cx.notify();
     }
@@ -95,6 +111,94 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn reload_slack_todos(&mut self, cx: &mut Context<Self>) {
+        self.todo.slack_watch = self.store.slack_watch().unwrap_or_default();
+        let mut open: Vec<_> = self
+            .store
+            .slack_todos()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(SlackTodo::open)
+            .collect();
+        open.sort_by_key(|todo| std::cmp::Reverse(todo.latest_ms()));
+        self.todo.slack = open;
+        self.todo.slack_cli = Slack::detect().is_some();
+        cx.notify();
+    }
+
+    /// 只改数据库里的开关，后台服务几秒内读到后开始或停止同步
+    fn set_slack_watch(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if enable && Slack::detect().is_none() {
+            self.notice(
+                "没有找到 slackctl",
+                "Slack 监听靠 slackctl 命令读取消息。先安装 slackctl，再运行 slackctl auth import-desktop 登录。",
+                window,
+                cx,
+            );
+            return;
+        }
+        if let Err(error) = self.store.set_slack_watch(enable) {
+            self.notice("没能切换 Slack 监听", &format!("{error:#}"), window, cx);
+            return;
+        }
+        self.reload_slack_todos(cx);
+    }
+
+    fn finish_slack_todo(&mut self, todo: &SlackTodo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(latest) = todo.latest() else { return };
+        let now = chrono::Local::now().timestamp_millis();
+        if let Err(error) = self.store.handle_slack_todo(&todo.key, &latest.ts, now) {
+            self.notice("没能把这条消息标为完成", &format!("{error:#}"), window, cx);
+            return;
+        }
+        self.reload_slack_todos(cx);
+    }
+
+    /// 讨论串先读完整内容再填进新会话表单；读不到就用收到的那几条
+    fn start_from_slack(&mut self, todo: SlackTodo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.todo.starting.is_some() {
+            return;
+        }
+        let key = format!("slack:{}", todo.key);
+        self.todo.starting = Some(key.clone());
+        self.todo.start_error = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let link = todo
+                .thread
+                .as_ref()
+                .and_then(|_| todo.latest())
+                .map(|message| message.permalink.clone());
+            let thread = smol::unblock(move || {
+                link.and_then(|link| Slack::detect()?.read_thread(&link).ok())
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // 和 Meegle 待办一样：读的时候用户离开了待办页，就不抢表单
+                let still_waiting = this.todos_open
+                    && !this.creating
+                    && this.todo.starting.as_deref() == Some(key.as_str());
+                if this.todo.starting.as_deref() == Some(key.as_str()) {
+                    this.todo.starting = None;
+                }
+                if !still_waiting {
+                    cx.notify();
+                    return;
+                }
+                this.new_conversation(window, cx);
+                let brief = todo.brief(thread.as_deref());
+                this.prompt
+                    .update(cx, |state, cx| state.set_value(brief, window, cx));
+                let title: String = todo.title().chars().take(40).collect();
+                this.title
+                    .update(cx, |state, cx| state.set_value(title, window, cx));
+                this.todo.pending_slack = Some(todo);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// 团队的 Meegle 地址由使用者自己填，代码里不预设任何地址
@@ -296,6 +400,7 @@ impl Workspace {
         LinkIntent {
             pending: self.todo.pending.take(),
             declined: self.todo.declined.take(),
+            slack: self.todo.pending_slack.take(),
         }
     }
 
@@ -307,7 +412,18 @@ impl Workspace {
         intent: LinkIntent,
         cx: &mut Context<Self>,
     ) {
-        let LinkIntent { pending, declined } = intent;
+        let LinkIntent {
+            pending,
+            declined,
+            slack,
+        } = intent;
+        if let Some(todo) = slack
+            && let Some(latest) = todo.latest()
+        {
+            let now = chrono::Local::now().timestamp_millis();
+            let _ = self.store.handle_slack_todo(&todo.key, &latest.ts, now);
+            self.reload_slack_todos(cx);
+        }
         if pending.is_none() && self.trackers.is_empty() {
             return;
         }
@@ -349,14 +465,18 @@ impl Workspace {
 
     /// 侧栏入口文字；还没同步过时不显示条数，免得把 0 当成真的没有
     pub(crate) fn todo_label(&self) -> String {
-        match self.todo.fetched_ms {
-            Some(_) if !self.todo.items.is_empty() => format!("待办 {}", self.todo.items.len()),
-            _ => "待办".into(),
+        let meegle = self.todo.fetched_ms.map_or(0, |_| self.todo.items.len());
+        match meegle + self.todo.slack.len() {
+            0 => "待办".into(),
+            count => format!("待办 {count}"),
         }
     }
 
     /// 新会话表单顶部：说明这个会话建好后会关联到哪条待办
     pub(crate) fn pending_todo_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.todo.pending.is_none() {
+            return self.pending_slack_notice(cx);
+        }
         let item = self.todo.pending.as_ref()?;
         Some(
             h_flex()
@@ -392,6 +512,63 @@ impl Workspace {
     }
 
     pub(crate) fn todos_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count =
+            self.todo.slack.len() + self.todo.fetched_ms.map_or(0, |_| self.todo.items.len());
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .p_6()
+            .gap_4()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("待办"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.todo_summary(count)),
+                    ),
+            )
+            .when_some(self.todo.start_error.clone(), |el, error| {
+                el.child(error_note(error, cx))
+            })
+            .child(
+                v_flex()
+                    .id("todo-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_8()
+                    .child(self.slack_section(cx))
+                    .child(self.meegle_section(cx)),
+            )
+            .into_any_element()
+    }
+
+    /// 还有来源在读取或读取失败时，不能说「没有需要处理的事项」
+    fn todo_summary(&self, count: usize) -> String {
+        let todo = &self.todo;
+        let watch = &todo.slack_watch;
+        if count > 0 {
+            format!("{count} 条需要处理")
+        } else if todo.refreshing
+            || (watch.enabled && watch.synced_ms.is_none() && watch.error.is_none())
+        {
+            "正在读取…".to_owned()
+        } else if todo.error.is_some() || (watch.enabled && watch.error.is_some()) {
+            "有来源暂时读不到，见下方说明".to_owned()
+        } else {
+            "没有需要处理的事项".to_owned()
+        }
+    }
+
+    fn meegle_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let todo = &self.todo;
         let mut groups: Vec<(String, Vec<&WorkItem>)> = Vec::new();
         for item in &todo.items {
@@ -404,117 +581,49 @@ impl Workspace {
                 None => groups.push((space, vec![item])),
             }
         }
-        let summary = match (todo.fetched_ms, todo.refreshing) {
-            (_, true) if todo.items.is_empty() => "正在读取…".to_owned(),
-            (Some(at), refreshing) => format!(
-                "{} 条 · 上次同步 {}{}",
-                todo.items.len(),
-                status::local_time(at),
-                if refreshing {
-                    " · 正在刷新…"
-                } else {
-                    ""
-                }
-            ),
-            (None, _) => "还没有同步过".to_owned(),
+        let status = match (todo.fetched_ms, todo.refreshing) {
+            (_, true) => "正在刷新…".to_owned(),
+            (Some(at), false) => format!("上次刷新 {}", status::local_time(at)),
+            (None, false) => "还没有读取过".to_owned(),
         };
-        let source = self
-            .trackers
-            .kinds()
-            .iter()
-            .map(|kind| kind.label())
-            .collect::<Vec<_>>()
-            .join("、");
+        let actions = h_flex()
+            .gap_2()
+            .child(
+                Button::new("tracker-site")
+                    .ghost()
+                    .small()
+                    .label("Meegle 地址…")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.request_tracker_site(window, cx)),
+                    ),
+            )
+            .when(!self.trackers.is_empty(), |el| {
+                el.child(
+                    Button::new("refresh-todos")
+                        .ghost()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("刷新")
+                        .loading(todo.refreshing)
+                        .disabled(todo.refreshing)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.refresh_todos(window, cx)),
+                        ),
+                )
+            });
         v_flex()
-            .size_full()
-            .min_h_0()
-            .p_6()
-            .gap_4()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("待办"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(if source.is_empty() {
-                                        summary.clone()
-                                    } else {
-                                        format!("来自 {source} · {summary}")
-                                    }),
-                            ),
-                    )
-                    .child(
-                        Button::new("tracker-site")
-                            .ghost()
-                            .label("Meegle 地址")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.request_tracker_site(window, cx)
-                            })),
-                    )
-                    .when(!self.trackers.is_empty(), |el| {
-                        el.child(
-                            Button::new("refresh-todos")
-                                .ghost()
-                                .icon(IconName::RefreshCw)
-                                .label(if todo.refreshing {
-                                    "正在刷新…"
-                                } else {
-                                    "刷新"
-                                })
-                                .disabled(todo.refreshing)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.refresh_todos(window, cx)
-                                })),
-                        )
-                    }),
-            )
-            .children(
-                [todo.error.clone(), todo.start_error.clone()]
-                    .into_iter()
-                    .flatten()
-                    .map(|error| {
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(cx.theme().muted)
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(error)
-                    }),
-            )
-            .child(
+            .gap_3()
+            .child(section_header("Meegle", status, actions, cx))
+            .when_some(todo.error.clone(), |el, error| {
+                el.child(error_note(error, cx))
+            })
+            .children(groups.into_iter().map(|(space, items)| {
                 v_flex()
-                    .id("todo-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .gap_5()
-                    .children(groups.into_iter().map(|(space, items)| {
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{space} · {}", items.len())),
-                            )
-                            .children(items.into_iter().map(|item| self.todo_row(item, cx)))
-                    }))
-                    .when(todo.items.is_empty(), |el| el.child(self.todo_empty(cx))),
-            )
+                    .gap_2()
+                    .child(group_title(&space, items.len(), cx))
+                    .children(items.into_iter().map(|item| self.todo_row(item, cx)))
+            }))
+            .when(todo.items.is_empty(), |el| el.child(self.todo_empty(cx)))
             .into_any_element()
     }
 
@@ -592,6 +701,269 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn slack_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let todo = &self.todo;
+        let watch = &todo.slack_watch;
+        let now = chrono::Local::now().timestamp_millis();
+        let status = match (watch.enabled, watch.synced_ms, &watch.error) {
+            (false, _, _) => "已暂停，打开开关后继续收取".to_owned(),
+            (true, None, None) => "正在第一次检查…".to_owned(),
+            (true, None, Some(_)) => "每 2 分钟检查一次 · 还没有成功读取过".to_owned(),
+            (true, Some(at), _) => format!("每 2 分钟检查一次 · 上次成功 {}", status::ago(at, now)),
+        };
+        // 只有从没开过时才介绍；暂停后清空了也保留开关，不把人带回介绍页
+        let introducing = !watch.enabled
+            && todo.slack.is_empty()
+            && watch.floor.is_none()
+            && watch.synced_ms.is_none();
+        let switch = Switch::new("slack-watch")
+            .checked(watch.enabled)
+            .label("收取新消息")
+            .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                this.set_slack_watch(*checked, window, cx)
+            }));
+        let groups = [
+            (Source::Mention, "@我"),
+            (Source::Direct, "私信"),
+            (Source::App, "应用通知"),
+        ]
+        .map(|(source, label)| {
+            let todos: Vec<_> = todo.slack.iter().filter(|t| t.source == source).collect();
+            (label, todos)
+        });
+        v_flex()
+            .gap_3()
+            .child(section_header(
+                "Slack",
+                if introducing { String::new() } else { status },
+                div().when(!introducing, |el| el.child(switch)),
+                cx,
+            ))
+            .when(introducing, |el| el.child(self.slack_intro(cx)))
+            .when_some(
+                watch.error.clone().filter(|_| watch.enabled),
+                |el, error| {
+                    el.child(error_note(
+                        format!("这次没能读取 Slack：{error}。会在下次检查时自动重试。"),
+                        cx,
+                    ))
+                },
+            )
+            .when(
+                watch.enabled && todo.slack.is_empty() && watch.synced_ms.is_some(),
+                |el| {
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Icon::new(IconName::CircleCheck).size_4())
+                            .child("没有等你处理的 Slack 消息"),
+                    )
+                },
+            )
+            .children(
+                groups
+                    .into_iter()
+                    .filter(|(_, todos)| !todos.is_empty())
+                    .map(|(label, todos)| {
+                        v_flex()
+                            .gap_2()
+                            .child(group_title(label, todos.len(), cx))
+                            .children(todos.into_iter().map(|todo| self.slack_row(todo, now, cx)))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// 还没开过监听时的说明：收什么、多久收一次、怎么移走
+    fn slack_intro(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self.todo.slack_cli;
+        v_flex()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(cx.theme().muted)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("把 Slack 里等你处理的消息收进待办"),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("@你 的消息、私信和应用通知会出现在这里，按来源分组。")
+                    .child("每 2 分钟检查一次，关掉窗口也会继续。")
+                    .child("你在 Slack 里回复过，或者在这里点「完成」，它就会移走。"),
+            )
+            .when(!ready, |el| {
+                el.child(
+                    div().text_sm().child(
+                        "需要先安装 slackctl，并运行 slackctl auth import-desktop 登录 Slack。",
+                    ),
+                )
+            })
+            .child(
+                h_flex().child(
+                    Button::new("slack-watch-start")
+                        .icon(Icon::new(AssetIcon::Bell))
+                        .label("开始收取")
+                        .disabled(!ready)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_slack_watch(true, window, cx)
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn slack_row(&self, todo: &SlackTodo, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("slack:{}", todo.key);
+        let starting = self.todo.starting.as_deref() == Some(key.as_str());
+        let busy = self.todo.starting.is_some() || self.creating;
+        let unhandled = todo.unhandled().count();
+        let latest = todo.latest();
+        let meta = [
+            Some(todo.place.clone()),
+            Some(status::ago(todo.latest_ms(), now)),
+            (unhandled > 1).then(|| format!("{unhandled} 条新消息")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let preview = latest.map_or_else(String::new, |message| {
+            message
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        let (done, started) = (todo.clone(), todo.clone());
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_lg()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(rems(14.))
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(latest.map(|m| m.author.clone()).unwrap_or_default()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(meta),
+                            ),
+                    )
+                    .child(div().text_sm().line_clamp(2).child(preview)),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .when_some(latest.map(|m| m.permalink.clone()), |el, url| {
+                        el.child(
+                            UrlLink::new(SharedString::from(format!("todo-url-{key}")))
+                                .href(url)
+                                .text_xs()
+                                .child("在 Slack 中打开"),
+                        )
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("todo-done-{key}")))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Check)
+                            .label("完成")
+                            .tooltip("移出待办；这里有新消息时会自动回来")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.finish_slack_todo(&done, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("todo-start-{key}")))
+                            .outline()
+                            .small()
+                            .label(if starting {
+                                "正在读取…"
+                            } else {
+                                "开始会话"
+                            })
+                            .tooltip(if todo.thread.is_some() {
+                                "读取整个讨论串，填进新会话的任务描述"
+                            } else {
+                                "把这几条私信填进新会话的任务描述"
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_from_slack(started.clone(), window, cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 新会话表单顶部：说明会话建好后哪条 Slack 待办算处理完
+    fn pending_slack_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let todo = self.todo.pending_slack.as_ref()?;
+        Some(
+            h_flex()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(cx.theme().muted)
+                .child(
+                    Icon::new(AssetIcon::ListTodo)
+                        .size_4()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(div().flex_1().min_w_0().truncate().text_sm().child(format!(
+                    "会话建好后，这条 Slack 待办算处理完：{}",
+                    todo.title()
+                )))
+                .child(
+                    Button::new("unlink-pending-slack")
+                        .ghost()
+                        .small()
+                        .label("保留待办")
+                        .disabled(self.creating)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.todo.pending_slack = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn todo_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let (title, body) = if self.trackers.is_empty() {
             ("Meegle 还不能用", MEEGLE_SETUP)
@@ -600,30 +972,79 @@ impl Workspace {
         } else if self.todo.error.is_some() {
             ("暂时读不到待办", "看上面的错误信息，处理后点「刷新」。")
         } else {
-            ("没有待办", "分配给你、还没完成的工作项会显示在这里。")
+            (
+                "没有 Meegle 待办",
+                "分配给你、还没完成的工作项会显示在这里。",
+            )
         };
         v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .py_12()
-            .child(
-                Icon::new(AssetIcon::ListTodo)
-                    .size_8()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .gap_1()
+            .p_4()
+            .rounded_lg()
+            .bg(cx.theme().muted)
             .child(
                 div()
-                    .max_w(rems(28.))
-                    .text_center()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(body),
             )
             .into_any_element()
     }
+}
+
+/// 待办页每个来源的标题行：名字、状态，尾部放这个来源自己的操作
+fn section_header(
+    title: &'static str,
+    status: String,
+    actions: impl IntoElement,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    h_flex()
+        .gap_3()
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(status),
+        )
+        .child(actions)
+        .into_any_element()
+}
+
+fn group_title(label: &str, count: usize, cx: &mut Context<Workspace>) -> AnyElement {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(cx.theme().muted_foreground)
+        .child(format!("{label} · {count}"))
+        .into_any_element()
+}
+
+fn error_note(error: String, cx: &mut Context<Workspace>) -> AnyElement {
+    div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(cx.theme().muted)
+        .text_sm()
+        .text_color(cx.theme().danger)
+        .child(error)
+        .into_any_element()
 }
 
 /// 关联按两个方向建好索引：待办页按工作项数会话，会话页按会话列出工作项

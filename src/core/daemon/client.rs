@@ -318,6 +318,9 @@ fn read(reader: BufReader<UnixStream>, inner: Weak<Inner>, events: async_channel
             Incoming::Spawned { task, terminal } => {
                 let _ = events.send_blocking(Notice::Spawned { task, terminal });
             }
+            Incoming::SlackTodos => {
+                let _ = events.send_blocking(Notice::SlackTodos);
+            }
         }
     }
     let Some(inner) = inner.upgrade() else { return };

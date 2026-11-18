@@ -33,7 +33,7 @@ fn text(terminal: &RemoteTerminal) -> String {
 fn agent_event(notices: &async_channel::Receiver<Notice>) -> Option<Envelope> {
     match notices.try_recv().ok()? {
         Notice::Agent(envelope) => Some(envelope),
-        Notice::Spawned { .. } => None,
+        Notice::Spawned { .. } | Notice::SlackTodos => None,
     }
 }
 
