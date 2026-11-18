@@ -56,12 +56,14 @@ pub enum Notice {
     },
 }
 
-/// Agent 走到了哪一步；等待子任务时，等的是后四种之一
+/// Agent 走到了哪一步；等待子任务时，等的是 Starting 和 Running 以外的任何一种
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Starting,
     Running,
+    /// 恢复出来的会话停在输入框上，在收到新指令之前不会有任何事件
+    Idle,
     Waiting,
     Completed,
     Failed,
@@ -70,10 +72,7 @@ pub enum Phase {
 
 impl Phase {
     pub fn settled(self) -> bool {
-        matches!(
-            self,
-            Self::Waiting | Self::Completed | Self::Failed | Self::Exited
-        )
+        !matches!(self, Self::Starting | Self::Running)
     }
 
     /// 和 agent::apply 推进会话状态的规则一致：已经完成的一轮不会因为终端响铃退回等待
