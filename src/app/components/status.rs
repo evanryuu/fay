@@ -68,6 +68,16 @@ pub(crate) fn local_time(at_ms: i64) -> String {
         .unwrap_or_else(|| "时间未知".into())
 }
 
+/// 「刚刚」「5 分钟前」「3 小时前」，超过一天显示日期和时间
+pub(crate) fn ago(at_ms: i64, now_ms: i64) -> String {
+    match now_ms.saturating_sub(at_ms).max(0) / 60_000 {
+        0 => "刚刚".into(),
+        minutes @ 1..60 => format!("{minutes} 分钟前"),
+        minutes @ 60..1440 => format!("{} 小时前", minutes / 60),
+        _ => local_time(at_ms),
+    }
+}
+
 pub(crate) fn waiting_time(since_ms: Option<i64>, now_ms: i64) -> String {
     let Some(since_ms) = since_ms.filter(|time| *time > 0) else {
         return "待处理时长未知".into();
@@ -84,7 +94,20 @@ pub(crate) fn waiting_time(since_ms: Option<i64>, now_ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{local_time, waiting_time};
+    use super::{ago, local_time, waiting_time};
+
+    #[test]
+    fn recent_times_read_as_minutes_or_hours_ago() {
+        let now = 10 * 86_400_000;
+        assert_eq!(ago(now - 30_000, now), "刚刚");
+        assert_eq!(ago(now - 5 * 60_000, now), "5 分钟前");
+        assert_eq!(ago(now - 3 * 3_600_000, now), "3 小时前");
+        assert_eq!(ago(now + 60_000, now), "刚刚");
+        assert_eq!(
+            ago(now - 2 * 86_400_000, now),
+            local_time(now - 2 * 86_400_000)
+        );
+    }
 
     #[test]
     fn waiting_time_displays_minutes_hours_days_and_unknown_history() {

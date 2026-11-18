@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     agent::{self, Envelope, Event},
+    integrations::slack_todos,
     session::{
         history,
         naming::{conversation_title, directory_conversation},
@@ -121,6 +122,8 @@ pub fn serve(root: &Path) -> Result<()> {
     });
     let sweeper = daemon.clone();
     thread::spawn(move || sweeper.exit_when_idle(&path, lock));
+    let watcher = daemon.clone();
+    thread::spawn(move || watcher.watch_slack());
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let daemon = daemon.clone();
@@ -162,13 +165,38 @@ impl Daemon {
         }
     }
 
+    /// 监听开着就按间隔同步；刚打开时最多等一轮检查就同步，同步完通知窗口重读
+    fn watch_slack(&self) {
+        let mut watcher = slack_todos::Watcher::default();
+        let mut last: Option<Instant> = None;
+        loop {
+            let enabled = self.store.slack_watch().is_ok_and(|watch| watch.enabled);
+            if !enabled {
+                last = None;
+            } else if last.is_none_or(|at| at.elapsed() >= slack_todos::INTERVAL) {
+                last = Some(Instant::now());
+                if let Err(error) = watcher.run_once(&self.store) {
+                    eprintln!("Slack 同步失败：{error:#}");
+                }
+                let state = self.state.lock().unwrap();
+                if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade) {
+                    owner.send(&Incoming::SlackTodos);
+                }
+            }
+            thread::sleep(Duration::from_secs(5));
+        }
+    }
+
     fn exit_when_idle(&self, path: &Path, _lock: fs::File) {
         let mut idle_since = Instant::now();
         loop {
             thread::sleep(Duration::from_secs(30));
+            // 开着 Slack 监听时一直驻留，关掉窗口也能继续收消息
+            let watching = self.store.slack_watch().is_ok_and(|watch| watch.enabled);
             let state = self.state.lock().unwrap();
             // 窗口异常退出留下的 shell 不算忙，否则后台服务永远不会退出
-            let busy = state.connections > 0
+            let busy = watching
+                || state.connections > 0
                 || state
                     .terminals
                     .values()

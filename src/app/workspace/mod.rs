@@ -298,6 +298,7 @@ impl Workspace {
                         Notice::Spawned { task, terminal } => {
                             this.receive_spawned(*task, terminal, window, cx)
                         }
+                        Notice::SlackTodos => this.reload_slack_todos(cx),
                     })
                     .is_err()
                 {
@@ -415,6 +416,7 @@ impl Workspace {
         this.import_history(window, cx);
         this.start_external_monitor(window, cx);
         this.reload_link_index(cx);
+        this.reload_slack_todos(cx);
         this
     }
 

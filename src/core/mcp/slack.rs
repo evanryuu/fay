@@ -46,6 +46,13 @@ pub fn parse_permalink(url: &str) -> Option<ThreadRef> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlackUser {
+    pub name: String,
+    /// 机器人和应用，例如审批、日历、工单通知
+    pub bot: bool,
+}
+
 pub struct Slack {
     program: PathBuf,
     runner: Arc<dyn Runner>,
@@ -69,6 +76,33 @@ impl Slack {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let out = self.runner.run(&self.program, &args)?;
         serde_json::from_str(&out).context("slackctl 返回的不是 JSON")
+    }
+
+    /// 默认工作区里当前登录用户的 ID，例如 `U09TYL8DMD2`
+    pub fn me(&self) -> Result<String> {
+        let user = self.call(&["auth", "test"])?;
+        match user["user_id"].as_str() {
+            Some(id) if !id.is_empty() => Ok(id.to_string()),
+            _ => bail!("slackctl 没有登录 Slack，先运行 slackctl auth import-desktop"),
+        }
+    }
+
+    /// 默认工作区里的用户；查不到时返回 None
+    pub fn user(&self, id: &str) -> Option<SlackUser> {
+        let found = self.call(&["user", "get", id]).ok()?;
+        let name = ["real_name", "display_name", "name"]
+            .iter()
+            .find_map(|key| found[*key].as_str().filter(|s| !s.is_empty()))?;
+        Some(SlackUser {
+            name: name.to_string(),
+            bot: found["is_bot"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// 默认工作区里的消息搜索结果，最新的在前
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Value>> {
+        let found = self.call(&["search", "messages", query, "--limit", &limit.to_string()])?;
+        Ok(found["messages"].as_array().cloned().unwrap_or_default())
     }
 
     /// The thread as plain lines `姓名：内容`, oldest first, with attached file names.

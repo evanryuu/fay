@@ -10,7 +10,9 @@ gpui_kit::assets::icon_assets!(
         Archive,
         Pencil,
         ListTodo,
-        Mic
+        Mic,
+        Bell,
+        Check
     ]
 );
 
@@ -65,6 +67,8 @@ mod tests {
             IconName::ListTodo,
             IconName::Mic,
             IconName::RefreshCw,
+            IconName::Bell,
+            IconName::Check,
         ] {
             assert!(!FayAssets.load(&icon.path()).unwrap().unwrap().is_empty());
         }

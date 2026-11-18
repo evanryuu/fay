@@ -54,6 +54,8 @@ pub enum Notice {
         task: Box<Task>,
         terminal: TerminalInfo,
     },
+    /// 后台服务同步过一次 Slack，待办和同步状态要从数据库重新读
+    SlackTodos,
 }
 
 /// Agent 走到了哪一步；等待子任务时，等的是 Starting 和 Running 以外的任何一种
@@ -351,6 +353,7 @@ enum Incoming {
         task: Box<Task>,
         terminal: TerminalInfo,
     },
+    SlackTodos,
 }
 
 #[cfg(test)]
