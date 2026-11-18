@@ -3,7 +3,7 @@ use crate::{
         CloseConversationTab, CloseSearch, ExternalClaudeSync, FollowSystemAppearance, NewTask,
         NextConversationTab, PreviousConversationTab, Quit, QuitStoppingTasks,
         ReopenClosedConversationTab, SaveFile, SearchConversations, SearchFiles, UseDarkAppearance,
-        UseLightAppearance,
+        UseLightAppearance, VoiceInput,
     },
     appearance::Appearance,
     components::{
@@ -53,6 +53,7 @@ mod pages;
 mod sidebar;
 mod sync;
 mod title_bar;
+mod voice;
 
 enum Persist {
     Task(AgentTask),
@@ -144,6 +145,8 @@ pub struct Workspace {
     store: Arc<Store>,
     persist: mpsc::Sender<Persist>,
     daemon: Result<Client, String>,
+    voice: Option<voice::Listening>,
+    voice_sessions: u64,
     /// 退出前要把已经转过来、还没处理的事件处理完
     received: async_channel::Receiver<Notice>,
     tasks: Vec<TaskView>,
@@ -312,6 +315,8 @@ impl Workspace {
             store,
             persist,
             daemon,
+            voice: None,
+            voice_sessions: 0,
             received,
             tasks: vec![],
             selected: None,
@@ -522,12 +527,47 @@ impl Render for Workspace {
             }
         }
         v_flex()
+            .relative()
             .items_stretch()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .text_sm()
             .track_focus(&self.focus)
+            // 在终端之前截住：终端会把 Esc 和 ⌘⇧Space 当作按键发给 CLI
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if this.voice.is_some() && key.key == "escape" {
+                    cx.stop_propagation();
+                    this.cancel_voice(cx);
+                } else if key.key == "space"
+                    && key.modifiers.platform
+                    && key.modifiers.shift
+                    && !key.modifiers.control
+                    && !key.modifiers.alt
+                {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.voice_pressed(voice::Trigger::Key, window, cx);
+                    }
+                }
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+                if event.keystroke.key == "space" {
+                    this.voice_released(voice::Trigger::Key, window, cx);
+                }
+            }))
+            // ⌘ 还按着时 macOS 不会把 Space 的松开发给窗口，所以 ⌘ 或 ⇧ 先松开也算松手
+            .on_modifiers_changed(
+                cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    if !(event.modifiers.platform && event.modifiers.shift) {
+                        this.voice_released(voice::Trigger::Key, window, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &VoiceInput, window, cx| {
+                this.voice_pressed(voice::Trigger::Menu, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &NewTask, window, cx| this.new_conversation(window, cx)),
             )
@@ -584,6 +624,7 @@ impl Render for Workspace {
                 this.set_appearance(Appearance::Dark, window, cx)
             }))
             .child(self.title_bar(window, cx))
+            .children(self.voice_bar(cx))
             .child(
                 h_flex()
                     .flex_1()

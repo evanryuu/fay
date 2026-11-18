@@ -3,6 +3,7 @@ mod appearance;
 mod assets;
 mod components;
 mod notifications;
+mod voice;
 mod workspace;
 
 use actions::*;
@@ -136,6 +137,7 @@ fn main() -> anyhow::Result<()> {
                     MenuItem::action("搜索会话…", SearchConversations),
                     MenuItem::action("在文件中搜索…", SearchFiles),
                     MenuItem::action("外部 Claude Code 同步…", ExternalClaudeSync),
+                    MenuItem::action("语音输入（⌘⇧Space）", VoiceInput),
                     MenuItem::action("关闭会话标签", CloseConversationTab),
                     MenuItem::action("重新打开关闭的会话标签", ReopenClosedConversationTab),
                     MenuItem::action("下一个会话标签", NextConversationTab),
