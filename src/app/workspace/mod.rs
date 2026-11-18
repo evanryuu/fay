@@ -98,7 +98,8 @@ struct TaskView {
 pub struct DaemonLink {
     client: Result<Client, String>,
     terminals: Vec<TerminalInfo>,
-    notice: Option<String>,
+    /// 连上的是旧版本的后台服务时，里面还在运行的 Agent 数
+    stale: Option<usize>,
     events: async_channel::Sender<Notice>,
     received: async_channel::Receiver<Notice>,
 }
@@ -109,23 +110,23 @@ impl DaemonLink {
         let connected = std::env::current_exe()
             .map_err(anyhow::Error::from)
             .and_then(|exe| Client::connect_or_spawn(root, &exe, events.clone()))
-            .and_then(|(client, notice)| {
+            .and_then(|(client, stale)| {
                 client.own()?;
                 let terminals = client.terminals()?;
-                Ok((client, terminals, notice))
+                Ok((client, terminals, stale))
             });
         match connected {
-            Ok((client, terminals, notice)) => Self {
+            Ok((client, terminals, stale)) => Self {
                 client: Ok(client),
                 terminals,
-                notice,
+                stale,
                 events,
                 received,
             },
             Err(error) => Self {
                 client: Err(format!("无法连接后台服务，暂时不能运行 Agent：{error}")),
                 terminals: vec![],
-                notice: None,
+                stale: None,
                 events,
                 received,
             },
@@ -145,6 +146,13 @@ pub struct Workspace {
     store: Arc<Store>,
     persist: mpsc::Sender<Persist>,
     daemon: Result<Client, String>,
+    /// 换后台服务时新连接也要把通知送进同一个队列
+    daemon_events: async_channel::Sender<Notice>,
+    /// 连着的后台服务来自另一个版本的 Fay
+    daemon_stale: bool,
+    daemon_upgrading: bool,
+    /// 提示条在 Agent 还忙时可以收起，它们都停下来后会重新出现
+    update_banner_hidden: bool,
     voice: Option<voice::Listening>,
     voice_sessions: u64,
     /// 退出前要把已经转过来、还没处理的事件处理完
@@ -253,10 +261,11 @@ impl Workspace {
         let DaemonLink {
             client: daemon,
             terminals,
-            notice,
+            stale,
             events,
             received,
         } = link;
+        let daemon_events = events.clone();
         let receiver = received.clone();
         let (persist, saves) = mpsc::channel();
         let db = store.clone();
@@ -316,6 +325,10 @@ impl Workspace {
             store,
             persist,
             daemon,
+            daemon_events,
+            daemon_stale: stale.is_some(),
+            daemon_upgrading: false,
+            update_banner_hidden: false,
             voice: None,
             voice_sessions: 0,
             received,
@@ -381,8 +394,9 @@ impl Workspace {
         for task in tasks {
             this.add_view(task, window, cx);
         }
-        this.error = notice.or_else(|| this.daemon.as_ref().err().cloned());
+        this.error = this.daemon.as_ref().err().cloned();
         this.reattach(terminals, window, cx);
+        this.switch_daemon_on_open(window, cx);
         this._subscriptions
             .push(cx.observe_window_appearance(window, |this, window, cx| {
                 if this.appearance == Appearance::System {
@@ -644,6 +658,46 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .when_some(self.update_banner(cx), |el, text| {
+                                let switching = self.daemon_upgrading;
+                                let confirm = !self.switch_effects(cx).is_empty();
+                                el.child(
+                                    h_flex()
+                                        .p_3()
+                                        .gap_2()
+                                        .bg(cx.theme().muted)
+                                        .child(div().flex_1().child(text))
+                                        .when(!switching, |el| {
+                                            el.child(
+                                                Button::new("switch-daemon")
+                                                    .outline()
+                                                    .small()
+                                                    .label(if confirm {
+                                                        "切换到当前版本…"
+                                                    } else {
+                                                        "切换到当前版本"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.request_daemon_switch(window, cx)
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(!switching, |el| {
+                                            el.child(
+                                                Button::new("dismiss-update")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("收起")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.update_banner_hidden = true;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                            })
                             .when_some(self.error.clone(), |el, error| {
                                 el.child(
                                     h_flex()

@@ -444,6 +444,12 @@ impl Task {
             self.read = false;
         }
     }
+    /// 换后台服务时重新拉起 CLI：不算一次新的活动，会话列表的顺序保持不变
+    pub fn restart(&mut self) {
+        let at = self.last_activity_ms;
+        self.start();
+        self.last_activity_ms = at;
+    }
     /// Enter can select a CLI menu. Prefer submit hooks when the CLI provides them.
     pub fn record_input(&mut self) {
         if !self.is_archived() {
@@ -1067,6 +1073,23 @@ mod tests {
             restored.repository(),
             Some(std::path::Path::new("/projects/legacy"))
         );
+    }
+
+    #[test]
+    fn restarting_for_a_new_background_service_keeps_the_conversation_in_place() {
+        let mut task = Task::new(
+            "task".into(),
+            "prompt".into(),
+            ".".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        task.last_activity_ms = 1_000;
+        task.restart();
+        assert_eq!(task.last_activity_ms(), 1_000);
+        assert_eq!(task.run(), 1);
+        task.start();
+        assert!(task.last_activity_ms() > 1_000);
     }
 
     #[test]
