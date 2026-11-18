@@ -1,4 +1,7 @@
-use super::{Call, Frame, Incoming, Kind, Request, TerminalInfo, WireLine, build_id, socket_path};
+use super::{
+    Call, Frame, Incoming, Kind, Notice, Progress, Request, TerminalInfo, WireLine, build_id,
+    socket_path,
+};
 use crate::{
     agent::{Envelope, Event},
     session::task::Task,
@@ -35,6 +38,10 @@ struct Inner {
 
 impl Inner {
     fn call<T: DeserializeOwned>(&self, request: Request) -> Result<T> {
+        self.call_within(request, Duration::from_secs(10))
+    }
+
+    fn call_within<T: DeserializeOwned>(&self, request: Request, limit: Duration) -> Result<T> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, wait) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, reply);
@@ -44,7 +51,7 @@ impl Inner {
             self.pending.lock().unwrap().remove(&id);
             return Err(anyhow!("后台服务已断开：{error}"));
         }
-        let Ok(reply) = wait.recv_timeout(Duration::from_secs(10)) else {
+        let Ok(reply) = wait.recv_timeout(limit) else {
             self.pending.lock().unwrap().remove(&id);
             return Err(anyhow!("后台服务没有响应"));
         };
@@ -84,14 +91,14 @@ impl Shared {
     }
 }
 
-/// 窗口这一侧的后台服务连接；Agent 事件按到达顺序送进构造时给的 channel
+/// 窗口这一侧的后台服务连接；转给窗口的消息按到达顺序送进构造时给的 channel
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
 }
 
 impl Client {
-    pub fn connect(root: &Path, events: async_channel::Sender<Envelope>) -> Result<Self> {
+    pub fn connect(root: &Path, events: async_channel::Sender<Notice>) -> Result<Self> {
         let stream = UnixStream::connect(socket_path(root))?;
         let reader = BufReader::new(stream.try_clone()?);
         let inner = Arc::new(Inner {
@@ -109,7 +116,7 @@ impl Client {
     pub fn connect_or_spawn(
         root: &Path,
         exe: &Path,
-        events: async_channel::Sender<Envelope>,
+        events: async_channel::Sender<Notice>,
     ) -> Result<(Self, Option<String>)> {
         let build = build_id(exe);
         let mut restarted = false;
@@ -189,6 +196,56 @@ impl Client {
         self.watch(info.id, &info.task_id, info.kind, info.run, info.palette)
     }
 
+    /// 建 worktree 可能要一会儿，所以比普通请求等得久
+    pub fn spawn(
+        &self,
+        parent: &str,
+        prompt: &str,
+        title: Option<&str>,
+        in_place: bool,
+    ) -> Result<Progress> {
+        self.inner.call_within(
+            Request::Spawn {
+                parent: parent.to_owned(),
+                prompt: prompt.to_owned(),
+                title: title.map(str::to_owned),
+                in_place,
+            },
+            Duration::from_secs(120),
+        )
+    }
+
+    pub fn send(&self, task: &str, text: &str) -> Result<()> {
+        self.inner
+            .call::<Value>(Request::Send {
+                task: task.to_owned(),
+                text: text.to_owned(),
+            })
+            .map(drop)
+    }
+
+    pub fn wait(&self, tasks: &[String], timeout: Duration) -> Result<Vec<Progress>> {
+        self.inner.call_within(
+            Request::Wait {
+                tasks: tasks.to_vec(),
+                timeout_ms: timeout.as_millis() as u64,
+            },
+            timeout + Duration::from_secs(10),
+        )
+    }
+
+    pub fn read(&self, task: &str) -> Result<Progress> {
+        self.inner.call(Request::Read {
+            task: task.to_owned(),
+        })
+    }
+
+    pub fn children(&self, parent: &str) -> Result<Vec<Progress>> {
+        self.inner.call(Request::Children {
+            parent: parent.to_owned(),
+        })
+    }
+
     fn watch(
         &self,
         id: u64,
@@ -229,11 +286,7 @@ impl Client {
     }
 }
 
-fn read(
-    reader: BufReader<UnixStream>,
-    inner: Weak<Inner>,
-    events: async_channel::Sender<Envelope>,
-) {
+fn read(reader: BufReader<UnixStream>, inner: Weak<Inner>, events: async_channel::Sender<Notice>) {
     for line in reader.lines() {
         let Ok(line) = line else { break };
         let Some(inner) = inner.upgrade() else { return };
@@ -258,7 +311,10 @@ fn read(
                 }
             }
             Incoming::Agent(envelope) => {
-                let _ = events.send_blocking(envelope);
+                let _ = events.send_blocking(Notice::Agent(envelope));
+            }
+            Incoming::Spawned { task, terminal } => {
+                let _ = events.send_blocking(Notice::Spawned { task, terminal });
             }
         }
     }
@@ -273,11 +329,11 @@ fn read(
         .filter_map(Weak::upgrade)
     {
         if shared.kind == Kind::Agent && !shared.closed.load(Ordering::Acquire) {
-            let _ = events.send_blocking(Envelope {
+            let _ = events.send_blocking(Notice::Agent(Envelope {
                 task_id: shared.task_id.clone(),
                 run: shared.run,
                 event: Event::Exited(true),
-            });
+            }));
         }
         shared.mark(true);
     }

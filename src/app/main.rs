@@ -68,6 +68,19 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    if args
+        .get(1)
+        .is_some_and(|arg| fay::daemon::cli::COMMANDS.contains(&arg.as_str()))
+    {
+        match fay::daemon::cli::run(&args[1..]) {
+            Ok(output) => println!("{output}"),
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if args.get(1).is_some_and(|arg| arg == "--daemon") {
         anyhow::ensure!(args.len() >= 3, "用法：fay --daemon <数据目录>");
         return fay::daemon::serve(std::path::Path::new(&args[2]));

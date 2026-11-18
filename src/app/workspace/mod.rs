@@ -15,7 +15,7 @@ use crate::{
 };
 use fay::{
     agent::{self, Envelope, Event},
-    daemon::{Client, Kind, RemoteTerminal, TerminalInfo},
+    daemon::{Client, Kind, Notice, RemoteTerminal, TerminalInfo},
     document::Document,
     integrations::external::{self, ClaudeEvent, Monitor},
     session::{
@@ -98,8 +98,8 @@ pub struct DaemonLink {
     client: Result<Client, String>,
     terminals: Vec<TerminalInfo>,
     notice: Option<String>,
-    events: async_channel::Sender<Envelope>,
-    received: async_channel::Receiver<Envelope>,
+    events: async_channel::Sender<Notice>,
+    received: async_channel::Receiver<Notice>,
 }
 
 impl DaemonLink {
@@ -145,7 +145,7 @@ pub struct Workspace {
     persist: mpsc::Sender<Persist>,
     daemon: Result<Client, String>,
     /// 退出前要把已经转过来、还没处理的事件处理完
-    received: async_channel::Receiver<Envelope>,
+    received: async_channel::Receiver<Notice>,
     tasks: Vec<TaskView>,
     selected: Option<String>,
     tabs: ConversationTabs,
@@ -279,18 +279,23 @@ impl Workspace {
                     }
                 };
                 if let Err(error) = result {
-                    let _ = errors.send_blocking(Envelope {
+                    let _ = errors.send_blocking(Notice::Agent(Envelope {
                         task_id: String::new(),
                         run: 0,
                         event: Event::Failed(format!("保存任务失败：{error}")),
-                    });
+                    }));
                 }
             }
         });
         cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = receiver.recv().await {
+            while let Ok(notice) = receiver.recv().await {
                 if this
-                    .update_in(cx, |this, window, cx| this.receive(event, window, cx))
+                    .update_in(cx, |this, window, cx| match notice {
+                        Notice::Agent(envelope) => this.receive(envelope, window, cx),
+                        Notice::Spawned { task, terminal } => {
+                            this.receive_spawned(*task, terminal, window, cx)
+                        }
+                    })
                     .is_err()
                 {
                     break;

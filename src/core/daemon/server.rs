@@ -1,8 +1,18 @@
-use super::{Call, Frame, Incoming, Kind, Request, TerminalInfo, WireLine, build_id, socket_path};
+use super::{
+    Call, Frame, Incoming, Kind, Phase, Progress, Request, TerminalInfo, WireLine, build_id,
+    socket_path,
+};
 use crate::{
     agent::{self, Envelope, Event},
+    session::{
+        history,
+        naming::{conversation_title, directory_conversation},
+        search,
+        task::{Status, Task},
+    },
     storage::store::Store,
-    terminal::Terminal,
+    terminal::{Terminal, TerminalPalette},
+    vcs::worktree,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -19,7 +29,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -49,6 +59,8 @@ struct Entry {
     run: u64,
     terminal: Arc<Terminal>,
     watchers: Vec<Watcher>,
+    /// 后台服务经手每个事件，窗口在不在都能更新；fay_wait 靠它判断子任务停没停
+    phase: Phase,
 }
 
 /// 通知过一次之后，等这个连接来取过一帧才再通知；隐藏的终端不取帧，也就只收到一次
@@ -71,6 +83,8 @@ struct Daemon {
     build: String,
     events: async_channel::Sender<Envelope>,
     state: Mutex<State>,
+    /// 任何终端的 phase 变了就通知，等待子任务的请求在这上面睡
+    changed: Condvar,
 }
 
 /// 在前台一直运行，直到空闲退出或收到 Exit；同一个数据目录只允许一个实例
@@ -96,6 +110,7 @@ pub fn serve(root: &Path) -> Result<()> {
         build: build_id(&std::env::current_exe()?),
         events,
         state: Mutex::default(),
+        changed: Condvar::new(),
     });
     let dispatcher = daemon.clone();
     thread::spawn(move || {
@@ -116,7 +131,16 @@ pub fn serve(root: &Path) -> Result<()> {
 impl Daemon {
     /// 持有状态锁再转发或写库：窗口 Release 的回复一定排在之前转发给它的事件后面
     fn dispatch(&self, envelope: Envelope) {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        for entry in state.terminals.values_mut() {
+            if entry.kind == Kind::Agent
+                && entry.task_id == envelope.task_id
+                && entry.run == envelope.run
+            {
+                entry.phase = entry.phase.after(&envelope.event);
+            }
+        }
+        self.changed.notify_all();
         if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade)
             && owner.send(&Incoming::Agent(envelope.clone()))
         {
@@ -211,21 +235,15 @@ impl Daemon {
                     state
                         .terminals
                         .iter()
-                        .map(|(id, entry)| TerminalInfo {
-                            id: *id,
-                            task_id: entry.task_id.clone(),
-                            kind: entry.kind,
-                            run: entry.run,
-                            closed: entry.terminal.closed(),
-                            palette: entry.terminal.palette(),
-                        })
+                        .map(|(id, entry)| info(*id, entry))
                         .collect::<Vec<_>>()
                 )
             }
             Request::Launch { task, palette } => {
                 self.stop(task.id(), Kind::Agent);
                 let terminal = agent::launch(&task, &self.root, self.events.clone(), palette)?;
-                json!(self.insert(task.id(), Kind::Agent, task.run(), terminal))
+                let mut state = self.state.lock().unwrap();
+                json!(self.insert(&mut state, task.id(), Kind::Agent, task.run(), terminal))
             }
             Request::Shell {
                 task_id,
@@ -234,7 +252,8 @@ impl Daemon {
             } => {
                 self.stop(&task_id, Kind::Shell);
                 let terminal = Arc::new(Terminal::open(&cwd, palette)?);
-                json!(self.insert(&task_id, Kind::Shell, 0, terminal))
+                let mut state = self.state.lock().unwrap();
+                json!(self.insert(&mut state, &task_id, Kind::Shell, 0, terminal))
             }
             Request::Own => {
                 let mut state = self.state.lock().unwrap();
@@ -388,6 +407,128 @@ impl Daemon {
                 let _ = fs::remove_file(socket_path(&self.root));
                 std::process::exit(0);
             }
+            Request::Spawn {
+                parent,
+                prompt,
+                title,
+                in_place,
+            } => json!(self.spawn(&parent, &prompt, title.as_deref(), in_place)?),
+            Request::Send { task, text } => {
+                let terminal = {
+                    let mut state = self.state.lock().unwrap();
+                    let entry = latest_agent(&mut state, &task)
+                        .filter(|entry| !entry.terminal.closed())
+                        .context("这个会话没有在运行，先在 Fay 里打开它")?;
+                    // 新的一轮已经开始，之后的等待不能拿到上一轮的「完成」
+                    entry.phase = Phase::Running;
+                    entry.terminal.clone()
+                };
+                terminal.paste(&text)?;
+                terminal.write(b"\r")?;
+                Value::Null
+            }
+            Request::Wait { tasks, timeout_ms } => {
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let mut state = self.state.lock().unwrap();
+                loop {
+                    let progress = tasks
+                        .iter()
+                        .map(|id| self.progress(&mut state, id, false))
+                        .collect::<Result<Vec<_>>>()?;
+                    let now = Instant::now();
+                    if progress.iter().any(|item| item.phase.settled()) || now >= deadline {
+                        break json!(progress);
+                    }
+                    state = self.changed.wait_timeout(state, deadline - now).unwrap().0;
+                }
+            }
+            Request::Read { task } => {
+                let mut state = self.state.lock().unwrap();
+                json!(self.progress(&mut state, &task, true)?)
+            }
+            Request::Children { parent } => {
+                let children = self.store.children(&parent)?;
+                let mut state = self.state.lock().unwrap();
+                json!(
+                    children
+                        .iter()
+                        .map(|task| self.progress(&mut state, task.id(), false))
+                        .collect::<Result<Vec<_>>>()?
+                )
+            }
+        })
+    }
+
+    /// 新会话的行先写进数据库，再在状态锁里启动并通知窗口：窗口一定先收到新会话，后收到它的事件
+    fn spawn(
+        self: &Arc<Self>,
+        parent: &str,
+        prompt: &str,
+        title: Option<&str>,
+        in_place: bool,
+    ) -> Result<Progress> {
+        let parent = self.store.task(parent)?.context("找不到发起派发的会话")?;
+        let mut task = child_task(&parent, prompt, title, in_place)?;
+        task.set_parent(parent.id().to_owned());
+        task.start();
+        self.store.save(&task)?;
+        let mut state = self.state.lock().unwrap();
+        // 窗口打开后会换成当前主题的配色
+        let palette = state
+            .terminals
+            .values()
+            .find(|entry| entry.task_id == parent.id())
+            .or_else(|| state.terminals.values().next())
+            .map(|entry| entry.terminal.palette())
+            .unwrap_or_else(|| TerminalPalette::new(0x18181b, 0xffffff, [0x808080; 16]));
+        let terminal = match agent::launch(&task, &self.root, self.events.clone(), palette) {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                task.transition(Status::Failed);
+                let _ = self.store.save(&task);
+                return Err(error);
+            }
+        };
+        let id = self.insert(&mut state, task.id(), Kind::Agent, task.run(), terminal);
+        if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade) {
+            owner.send(&Incoming::Spawned {
+                task: Box::new(task.clone()),
+                terminal: info(id, &state.terminals[&id]),
+            });
+        }
+        Ok(Progress {
+            task_id: task.id().to_owned(),
+            title: task.title().to_owned(),
+            phase: Phase::Starting,
+            reply: None,
+        })
+    }
+
+    /// 后台服务里还有它的终端就用终端的进度，否则按数据库里的状态
+    fn progress(&self, state: &mut State, id: &str, reply: bool) -> Result<Progress> {
+        let task = self
+            .store
+            .task(id)?
+            .with_context(|| format!("找不到会话 {id}"))?;
+        let phase = latest_agent(state, id).map_or(
+            match task.status() {
+                Status::Running => Phase::Running,
+                Status::Waiting => Phase::Waiting,
+                Status::Completed => Phase::Completed,
+                Status::Failed => Phase::Failed,
+                Status::Ready | Status::Interrupted => Phase::Exited,
+            },
+            |entry| entry.phase,
+        );
+        Ok(Progress {
+            task_id: id.to_owned(),
+            title: task.title().to_owned(),
+            phase,
+            reply: if reply {
+                search::last_reply(&self.root, &task).ok().flatten()
+            } else {
+                None
+            },
         })
     }
 
@@ -412,27 +553,25 @@ impl Daemon {
 
     fn insert(
         self: &Arc<Self>,
+        state: &mut MutexGuard<State>,
         task_id: &str,
         kind: Kind,
         run: u64,
         terminal: Arc<Terminal>,
     ) -> u64 {
-        let id = {
-            let mut state = self.state.lock().unwrap();
-            state.next += 1;
-            let id = state.next;
-            state.terminals.insert(
-                id,
-                Entry {
-                    task_id: task_id.to_owned(),
-                    kind,
-                    run,
-                    terminal: terminal.clone(),
-                    watchers: Vec::new(),
-                },
-            );
-            id
-        };
+        state.next += 1;
+        let id = state.next;
+        state.terminals.insert(
+            id,
+            Entry {
+                task_id: task_id.to_owned(),
+                kind,
+                run,
+                terminal: terminal.clone(),
+                watchers: Vec::new(),
+                phase: Phase::Starting,
+            },
+        );
         let daemon = Arc::downgrade(self);
         // 每次移除终端之前都会先结束进程，所以这个线程总能等到 closed 然后退出
         thread::spawn(move || {
@@ -473,4 +612,63 @@ impl Daemon {
         });
         id
     }
+}
+
+fn info(id: u64, entry: &Entry) -> TerminalInfo {
+    TerminalInfo {
+        id,
+        task_id: entry.task_id.clone(),
+        kind: entry.kind,
+        run: entry.run,
+        closed: entry.terminal.closed(),
+        palette: entry.terminal.palette(),
+    }
+}
+
+/// 同一个会话可能先后启动过几次，最新的那个终端才代表现在
+fn latest_agent<'a>(state: &'a mut State, task_id: &str) -> Option<&'a mut Entry> {
+    state
+        .terminals
+        .values_mut()
+        .rev()
+        .find(|entry| entry.kind == Kind::Agent && entry.task_id == task_id)
+}
+
+/// 子任务沿用父会话的 Agent、可执行文件和配置目录
+fn child_task(parent: &Task, prompt: &str, title: Option<&str>, in_place: bool) -> Result<Task> {
+    let title = conversation_title(title.unwrap_or_default(), prompt);
+    let mut task = if in_place {
+        let mut task = directory_conversation(
+            parent.worktree(),
+            parent.agent(),
+            parent.executable().to_path_buf(),
+        )?;
+        task.rename(&title);
+        task.prompt = prompt.to_owned();
+        task
+    } else {
+        let repository = parent
+            .repository()
+            .context("发起派发的会话不在 Git 仓库里，只能在它的目录里派发（in_place）")?;
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(parent.worktree())
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        ensure!(output.status.success(), "读不到发起派发的会话当前的提交");
+        let base = String::from_utf8(output.stdout)?.trim().to_owned();
+        let mut task = Task::new(
+            title,
+            prompt.to_owned(),
+            repository.to_path_buf(),
+            parent.agent(),
+            parent.executable().to_path_buf(),
+        );
+        let path = worktree::create(repository, &base, task.branch(), &worktree::default_root())?;
+        task.set_worktree(path);
+        history::resolve_locations(std::slice::from_mut(&mut task));
+        task
+    };
+    task.agent_home = parent.agent_home.clone();
+    Ok(task)
 }

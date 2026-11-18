@@ -67,6 +67,15 @@ impl Store {
         self.read_tasks(None)
     }
 
+    pub fn children(&self, parent: &str) -> Result<Vec<Task>> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(
+            "SELECT body FROM tasks WHERE json_extract(body,'$.parent')=?1 ORDER BY rowid",
+        )?;
+        let rows = statement.query_map([parent], |row| row.get::<_, String>(0))?;
+        rows.map(|body| Ok(serde_json::from_str(&body?)?)).collect()
+    }
+
     pub fn task(&self, id: &str) -> Result<Option<Task>> {
         let body: Option<String> = self
             .connection

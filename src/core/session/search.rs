@@ -117,10 +117,16 @@ pub fn preview_task(root: &Path, task: &Task) -> Result<Option<String>> {
     Ok(conversation(root, task, false)?.and_then(|body| body.preview))
 }
 
+/// 最近一条助手回复的全文；preview_task 只给截断后的摘要
+pub fn last_reply(root: &Path, task: &Task) -> Result<Option<String>> {
+    Ok(conversation(root, task, false)?.and_then(|body| body.reply))
+}
+
 #[derive(Default)]
 struct Conversation {
     text: String,
     preview: Option<String>,
+    reply: Option<String>,
 }
 
 fn home(variable: &str, default: &str) -> PathBuf {
@@ -309,6 +315,7 @@ fn conversation(root: &Path, task: &Task, include_text: bool) -> Result<Option<C
             }
             if body.preview.is_some() {
                 result.preview = body.preview;
+                result.reply = body.reply;
             }
             found = true;
         }
@@ -403,6 +410,7 @@ fn read_transcript(
         };
         if assistant && !preview.is_empty() {
             result.preview = Some(preview);
+            result.reply = Some(text.trim().to_owned());
         }
         if include_text {
             result.text.push_str(&text);

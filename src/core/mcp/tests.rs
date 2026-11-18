@@ -382,3 +382,44 @@ fn the_prompt_hint_only_nudges_an_undecided_conversation_with_a_tracker() {
     );
     assert_eq!(requirement_hint(&Requirement::Declined, true, slack), None);
 }
+
+#[test]
+fn orchestration_tools_reach_the_daemon_of_this_data_directory() {
+    let h = harness();
+    let replies = exchange(
+        &h.server,
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})],
+    );
+    let names: Vec<&str> = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for tool in [
+        "fay_spawn",
+        "fay_send",
+        "fay_wait",
+        "fay_read",
+        "fay_children",
+    ] {
+        assert!(names.contains(&tool), "{tool}");
+    }
+    let (text, failed) = call(&h.server, "fay_children", json!({}));
+    assert!(failed && text.contains("连不上 Fay 的后台服务"), "{text}");
+
+    let root = h.server.store.root().to_path_buf();
+    std::thread::spawn(move || crate::daemon::serve(&root));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let text = loop {
+        let (text, failed) = call(&h.server, "fay_children", json!({}));
+        if !failed {
+            break text;
+        }
+        assert!(std::time::Instant::now() < deadline, "{text}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(text, "[]");
+    let (text, failed) = call(&h.server, "fay_read", json!({"task_id": "missing"}));
+    assert!(failed && text.contains("找不到会话 missing"), "{text}");
+}

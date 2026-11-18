@@ -345,6 +345,12 @@ impl Workspace {
         } else {
             path.clone()
         };
+        let parent = task.parent().and_then(|id| {
+            self.tasks
+                .iter()
+                .find(|view| view.task.id() == id)
+                .map(|view| (id.to_owned(), view.task.title().to_owned()))
+        });
         h_flex()
             .min_w_0()
             .gap_3()
@@ -355,6 +361,18 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(task.title().to_owned()),
             )
+            .when_some(parent, |el, (id, title)| {
+                el.child(
+                    Button::new("conversation-parent")
+                        .ghost()
+                        .xsmall()
+                        .label(format!("派发自 {title}"))
+                        .tooltip("打开派发这个会话的父会话")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_conversation(id.clone(), window, cx)
+                        })),
+                )
+            })
             .child(
                 h_flex()
                     .id("conversation-working-directory")

@@ -238,6 +238,31 @@ impl Workspace {
         view
     }
 
+    /// 别的会话用 fay_spawn 派发出来的会话：放进列表并接上终端，不抢当前选中的会话
+    pub(crate) fn receive_spawned(
+        &mut self,
+        task: AgentTask,
+        terminal: TerminalInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(client) = self.daemon.clone() else {
+            return;
+        };
+        if self.tasks.iter().any(|view| view.task.id() == task.id()) {
+            return;
+        }
+        self.add_view(task, window, cx);
+        let ix = self.tasks.len() - 1;
+        match client.attach(&terminal) {
+            Ok(remote) => {
+                self.attach_agent(ix, remote, terminal.run, window, cx);
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     /// 窗口重新打开时接回后台服务里的终端；窗口异常退出留下的 shell 没有人会再用，直接结束
     pub(crate) fn reattach(
         &mut self,
@@ -443,8 +468,11 @@ impl Workspace {
             return;
         };
         let _ = client.release();
-        while let Ok(envelope) = self.received.try_recv() {
-            if let Some(ix) = self.event_target(&envelope) {
+        // 派发出来的新会话已经由后台服务写进数据库，这里只补写状态
+        while let Ok(notice) = self.received.try_recv() {
+            if let Notice::Agent(envelope) = notice
+                && let Some(ix) = self.event_target(&envelope)
+            {
                 agent::apply(&mut self.tasks[ix].task, envelope.event);
                 let _ = self.store.save(&self.tasks[ix].task);
             }

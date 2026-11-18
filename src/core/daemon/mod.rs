@@ -1,4 +1,5 @@
 //! 后台服务：持有所有终端进程，窗口退出后任务继续运行；窗口通过数据目录里的 Unix socket 连接它
+pub mod cli;
 mod client;
 mod server;
 
@@ -6,7 +7,7 @@ pub use client::{Client, RemoteTerminal};
 pub use server::serve;
 
 use crate::{
-    agent::Envelope,
+    agent::{Envelope, Event},
     session::task::Task,
     terminal::{ScreenLine, ScreenSpan, TerminalPalette},
 };
@@ -42,6 +43,60 @@ pub struct TerminalInfo {
     pub run: u64,
     pub closed: bool,
     pub palette: TerminalPalette,
+}
+
+/// 后台服务转给接管事件的窗口的消息
+#[derive(Debug)]
+pub enum Notice {
+    Agent(Envelope),
+    /// fay_spawn 建出来的新会话；任务已经写进数据库，终端已经在跑
+    Spawned {
+        task: Box<Task>,
+        terminal: TerminalInfo,
+    },
+}
+
+/// Agent 走到了哪一步；等待子任务时，等的是后四种之一
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Starting,
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Exited,
+}
+
+impl Phase {
+    pub fn settled(self) -> bool {
+        matches!(
+            self,
+            Self::Waiting | Self::Completed | Self::Failed | Self::Exited
+        )
+    }
+
+    /// 和 agent::apply 推进会话状态的规则一致：已经完成的一轮不会因为终端响铃退回等待
+    fn after(self, event: &Event) -> Self {
+        match event {
+            Event::Running => Self::Running,
+            Event::Waiting if self != Self::Completed => Self::Waiting,
+            Event::Completed => Self::Completed,
+            Event::Failed(_) => Self::Failed,
+            Event::Exited(_) => Self::Exited,
+            _ => self,
+        }
+    }
+}
+
+/// 派发出去的会话现在的情况，给发起派发的 Agent 看
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Progress {
+    pub task_id: String,
+    pub title: String,
+    pub phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -254,6 +309,28 @@ enum Request {
         terminal: u64,
     },
     Exit,
+    /// in_place 为 false 时从父会话当前的提交新建 worktree
+    Spawn {
+        parent: String,
+        prompt: String,
+        title: Option<String>,
+        in_place: bool,
+    },
+    Send {
+        task: String,
+        text: String,
+    },
+    /// 任意一个会话停下来（等授权、完成、失败、退出）或者超时就返回全部会话的情况
+    Wait {
+        tasks: Vec<String>,
+        timeout_ms: u64,
+    },
+    Read {
+        task: String,
+    },
+    Children {
+        parent: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -271,6 +348,10 @@ enum Incoming {
     Changed(u64),
     Closed(u64),
     Agent(Envelope),
+    Spawned {
+        task: Box<Task>,
+        terminal: TerminalInfo,
+    },
 }
 
 #[cfg(test)]
