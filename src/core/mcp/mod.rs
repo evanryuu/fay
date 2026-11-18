@@ -3,6 +3,7 @@
 pub mod slack;
 
 use crate::{
+    daemon::Client,
     storage::store::{Requirement, Store},
     tracker::{
         TrackerKind, WriteMode,
@@ -31,7 +32,8 @@ const INSTRUCTIONS: &str = "你运行在 fay 的一个会话里。fay 的工具�
 - 会话关联了需求单时，每做完一件需要让同事知道的事（例如发布到 canary 或生产、MR 已合入、bug 已修复、方案有变化），起草一句进度评论，写清改了什么、现在到了哪一步，例如「优化了基金详情页样式，已发布到 canary」。把草稿给用户看，问一句要不要评论到需求单，用户同意后再调用 fay_comment_work_item（不传 url 就会发到这个会话的需求单）。只是本地改了代码、还没有发布或合入的，不要问。
 - 建单、关联、写评论都是团队可见的写操作，没有用户明确同意不要调用。
 - 需求模板第一次使用时要用户提供模板单链接（template_url），之后 fay 会记住。
-- fay_create_requirement 被中断、超时或报「结果不确定」时，先用 fay_conversation 看单是不是已经建好，不要直接重试，否则会建出两张单。";
+- fay_create_requirement 被中断、超时或报「结果不确定」时，先用 fay_conversation 看单是不是已经建好，不要直接重试，否则会建出两张单。
+- 用户要把一件事拆给几个 Agent 并行做时，用 fay_spawn 派发子任务（默认各自一个 worktree，从当前提交开始，没提交的改动带不过去），用 fay_wait 等它们停下来，用 fay_read 看结果，用 fay_send 回答它们的问题。子任务停在等授权时，把它的问题转告用户，不要替用户批准。";
 
 /// Newest first; an unknown client version gets the newest.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -197,6 +199,31 @@ impl Server {
                     None => "评论已发出。".into(),
                 })
             }
+            "fay_spawn" => self.daemon_reply(|client| {
+                client.spawn(
+                    &self.task_id,
+                    &arg("prompt")?,
+                    arguments["title"].as_str(),
+                    arguments["in_place"].as_bool().unwrap_or(false),
+                )
+            }),
+            "fay_send" => self.daemon_reply(|client| {
+                let task = arg("task_id")?;
+                client.send(&task, &arg("text")?)?;
+                Ok(json!({ "sent": task }))
+            }),
+            "fay_wait" => self.daemon_reply(|client| {
+                let tasks: Vec<String> = arguments["task_ids"]
+                    .as_array()
+                    .context("缺少参数 task_ids")?
+                    .iter()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .collect();
+                let seconds = arguments["timeout_seconds"].as_u64().unwrap_or(300);
+                client.wait(&tasks, std::time::Duration::from_secs(seconds))
+            }),
+            "fay_read" => self.daemon_reply(|client| client.read(&arg("task_id")?)),
+            "fay_children" => self.daemon_reply(|client| client.children(&self.task_id)),
             _ => bail!("没有这个工具：{name}"),
         }
     }
@@ -437,6 +464,17 @@ fn write_line(writer: &mut impl Write, value: &Value) -> Result<()> {
     Ok(())
 }
 
+impl Server {
+    fn daemon_reply<T: serde::Serialize>(
+        &self,
+        request: impl FnOnce(&Client) -> Result<T>,
+    ) -> Result<String> {
+        let (events, _) = async_channel::unbounded();
+        let client = Client::connect(self.store.root(), events).context("连不上 Fay 的后台服务")?;
+        Ok(serde_json::to_string_pretty(&request(&client)?)?)
+    }
+}
+
 fn error_reply(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
@@ -496,6 +534,53 @@ fn tool_definitions() -> Value {
             "name": "fay_decline_requirement",
             "description": "用户说这个会话不需要需求单时调用。fay 会记下来，之后的 fay_conversation 会提示不要再问。",
             "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": "fay_spawn",
+            "description": "派发一个子任务给新的 Agent 会话，返回它的 task_id。默认从当前提交新建一个 worktree，并行改代码互不干扰；只读的调研可以传 in_place 在当前目录里做。子任务会出现在 Fay 的会话列表里。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": text("交给子任务的完整指令，写清目标和验收标准"),
+                    "title": text("会话名称；不传就取指令第一行"),
+                    "in_place": { "type": "boolean", "description": "true 时在当前目录里做，不建 worktree" },
+                },
+                "required": ["prompt"],
+            },
+        },
+        {
+            "name": "fay_send",
+            "description": "给运行中的子任务发一条指令，例如回答它的问题或让它继续。",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "task_id": text("子任务的 task_id"), "text": text("要发的内容") },
+                "required": ["task_id", "text"],
+            },
+        },
+        {
+            "name": "fay_wait",
+            "description": "等到这些子任务中任意一个停下来（waiting 等授权、completed、failed、exited）或者超时，返回它们各自的 phase。超时后还没停就再调用一次。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_ids": { "type": "array", "items": { "type": "string" }, "description": "要等的子任务" },
+                    "timeout_seconds": { "type": "integer", "description": "最多等多少秒，默认 300" },
+                },
+                "required": ["task_ids"],
+            },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "fay_read",
+            "description": "看一个子任务的 phase 和最近一条完整回复。",
+            "inputSchema": { "type": "object", "properties": { "task_id": text("子任务的 task_id") }, "required": ["task_id"] },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "fay_children",
+            "description": "列出当前会话派发过的子任务和它们的 phase。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true },
         },
         {
             "name": "fay_comment_work_item",

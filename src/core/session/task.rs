@@ -142,6 +142,9 @@ pub struct Task {
     /// 最近一次在 CLI 里用 /rename 起的名字；只在它变化时才覆盖标题，否则会盖掉之后在 Fay 里改的名
     #[serde(default)]
     pub(crate) native_title: Option<String>,
+    /// 派发这个会话的父会话；只有通过 fay_spawn 或 fay spawn 建出来的会话才有
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 impl Task {
@@ -181,6 +184,7 @@ impl Task {
             placeholder_title: false,
             renamed: false,
             native_title: None,
+            parent: None,
         }
     }
     pub fn in_directory(
@@ -195,6 +199,12 @@ impl Task {
         task.branch = branch;
         task.existing_directory = true;
         task
+    }
+    pub fn parent(&self) -> Option<&str> {
+        self.parent.as_deref()
+    }
+    pub fn set_parent(&mut self, parent: String) {
+        self.parent = Some(parent);
     }
     pub fn use_history_title(&mut self) {
         self.placeholder_title = true;

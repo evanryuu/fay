@@ -146,6 +146,9 @@ pub fn launch(
     let mut command = CommandBuilder::new(task.executable());
     command.cwd(task.worktree());
     command.env("FAY_EVENT_FILE", &event_file);
+    // fay spawn / send / wait 这些命令靠这两个变量找到后台服务和父会话
+    command.env("FAY_DATA", data_root);
+    command.env("FAY_TASK_ID", task.id());
     // GUI launches have a smaller PATH than login shells. Include the selected CLI's directory.
     let mut paths = vec![
         task.executable()
