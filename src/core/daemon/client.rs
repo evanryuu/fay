@@ -8,7 +8,7 @@ use crate::{
     terminal::{ScreenLine, TerminalPalette},
 };
 use alacritty_terminal::selection::SelectionType;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
@@ -112,12 +112,12 @@ impl Client {
         Ok(Self { inner })
     }
 
-    /// 连不上就用同一个可执行文件拉起后台服务；返回的提示说明后台服务来自旧版本
+    /// 连不上就用同一个可执行文件拉起后台服务；返回 Some 时连上的是旧版本的后台服务，值是里面还在运行的 Agent 数
     pub fn connect_or_spawn(
         root: &Path,
         exe: &Path,
         events: async_channel::Sender<Notice>,
-    ) -> Result<(Self, Option<String>)> {
+    ) -> Result<(Self, Option<usize>)> {
         let build = build_id(exe);
         let mut restarted = false;
         loop {
@@ -141,19 +141,27 @@ impl Client {
                 .filter(|info| info.kind == Kind::Agent && !info.closed)
                 .count();
             if running > 0 || restarted {
-                return Ok((
-                    client,
-                    Some(format!(
-                        "后台服务来自旧版本 Fay，还有 {running} 个 Agent 在运行；它们都结束后重新打开 Fay 即可更新。"
-                    )),
-                ));
+                return Ok((client, Some(running)));
             }
-            let _ = client.inner.call::<Value>(Request::Exit);
-            drop(client);
-            wait_for(|| UnixStream::connect(socket_path(root)).err())
-                .context("旧的后台服务没有退出")?;
+            client.retire(root)?;
             restarted = true;
         }
+    }
+
+    /// 让后台服务退出并等它的 socket 消失；里面还有 Agent 在运行时它会拒绝，要先逐个结束终端
+    pub fn retire(self, root: &Path) -> Result<()> {
+        // 后台服务直接退出进程、不回复，这次调用总是以连接断开收场，以 socket 是否消失为准
+        let reply = self.inner.call::<Value>(Request::Exit);
+        drop(self);
+        if wait_for(|| UnixStream::connect(socket_path(root)).err()).is_none() {
+            bail!(
+                "旧的后台服务没有退出：{}",
+                reply
+                    .err()
+                    .map_or_else(|| "没有说明原因".into(), |e| format!("{e:#}"))
+            );
+        }
+        Ok(())
     }
 
     pub fn terminals(&self) -> Result<Vec<TerminalInfo>> {
