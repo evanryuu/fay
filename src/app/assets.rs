@@ -9,7 +9,8 @@ gpui_kit::assets::icon_assets!(
         SunMoon,
         Archive,
         Pencil,
-        ListTodo
+        ListTodo,
+        Mic
     ]
 );
 
@@ -62,6 +63,7 @@ mod tests {
             IconName::ChevronRight,
             IconName::ChevronDown,
             IconName::ListTodo,
+            IconName::Mic,
             IconName::RefreshCw,
         ] {
             assert!(!FayAssets.load(&icon.path()).unwrap().unwrap().is_empty());

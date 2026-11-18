@@ -17,6 +17,7 @@ A native macOS Rust workspace that embeds the original Claude Code, Codex and pi
 - Optional file tree, syntax-highlighted text editor, and independent worktree shell; both terminal panes have comfortable content padding.
 - Visible terminals build screen snapshots off the UI thread and coalesce output changes. Hidden terminals retain their processes without polling or rebuilding screen rows.
 - SQLite task metadata; native CLI session resume after application restart.
+- Push-to-talk voice input: hold ⌘⇧Space (or the title-bar microphone) and speak Chinese; the text is recognized on this Mac and typed into the terminal or field that had focus, without pressing Enter.
 
 ## Build
 
@@ -61,6 +62,12 @@ Agent and worktree shell terminals run in a background service (`fay --daemon`, 
 ## Spawning child agents
 
 An agent running in Fay can split work across other agents. Claude Code gets the `fay_spawn`, `fay_send`, `fay_wait`, `fay_read` and `fay_children` MCP tools; every agent, including Codex and pi, can run `fay spawn [--here] [--title T] <prompt>`, `fay send <id> <text>`, `fay wait [--timeout seconds] <id>...`, `fay read <id>` and `fay ls` from its shell, which print JSON. A child starts in a new worktree from the parent's current commit (uncommitted changes are not copied), or in the parent's directory with `--here` / `in_place`, using the parent's agent and configuration directory. Children appear in the conversation list with a link back to their parent. `wait` returns as soon as any listed child stops — waiting for permission, completed, failed or exited — or when the timeout passes; Fay never answers a child's permission request itself.
+
+## Voice input
+
+Hold ⌘⇧Space for longer than 0.3 seconds and speak; releasing the keys ends recording. A shorter press toggles listening until the next press. The title-bar microphone behaves the same with the mouse, and Escape cancels. A bar at the bottom of the window shows the partial transcript. The final text is typed into the terminal or text field that had focus when listening started; Enter is never pressed for you.
+
+Recognition uses macOS speech recognition for Simplified Chinese and is required to run on this Mac, so audio is never sent to Apple; when on-device recognition is unavailable, Fay shows an error instead of falling back to a server. Microphone and speech recognition permissions are requested on first use only, and only from the packaged `fay.app`, whose `Info.plist` carries the required usage descriptions; `cargo run` reports that voice input needs the packaged app. Ad-hoc signed rebuilds can make macOS ask for these permissions again.
 
 ## Notifications and search
 

@@ -1,6 +1,51 @@
 use super::*;
 
 impl Workspace {
+    /// 按住说话，松开结束；按钮本身不取焦点，文字才能填回原来的输入位置
+    fn voice_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let listening = self.voice.is_some();
+        div()
+            .id("voice-input")
+            .flex()
+            .size_7()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .when(listening, |el| el.bg(cx.theme().muted))
+            .hover(|el| el.bg(cx.theme().muted))
+            .child(
+                Icon::new(gpui_kit::assets::IconName::Mic)
+                    .size_4()
+                    .text_color(if listening {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().muted_foreground
+                    }),
+            )
+            .tooltip(|window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new("按住说话 · ⌘⇧Space").build(window, cx)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.voice_pressed(super::voice::Trigger::Mouse, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.voice_released(super::voice::Trigger::Mouse, window, cx)
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.voice_released(super::voice::Trigger::Mouse, window, cx)
+                }),
+            )
+    }
+
     pub(crate) fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> TitleBar {
         let visible: Vec<_> = self
             .tabs
@@ -81,13 +126,17 @@ impl Workspace {
                     )
             }))
             .suffix(
-                Button::new("new-tab")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Plus)
-                    .accessibility_label("新会话标签")
-                    .tooltip("在当前项目新建会话 · ⌘N")
-                    .on_click(cx.listener(|this, _, window, cx| this.new_conversation(window, cx))),
+                h_flex().gap_1().child(self.voice_button(cx)).child(
+                    Button::new("new-tab")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Plus)
+                        .accessibility_label("新会话标签")
+                        .tooltip("在当前项目新建会话 · ⌘N")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
+                        ),
+                ),
             );
         TitleBar::new()
             .w_full()

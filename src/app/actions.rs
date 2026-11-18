@@ -7,6 +7,7 @@ actions!(
         SaveFile,
         Quit,
         QuitStoppingTasks,
+        VoiceInput,
         SearchConversations,
         SearchFiles,
         CloseSearch,

@@ -12,6 +12,8 @@
     <key>CFBundleVersion</key><string>3</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>按住说话时录音，转成文字填进 Fay 的输入框。录音只在这台电脑上识别。</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>把你说的话在这台电脑上识别成文字，填进 Fay 的输入框。</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>

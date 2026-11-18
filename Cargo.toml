@@ -9,7 +9,7 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui-kit", "dep:smol", "dep:chrono", "dep:rust-embed", "dep:objc2", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2"]
+desktop = ["dep:gpui-kit", "dep:smol", "dep:chrono", "dep:rust-embed", "dep:objc2", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:objc2-speech", "dep:objc2-avf-audio"]
 
 [lib]
 name = "fay"
@@ -41,6 +41,8 @@ objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL"], optional = true }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound"], optional = true }
 block2 = { version = "0.6", optional = true }
+objc2-speech = { version = "0.3", default-features = false, features = ["std", "block2", "SFSpeechRecognizer", "SFSpeechRecognitionRequest", "SFSpeechRecognitionTask", "SFSpeechRecognitionResult", "SFTranscription", "objc2-avf-audio"], optional = true }
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "block2", "AVAudioEngine", "AVAudioNode", "AVAudioIONode", "AVAudioBuffer", "AVAudioFormat", "AVAudioTime", "AVAudioTypes", "AVAudioApplication"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
