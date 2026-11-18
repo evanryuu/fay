@@ -99,10 +99,7 @@ pub fn serve(root: &Path) -> Result<()> {
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
         "这个数据目录已经有一个后台服务在运行"
     );
-    let path = socket_path(root);
-    let _ = fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).context("无法创建后台服务的 socket")?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    // 先把会失败的准备做完再接受连接，否则客户端会连上一个马上退出的后台服务
     let (events, received) = async_channel::unbounded();
     let daemon = Arc::new(Daemon {
         root: root.to_path_buf(),
@@ -112,6 +109,10 @@ pub fn serve(root: &Path) -> Result<()> {
         state: Mutex::default(),
         changed: Condvar::new(),
     });
+    let path = socket_path(root);
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).context("无法创建后台服务的 socket")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let dispatcher = daemon.clone();
     thread::spawn(move || {
         while let Ok(envelope) = received.recv_blocking() {
@@ -242,8 +243,21 @@ impl Daemon {
             Request::Launch { task, palette } => {
                 self.stop(task.id(), Kind::Agent);
                 let terminal = agent::launch(&task, &self.root, self.events.clone(), palette)?;
+                // 只有第一轮会带着指令启动，之后恢复的会话一直停在输入框上
+                let phase = if task.run() == 1 && !task.prompt().trim().is_empty() {
+                    Phase::Starting
+                } else {
+                    Phase::Idle
+                };
                 let mut state = self.state.lock().unwrap();
-                json!(self.insert(&mut state, task.id(), Kind::Agent, task.run(), terminal))
+                json!(self.insert(
+                    &mut state,
+                    task.id(),
+                    Kind::Agent,
+                    task.run(),
+                    terminal,
+                    phase
+                ))
             }
             Request::Shell {
                 task_id,
@@ -253,7 +267,7 @@ impl Daemon {
                 self.stop(&task_id, Kind::Shell);
                 let terminal = Arc::new(Terminal::open(&cwd, palette)?);
                 let mut state = self.state.lock().unwrap();
-                json!(self.insert(&mut state, &task_id, Kind::Shell, 0, terminal))
+                json!(self.insert(&mut state, &task_id, Kind::Shell, 0, terminal, Phase::Idle))
             }
             Request::Own => {
                 let mut state = self.state.lock().unwrap();
@@ -383,6 +397,8 @@ impl Daemon {
             Request::Text { terminal } => json!(self.terminal(terminal)?.screen()),
             Request::Shutdown { terminal } => {
                 let entry = self.state.lock().unwrap().terminals.remove(&terminal);
+                // 正在等这个会话的请求要醒过来，改按「已经退出」回答
+                self.changed.notify_all();
                 let Some(entry) = entry else {
                     return Ok(Value::Null);
                 };
@@ -414,11 +430,17 @@ impl Daemon {
                 in_place,
             } => json!(self.spawn(&parent, &prompt, title.as_deref(), in_place)?),
             Request::Send { task, text } => {
+                ensure!(!text.trim().is_empty(), "要发给子任务的内容是空的");
                 let terminal = {
                     let mut state = self.state.lock().unwrap();
                     let entry = latest_agent(&mut state, &task)
                         .filter(|entry| !entry.terminal.closed())
                         .context("这个会话没有在运行，先在 Fay 里打开它")?;
+                    // 授权菜单会把紧跟的回车当成「同意」，所以等授权时只能由用户在 Fay 里处理
+                    ensure!(
+                        entry.phase != Phase::Waiting,
+                        "这个子任务正在等授权或等选择，fay_send 不能替用户回答；请让用户在 Fay 里打开它处理"
+                    );
                     // 新的一轮已经开始，之后的等待不能拿到上一轮的「完成」
                     entry.phase = Phase::Running;
                     entry.terminal.clone()
@@ -428,12 +450,13 @@ impl Daemon {
                 Value::Null
             }
             Request::Wait { tasks, timeout_ms } => {
+                ensure!(!tasks.is_empty(), "没有指定要等的子任务");
                 let deadline = Instant::now() + Duration::from_millis(timeout_ms);
                 let mut state = self.state.lock().unwrap();
                 loop {
                     let progress = tasks
                         .iter()
-                        .map(|id| self.progress(&mut state, id, false))
+                        .map(|id| self.progress(&mut state, id).map(|(progress, _)| progress))
                         .collect::<Result<Vec<_>>>()?;
                     let now = Instant::now();
                     if progress.iter().any(|item| item.phase.settled()) || now >= deadline {
@@ -443,8 +466,10 @@ impl Daemon {
                 }
             }
             Request::Read { task } => {
-                let mut state = self.state.lock().unwrap();
-                json!(self.progress(&mut state, &task, true)?)
+                let (mut progress, task) = self.progress(&mut self.state.lock().unwrap(), &task)?;
+                // 会话记录可能有几十 MB，读它的时候不能挡住其他终端
+                progress.reply = search::last_reply(&self.root, &task).ok().flatten();
+                json!(progress)
             }
             Request::Children { parent } => {
                 let children = self.store.children(&parent)?;
@@ -452,7 +477,9 @@ impl Daemon {
                 json!(
                     children
                         .iter()
-                        .map(|task| self.progress(&mut state, task.id(), false))
+                        .map(|task| self
+                            .progress(&mut state, task.id())
+                            .map(|(progress, _)| progress))
                         .collect::<Result<Vec<_>>>()?
                 )
             }
@@ -489,7 +516,14 @@ impl Daemon {
                 return Err(error);
             }
         };
-        let id = self.insert(&mut state, task.id(), Kind::Agent, task.run(), terminal);
+        let id = self.insert(
+            &mut state,
+            task.id(),
+            Kind::Agent,
+            task.run(),
+            terminal,
+            Phase::Starting,
+        );
         if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade) {
             owner.send(&Incoming::Spawned {
                 task: Box::new(task.clone()),
@@ -504,32 +538,27 @@ impl Daemon {
         })
     }
 
-    /// 后台服务里还有它的终端就用终端的进度，否则按数据库里的状态
-    fn progress(&self, state: &mut State, id: &str, reply: bool) -> Result<Progress> {
+    /// 后台服务里还有它的终端就用终端的进度；没有就说明进程已经不在了，数据库里的「运行中」只是还没来得及改
+    fn progress(&self, state: &mut State, id: &str) -> Result<(Progress, Task)> {
         let task = self
             .store
             .task(id)?
             .with_context(|| format!("找不到会话 {id}"))?;
         let phase = latest_agent(state, id).map_or(
             match task.status() {
-                Status::Running => Phase::Running,
-                Status::Waiting => Phase::Waiting,
                 Status::Completed => Phase::Completed,
                 Status::Failed => Phase::Failed,
-                Status::Ready | Status::Interrupted => Phase::Exited,
+                _ => Phase::Exited,
             },
             |entry| entry.phase,
         );
-        Ok(Progress {
+        let progress = Progress {
             task_id: id.to_owned(),
             title: task.title().to_owned(),
             phase,
-            reply: if reply {
-                search::last_reply(&self.root, &task).ok().flatten()
-            } else {
-                None
-            },
-        })
+            reply: None,
+        };
+        Ok((progress, task))
     }
 
     /// 同一个会话再次启动时，先停掉旧的终端，避免两个进程写同一个会话
@@ -546,6 +575,7 @@ impl Daemon {
                 .filter_map(|id| state.terminals.remove(&id))
                 .collect()
         };
+        self.changed.notify_all();
         for entry in removed {
             entry.terminal.shutdown();
         }
@@ -558,6 +588,7 @@ impl Daemon {
         kind: Kind,
         run: u64,
         terminal: Arc<Terminal>,
+        phase: Phase,
     ) -> u64 {
         state.next += 1;
         let id = state.next;
@@ -569,7 +600,7 @@ impl Daemon {
                 run,
                 terminal: terminal.clone(),
                 watchers: Vec::new(),
-                phase: Phase::Starting,
+                phase,
             },
         );
         let daemon = Arc::downgrade(self);
@@ -649,7 +680,7 @@ fn child_task(parent: &Task, prompt: &str, title: Option<&str>, in_place: bool) 
     } else {
         let repository = parent
             .repository()
-            .context("发起派发的会话不在 Git 仓库里，只能在它的目录里派发（in_place）")?;
+            .context("发起派发的会话不在 Git 仓库里，不能派发子任务")?;
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(parent.worktree())

@@ -249,11 +249,19 @@ impl Workspace {
         let Ok(client) = self.daemon.clone() else {
             return;
         };
-        if self.tasks.iter().any(|view| view.task.id() == task.id()) {
-            return;
-        }
-        self.add_view(task, window, cx);
-        let ix = self.tasks.len() - 1;
+        // 窗口启动时可能已经从数据库读到了这一行，那就只补上终端
+        let ix = match self
+            .tasks
+            .iter()
+            .position(|view| view.task.id() == task.id())
+        {
+            Some(ix) if self.tasks[ix].agent_terminal.is_some() => return,
+            Some(ix) => ix,
+            None => {
+                self.add_view(task, window, cx);
+                self.tasks.len() - 1
+            }
+        };
         match client.attach(&terminal) {
             Ok(remote) => {
                 self.attach_agent(ix, remote, terminal.run, window, cx);
@@ -470,11 +478,22 @@ impl Workspace {
         let _ = client.release();
         // 派发出来的新会话已经由后台服务写进数据库，这里只补写状态
         while let Ok(notice) = self.received.try_recv() {
-            if let Notice::Agent(envelope) = notice
-                && let Some(ix) = self.event_target(&envelope)
-            {
+            let Notice::Agent(envelope) = notice else {
+                continue;
+            };
+            if let Some(ix) = self.event_target(&envelope) {
                 agent::apply(&mut self.tasks[ix].task, envelope.event);
                 let _ = self.store.save(&self.tasks[ix].task);
+            } else if !self
+                .tasks
+                .iter()
+                .any(|view| view.task.id() == envelope.task_id)
+                && let Ok(Some(mut task)) = self.store.task(&envelope.task_id)
+                && task.accepts_events(envelope.run)
+            {
+                // 还没来得及显示的子任务：窗口接管期间后台服务不写库，这里补上
+                agent::apply(&mut task, envelope.event);
+                let _ = self.store.save(&task);
             }
         }
     }

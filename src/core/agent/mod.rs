@@ -149,8 +149,13 @@ pub fn launch(
     // fay spawn / send / wait 这些命令靠这两个变量找到后台服务和父会话
     command.env("FAY_DATA", data_root);
     command.env("FAY_TASK_ID", task.id());
-    // GUI launches have a smaller PATH than login shells. Include the selected CLI's directory.
+    // GUI launches have a smaller PATH than login shells. Include the selected CLI's directory,
+    // and Fay's own so agents can run `fay spawn` and the other orchestration commands.
     let mut paths = vec![
+        helper
+            .parent()
+            .unwrap_or(Path::new("/usr/bin"))
+            .to_path_buf(),
         task.executable()
             .parent()
             .unwrap_or(Path::new("/usr/bin"))
