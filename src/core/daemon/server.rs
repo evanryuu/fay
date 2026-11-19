@@ -9,7 +9,7 @@ use crate::{
         history,
         naming::{conversation_title, directory_conversation},
         search,
-        task::{Status, Task},
+        task::{AgentKind, Status, Task},
     },
     storage::store::Store,
     terminal::{Terminal, TerminalPalette},
@@ -39,6 +39,33 @@ use std::{
 
 /// 没有窗口连着、也没有活着的终端这么久之后，后台服务自己退出
 const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
+/// 用户打了字却这么久没发出，就当草稿已经放弃，Slack 回复可以送进去
+const DRAFT_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// 窗口转来的一次按键，按它对输入框的影响分类
+enum Input {
+    /// 可见字符、退格或粘贴：输入框里有了没发出的内容
+    Draft,
+    /// 回车：内容发出去了
+    Submit,
+    /// Esc、Ctrl-C、方向键这类控制键，不改变草稿
+    Control,
+}
+
+impl Input {
+    fn of(bytes: &[u8]) -> Self {
+        // Shift+Enter 换行这类组合键以 ESC 开头，不算发出
+        if bytes.first() == Some(&0x1b) {
+            Self::Control
+        } else if bytes.contains(&b'\r') {
+            Self::Submit
+        } else if bytes.iter().any(|&b| b >= 0x20 || b == 0x08) {
+            Self::Draft
+        } else {
+            Self::Control
+        }
+    }
+}
 
 struct Connection {
     writer: Mutex<UnixStream>,
@@ -62,6 +89,10 @@ struct Entry {
     watchers: Vec<Watcher>,
     /// 后台服务经手每个事件，窗口在不在都能更新；fay_wait 靠它判断子任务停没停
     phase: Phase,
+    /// 用户在窗口里往输入框打过字、还没按回车：可能有没发出的草稿
+    typed: Option<Instant>,
+    /// Codex 不报告「开始干活」，只能把用户按回车当作开始
+    codex: bool,
 }
 
 /// 通知过一次之后，等这个连接来取过一帧才再通知；隐藏的终端不取帧，也就只收到一次
@@ -165,14 +196,69 @@ impl Daemon {
         }
     }
 
-    /// 实时接收或定时搜索 Slack；待办或连接状态变了就通知窗口重读
+    /// 实时接收或定时搜索 Slack；待办或连接状态变了就通知窗口重读，会话在等的回复在它停在输入框时送进去
     fn watch_slack(&self) {
-        slack_listen::watch(&self.store, || {
-            let state = self.state.lock().unwrap();
-            if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade) {
-                owner.send(&Incoming::SlackTodos);
+        slack_listen::watch(
+            &self.store,
+            || {
+                let state = self.state.lock().unwrap();
+                if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade) {
+                    owner.send(&Incoming::SlackTodos);
+                }
+            },
+            |task, text| self.deliver(task, text),
+            |task| {
+                self.store
+                    .task(task)
+                    .is_ok_and(|task| task.is_none_or(|task| task.is_archived()))
+            },
+        );
+    }
+
+    /// 和 Send 一样粘贴再回车，但只在会话停在输入框、用户最近没打字时送：干活时会打断它，等授权时的回车会被当成「同意」，草稿会被一起发出去
+    fn deliver(&self, task: &str, text: &str) -> bool {
+        let (terminal, before) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(entry) = latest_agent(&mut state, task).filter(|entry| {
+                !entry.terminal.closed()
+                    && matches!(entry.phase, Phase::Idle | Phase::Completed | Phase::Failed)
+                    && entry.typed.is_none_or(|at| at.elapsed() >= DRAFT_GRACE)
+            }) else {
+                return false;
+            };
+            let before = entry.phase;
+            entry.phase = Phase::Running;
+            (entry.terminal.clone(), before)
+        };
+        if terminal.paste(text).is_ok() && terminal.write(b"\r").is_ok() {
+            return true;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some(entry) = latest_agent(&mut state, task) {
+            entry.phase = before;
+        }
+        false
+    }
+
+    fn note_input(&self, terminal: u64, input: Input) {
+        let mut state = self.state.lock().unwrap();
+        let Some(entry) = state.terminals.get_mut(&terminal) else {
+            return;
+        };
+        if entry.kind != Kind::Agent {
+            return;
+        }
+        match input {
+            Input::Draft => entry.typed = Some(Instant::now()),
+            Input::Submit => {
+                entry.typed = None;
+                // 和窗口里 Task::record_input 的规则一致：Codex 按回车就算开始一轮，等 notify 报完成
+                if entry.codex && entry.phase.settled() && entry.phase != Phase::Waiting {
+                    entry.phase = Phase::Running;
+                }
             }
-        });
+            Input::Control => {}
+        }
     }
 
     fn exit_when_idle(&self, path: &Path, _lock: fs::File) {
@@ -267,14 +353,18 @@ impl Daemon {
                     Phase::Idle
                 };
                 let mut state = self.state.lock().unwrap();
-                json!(self.insert(
+                let id = self.insert(
                     &mut state,
                     task.id(),
                     Kind::Agent,
                     task.run(),
                     terminal,
-                    phase
-                ))
+                    phase,
+                );
+                if let Some(entry) = state.terminals.get_mut(&id) {
+                    entry.codex = task.agent() == AgentKind::Codex;
+                }
+                json!(id)
             }
             Request::Shell {
                 task_id,
@@ -321,10 +411,12 @@ impl Daemon {
                 json!(entry.terminal.closed())
             }
             Request::Write { terminal, bytes } => {
+                self.note_input(terminal, Input::of(&bytes));
                 self.terminal(terminal)?.write(&bytes)?;
                 Value::Null
             }
             Request::Paste { terminal, text } => {
+                self.note_input(terminal, Input::Draft);
                 self.terminal(terminal)?.paste(&text)?;
                 Value::Null
             }
@@ -542,6 +634,9 @@ impl Daemon {
             terminal,
             Phase::Starting,
         );
+        if let Some(entry) = state.terminals.get_mut(&id) {
+            entry.codex = task.agent() == AgentKind::Codex;
+        }
         if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade) {
             owner.send(&Incoming::Spawned {
                 task: Box::new(task.clone()),
@@ -619,6 +714,8 @@ impl Daemon {
                 terminal: terminal.clone(),
                 watchers: Vec::new(),
                 phase,
+                typed: None,
+                codex: false,
             },
         );
         let daemon = Arc::downgrade(self);
@@ -720,4 +817,26 @@ fn child_task(parent: &Task, prompt: &str, title: Option<&str>, in_place: bool) 
     };
     task.agent_home = parent.agent_home.clone();
     Ok(task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Input;
+
+    #[test]
+    fn keystrokes_are_sorted_into_draft_submit_and_control() {
+        let kind = |bytes: &[u8]| match Input::of(bytes) {
+            Input::Draft => "draft",
+            Input::Submit => "submit",
+            Input::Control => "control",
+        };
+        assert_eq!(kind("看下".as_bytes()), "draft");
+        assert_eq!(kind(b"a"), "draft");
+        assert_eq!(kind(&[0x7f]), "draft");
+        assert_eq!(kind(b"\r"), "submit");
+        assert_eq!(kind(b"\x1b\r"), "control");
+        assert_eq!(kind(b"\x1b[A"), "control");
+        assert_eq!(kind(&[0x1b]), "control");
+        assert_eq!(kind(&[0x03]), "control");
+    }
 }

@@ -46,6 +46,23 @@ pub fn parse_permalink(url: &str) -> Option<ThreadRef> {
     })
 }
 
+/// 链接指向的那条消息自己的时间戳；`parse_permalink` 只给讨论串起点
+pub fn message_ts(url: &str) -> Option<String> {
+    let path = url.split_once("/archives/")?.1.split('?').next()?;
+    let digits = path
+        .trim_end_matches('/')
+        .split('/')
+        .nth(1)?
+        .strip_prefix('p')?;
+    (digits.len() >= 7 && digits.bytes().all(|b| b.is_ascii_digit())).then(|| {
+        format!(
+            "{}.{}",
+            &digits[..digits.len() - 6],
+            &digits[digits.len() - 6..]
+        )
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlackIdentity {
     pub id: String,
@@ -130,6 +147,21 @@ impl Slack {
             name: name.to_string(),
             bot: found["is_bot"].as_bool().unwrap_or(false),
         })
+    }
+
+    /// 默认工作区里的一条消息：正文、发送人和时间戳
+    pub fn message(&self, channel: &str, ts: &str) -> Result<Value> {
+        self.call(&["message", "get", channel, ts])
+    }
+
+    /// 频道最近的顶层消息，或者 `thread` 这个讨论串里的回复
+    pub fn history(&self, channel: &str, thread: Option<&str>, limit: usize) -> Result<Vec<Value>> {
+        let limit = limit.to_string();
+        let mut args = vec!["message", "list", channel, "--limit", &limit];
+        if let Some(thread) = thread {
+            args.extend(["--thread-ts", thread]);
+        }
+        Ok(self.call(&args)?.as_array().cloned().unwrap_or_default())
     }
 
     /// 默认工作区里的消息搜索结果，最新的在前
@@ -220,6 +252,13 @@ mod tests {
             "1792580000.280199"
         );
         assert_eq!(parse_permalink("https://x.slack.com/archives/C0C"), None);
+        assert_eq!(
+            message_ts(
+                "https://x.slack.com/archives/C0C/p1792580081709529?thread_ts=1792580000.280199&cid=C0C"
+            )
+            .as_deref(),
+            Some("1792580081.709529")
+        );
         assert_eq!(parse_permalink("https://example.com/a/p1"), None);
     }
 
