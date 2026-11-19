@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     agent::{self, Envelope, Event},
-    integrations::slack_todos,
+    integrations::slack_listen,
     session::{
         history,
         naming::{conversation_title, directory_conversation},
@@ -165,26 +165,14 @@ impl Daemon {
         }
     }
 
-    /// 监听开着就按间隔同步；刚打开时最多等一轮检查就同步，同步完通知窗口重读
+    /// 实时接收或定时搜索 Slack；待办或连接状态变了就通知窗口重读
     fn watch_slack(&self) {
-        let mut watcher = slack_todos::Watcher::default();
-        let mut last: Option<Instant> = None;
-        loop {
-            let enabled = self.store.slack_watch().is_ok_and(|watch| watch.enabled);
-            if !enabled {
-                last = None;
-            } else if last.is_none_or(|at| at.elapsed() >= slack_todos::INTERVAL) {
-                last = Some(Instant::now());
-                if let Err(error) = watcher.run_once(&self.store) {
-                    eprintln!("Slack 同步失败：{error:#}");
-                }
-                let state = self.state.lock().unwrap();
-                if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade) {
-                    owner.send(&Incoming::SlackTodos);
-                }
+        slack_listen::watch(&self.store, || {
+            let state = self.state.lock().unwrap();
+            if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade) {
+                owner.send(&Incoming::SlackTodos);
             }
-            thread::sleep(Duration::from_secs(5));
-        }
+        });
     }
 
     fn exit_when_idle(&self, path: &Path, _lock: fs::File) {
@@ -205,6 +193,7 @@ impl Daemon {
                 idle_since = Instant::now();
             } else if idle_since.elapsed() >= IDLE_EXIT {
                 let _ = fs::remove_file(path);
+                slack_listen::stop();
                 std::process::exit(0);
             }
         }
@@ -449,6 +438,7 @@ impl Daemon {
                     entry.terminal.shutdown();
                 }
                 let _ = fs::remove_file(socket_path(&self.root));
+                slack_listen::stop();
                 std::process::exit(0);
             }
             Request::Spawn {

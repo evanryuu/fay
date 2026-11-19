@@ -47,6 +47,13 @@ pub fn parse_permalink(url: &str) -> Option<ThreadRef> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlackIdentity {
+    pub id: String,
+    /// `https://<team>.slack.com/`，拼消息链接用
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlackUser {
     pub name: String,
     /// 机器人和应用，例如审批、日历、工单通知
@@ -78,13 +85,39 @@ impl Slack {
         serde_json::from_str(&out).context("slackctl 返回的不是 JSON")
     }
 
-    /// 默认工作区里当前登录用户的 ID，例如 `U09TYL8DMD2`
-    pub fn me(&self) -> Result<String> {
+    /// 默认工作区里当前登录的是谁、工作区地址是什么
+    pub fn identity(&self) -> Result<SlackIdentity> {
         let user = self.call(&["auth", "test"])?;
-        match user["user_id"].as_str() {
-            Some(id) if !id.is_empty() => Ok(id.to_string()),
+        match (user["user_id"].as_str(), user["url"].as_str()) {
+            (Some(id), Some(url)) if !id.is_empty() && !url.is_empty() => Ok(SlackIdentity {
+                id: id.to_string(),
+                url: format!("{}/", url.trim_end_matches('/')),
+            }),
             _ => bail!("slackctl 没有登录 Slack，先运行 slackctl auth import-desktop"),
         }
+    }
+
+    /// 你加入的频道和群私信的名字，按 ID 查；群私信的名字以 `mpdm-` 开头
+    pub fn channel_names(&self) -> Result<HashMap<String, String>> {
+        let list = self.call(&[
+            "channel",
+            "list",
+            "--types",
+            "public_channel,private_channel,mpim",
+            "--limit",
+            "1000",
+        ])?;
+        Ok(list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                Some((
+                    c["id"].as_str()?.to_string(),
+                    c["name"].as_str()?.to_string(),
+                ))
+            })
+            .collect())
     }
 
     /// 默认工作区里的用户；查不到时返回 None

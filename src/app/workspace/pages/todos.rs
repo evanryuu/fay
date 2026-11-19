@@ -705,11 +705,17 @@ impl Workspace {
         let todo = &self.todo;
         let watch = &todo.slack_watch;
         let now = chrono::Local::now().timestamp_millis();
-        let status = match (watch.enabled, watch.synced_ms, &watch.error) {
-            (false, _, _) => "已暂停，打开开关后继续收取".to_owned(),
-            (true, None, None) => "正在第一次检查…".to_owned(),
-            (true, None, Some(_)) => "每 2 分钟检查一次 · 还没有成功读取过".to_owned(),
-            (true, Some(at), _) => format!("每 2 分钟检查一次 · 上次成功 {}", status::ago(at, now)),
+        let status = match (watch.enabled, watch.live, watch.synced_ms, &watch.error) {
+            (false, ..) => "已暂停，打开开关后继续收取".to_owned(),
+            (true, true, _, _) => "实时接收中".to_owned(),
+            (true, false, None, None) if watch.live_error.is_some() => {
+                "每 2 分钟检查一次 · 正在第一次检查…".to_owned()
+            }
+            (true, false, None, None) => "正在连接…".to_owned(),
+            (true, false, None, Some(_)) => "每 2 分钟检查一次 · 还没有成功读取过".to_owned(),
+            (true, false, Some(at), _) => {
+                format!("每 2 分钟检查一次 · 上次成功 {}", status::ago(at, now))
+            }
         };
         // 只有从没开过时才介绍；暂停后清空了也保留开关，不把人带回介绍页
         let introducing = !watch.enabled
@@ -741,10 +747,26 @@ impl Workspace {
             ))
             .when(introducing, |el| el.child(self.slack_intro(cx)))
             .when_some(
+                watch
+                    .live_error
+                    .clone()
+                    .filter(|_| watch.enabled && !watch.live),
+                |el, reason| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "没有用上实时接收：{reason}。现在每 2 分钟检查一次。"
+                            )),
+                    )
+                },
+            )
+            .when_some(
                 watch.error.clone().filter(|_| watch.enabled),
                 |el, error| {
                     el.child(error_note(
-                        format!("这次没能读取 Slack：{error}。会在下次检查时自动重试。"),
+                        format!("这次没能读取 Slack：{error}。稍后会自动重试。"),
                         cx,
                     ))
                 },
@@ -796,7 +818,7 @@ impl Workspace {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child("@你 的消息、私信和应用通知会出现在这里，按来源分组。")
-                    .child("每 2 分钟检查一次，关掉窗口也会继续。")
+                    .child("新消息会实时出现，关掉窗口也会继续接收。")
                     .child("你在 Slack 里回复过，或者在这里点「完成」，它就会移走。"),
             )
             .when(!ready, |el| {

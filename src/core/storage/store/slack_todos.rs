@@ -11,7 +11,9 @@ pub(super) fn create_tables(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS slack_todos (key TEXT PRIMARY KEY, body TEXT NOT NULL, updated_ms INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS slack_watch (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL DEFAULT 0, floor TEXT, synced_ms INTEGER, error TEXT);
-         INSERT OR IGNORE INTO slack_watch(id) VALUES(1);",
+         INSERT OR IGNORE INTO slack_watch(id) VALUES(1);
+         CREATE TABLE IF NOT EXISTS slack_live (id INTEGER PRIMARY KEY CHECK (id = 1), connected INTEGER NOT NULL DEFAULT 0, error TEXT);
+         INSERT OR IGNORE INTO slack_live(id) VALUES(1);",
     )?;
     Ok(())
 }
@@ -35,7 +37,7 @@ impl Store {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT enabled,floor,synced_ms,error FROM slack_watch WHERE id=1",
+                "SELECT w.enabled,w.floor,w.synced_ms,w.error,l.connected,l.error FROM slack_watch w, slack_live l WHERE w.id=1 AND l.id=1",
                 [],
                 |row| {
                     Ok(SlackWatch {
@@ -43,6 +45,8 @@ impl Store {
                         floor: row.get(1)?,
                         synced_ms: row.get(2)?,
                         error: row.get(3)?,
+                        live: row.get(4)?,
+                        live_error: row.get(5)?,
                     })
                 },
             )
@@ -55,6 +59,15 @@ impl Store {
         self.connection.lock().unwrap().execute(
             "UPDATE slack_watch SET floor=CASE WHEN ?1 AND NOT enabled THEN NULL ELSE floor END, synced_ms=CASE WHEN ?1 AND NOT enabled THEN NULL ELSE synced_ms END, error=NULL, enabled=?1 WHERE id=1",
             [enabled],
+        )?;
+        Ok(())
+    }
+
+    /// 后台服务报告实时连接的状态；只有它写，界面只读
+    pub fn set_slack_live(&self, connected: bool, error: Option<&str>) -> Result<()> {
+        self.connection.lock().unwrap().execute(
+            "UPDATE slack_live SET connected=?1, error=?2 WHERE id=1",
+            params![connected, error],
         )?;
         Ok(())
     }
