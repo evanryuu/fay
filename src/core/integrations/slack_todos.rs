@@ -421,7 +421,7 @@ fn answer(todos: &mut [SlackTodo], replies: &[Hit]) -> Vec<String> {
 }
 
 /// Slack 的标记写法换成看得懂的文字：`<@我>` 变「@我」，`<链接|文字>` 只留文字
-fn plain(text: &str, me: &str) -> String {
+pub(crate) fn plain(text: &str, me: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find('<') {
@@ -453,7 +453,7 @@ fn plain(text: &str, me: &str) -> String {
 }
 
 /// `1794992703.599849` 拆成秒和微秒；字符串直接比较在位数不同时会出错
-fn parse_ts(ts: &str) -> (u64, u64) {
+pub(crate) fn parse_ts(ts: &str) -> (u64, u64) {
     let (seconds, micros) = ts.split_once('.').unwrap_or((ts, "0"));
     (seconds.parse().unwrap_or(0), micros.parse().unwrap_or(0))
 }

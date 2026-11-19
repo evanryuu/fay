@@ -1,9 +1,10 @@
 //! 用 `slackctl listen` 实时接收新消息；连不上、被拒绝或 slackctl 太旧时退回定时搜索
-use super::slack_todos::{
-    BACKFILL_INTERVAL, Found, Hit, INTERVAL, Watcher, apply, classify, now_seconds,
+use super::{
+    slack_follow,
+    slack_todos::{BACKFILL_INTERVAL, Found, Hit, INTERVAL, Watcher, apply, classify, now_seconds},
 };
 use crate::{
-    mcp::slack::{Slack, SlackIdentity},
+    mcp::slack::{Slack, SlackIdentity, SlackUser},
     storage::store::Store,
     tracker::command::find_executable,
 };
@@ -37,14 +38,32 @@ pub fn stop() {
     }
 }
 
-/// 后台服务的 Slack 线程：开着收取时优先实时接收，没有实时连接就每两分钟搜一次；待办或连接状态变了就调用 `changed`
-pub fn watch(store: &Store, changed: impl Fn()) {
+/// 隔这么久把排队的回复送进停在输入框的会话
+const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 后台服务的 Slack 线程：开着收取时优先实时接收，没有实时连接就每两分钟搜一次；待办或连接状态变了就调用 `changed`。
+/// 会话在等的回复由 `deliver(会话, 文字)` 送进去，会话正忙时返回 false，稍后再试；`archived` 说会话是不是已经归档
+pub fn watch(
+    store: &Store,
+    changed: impl Fn(),
+    deliver: impl Fn(&str, &str) -> bool,
+    archived: impl Fn(&str) -> bool,
+) {
+    let mut last_flush = Instant::now();
     let mut watcher = Watcher::default();
     let mut live = Live::default();
     let mut last_search: Option<Instant> = None;
     let mut active = false;
     let _ = store.set_slack_live(false, None);
     loop {
+        // 关掉收取后已经排队的回复照样送、到期的等待照样清，所以放在开关判断之前
+        if last_flush.elapsed() >= FLUSH_INTERVAL {
+            last_flush = Instant::now();
+            let now_ms = now_seconds() as i64 * 1000;
+            if let Err(error) = slack_follow::flush(store, now_ms, &archived, &deliver) {
+                eprintln!("没能把 Slack 回复送进会话：{error:#}");
+            }
+        }
         if !store.slack_watch().is_ok_and(|watch| watch.enabled) {
             if active {
                 // 失败原因和重试等待都清掉，重新打开时马上连
@@ -72,6 +91,9 @@ pub fn watch(store: &Store, changed: impl Fn()) {
             last_search = Some(Instant::now());
             if let Err(error) = watcher.run_once(store) {
                 eprintln!("Slack 同步失败：{error:#}");
+            }
+            if let Err(error) = live.backfill_follows(store, &mut watcher) {
+                eprintln!("没能补拉会话在等的 Slack 回复：{error:#}");
             }
             notify = true;
         }
@@ -213,10 +235,53 @@ impl Live {
         }
     }
 
+    /// 会话在等的回复不一定 @我（产品常在频道里直接回），所以要在筛掉闲聊之前先看一遍
+    fn follow(&mut self, store: &Store, watcher: &mut Watcher, value: &Value) -> Result<()> {
+        if value["from_self"].as_bool() == Some(true) || store.slack_follows()?.is_empty() {
+            return Ok(());
+        }
+        let Some(message) = slack_follow::incoming(value) else {
+            return Ok(());
+        };
+        let slack = Slack::detect().ok_or_else(|| anyhow!("没有找到 slackctl 命令"))?;
+        if self.identity.is_none() {
+            self.identity = Some(slack.identity()?);
+        }
+        let identity = self.identity.as_ref().expect("identity was just set");
+        let channels = &self.channels;
+        slack_follow::observe(
+            store,
+            &message,
+            identity,
+            now_seconds() as i64 * 1000,
+            |channel| slack_follow::place(channels, channel),
+            |user| name(&slack, &mut watcher.people, user),
+        )?;
+        Ok(())
+    }
+
+    fn backfill_follows(&mut self, store: &Store, watcher: &mut Watcher) -> Result<()> {
+        if store.slack_follows()?.is_empty() {
+            return Ok(());
+        }
+        let slack = Slack::detect().ok_or_else(|| anyhow!("没有找到 slackctl 命令"))?;
+        if self.identity.is_none() {
+            self.identity = Some(slack.identity()?);
+        }
+        let identity = self.identity.as_ref().expect("identity was just set");
+        slack_follow::backfill(store, &slack, identity, |user| {
+            name(&slack, &mut watcher.people, user)
+        })?;
+        Ok(())
+    }
+
     fn receive(&mut self, store: &Store, watcher: &mut Watcher, value: &Value) -> Result<bool> {
         let channel = value["channel"].as_str().unwrap_or_default();
         if !channel.starts_with('D') && !self.channels.contains_key(channel) {
             self.load_channels();
+        }
+        if let Err(error) = self.follow(store, watcher, value) {
+            eprintln!("没能记下会话在等的 Slack 回复：{error:#}");
         }
         // 频道里的闲聊占绝大多数，先筛掉，免得每条都去查身份和发送人
         if !wanted(value, &self.channels) {
@@ -328,6 +393,18 @@ fn parse(line: &str) -> Line {
         Some("message") => Line::Message(value),
         _ => Line::Other,
     }
+}
+
+/// 发送人的名字；查过的记在 people 里，查不到用 ID
+fn name(slack: &Slack, people: &mut HashMap<String, SlackUser>, user: &str) -> String {
+    if !people.contains_key(user)
+        && let Some(found) = slack.user(user)
+    {
+        people.insert(user.to_string(), found);
+    }
+    people
+        .get(user)
+        .map_or_else(|| user.to_string(), |found| found.name.clone())
 }
 
 /// @我、私信和自己发的消息才有用：前两种进待办，自己发的用来把回复过的待办移走
