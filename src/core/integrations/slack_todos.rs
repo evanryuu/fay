@@ -1,4 +1,4 @@
-//! @我的 Slack 消息和发给我的私信变成待办：后台服务定时用 slackctl 搜索，把结果合并进数据库
+//! @我的 Slack 消息和发给我的私信变成待办：实时消息和定时搜索的结果都在这里合并进数据库
 use crate::{
     mcp::slack::{Slack, SlackUser, parse_permalink},
     storage::store::Store,
@@ -11,12 +11,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// 两次搜索之间隔多久；slackctl 没有常驻监听的命令，只能定时搜
+/// 没有实时连接时两次搜索之间隔多久
 pub const INTERVAL: Duration = Duration::from_secs(2 * 60);
 /// 第一次开启监听时只收最近一天的消息，免得把几个月前的提及都变成待办
 const FIRST_WINDOW: u64 = 24 * 60 * 60;
 /// 每次搜索最多取这么多条，结果按时间从新到旧；slackctl 传更大的数会退回 20 条
 const SEARCH_LIMIT: usize = 100;
+/// 实时连接正常时，搜索只用来兜底补漏，间隔可以拉长
+pub const BACKFILL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// 一条待办最多留这么多条消息，更早的到 Slack 里看
 const KEEP_MESSAGES: usize = 20;
 const DAY: u64 = 24 * 60 * 60;
@@ -123,12 +125,16 @@ pub struct SlackWatch {
     pub synced_ms: Option<i64>,
     /// 上一次同步失败的原因，成功后清空
     pub error: Option<String>,
+    /// 实时连接正连着
+    pub live: bool,
+    /// 实时连接用不了的原因，这时退回定时搜索
+    pub live_error: Option<String>,
 }
 
-/// 后台服务持有一个，跨轮次记住查过的用户，不用每两分钟重新查一遍名字
+/// 后台服务持有一个，跨轮次记住查过的用户，不用每次重新查名字
 #[derive(Default)]
 pub struct Watcher {
-    people: HashMap<String, SlackUser>,
+    pub(crate) people: HashMap<String, SlackUser>,
 }
 
 impl Watcher {
@@ -165,7 +171,7 @@ fn sync(
     let since = parse_ts(&floor).0.max(synced.saturating_sub(DAY));
     // Slack 的 after: 只认日期、不含当天，还按工作区时区算，所以多往前推两天，重复的消息合并时会去掉
     let after = date(since.saturating_sub(2 * DAY));
-    let me = slack.me()?;
+    let me = slack.identity()?.id;
     let mut hits = Vec::new();
     for query in [
         format!("<@{me}> after:{after}"),
@@ -177,6 +183,17 @@ fn sync(
         }
     }
     hits.retain(|hit| later(&hit.message.ts, &floor));
+    apply(slack, store, now, people, hits).map(drop)
+}
+
+/// 查发送人的名字、并进待办、按自己的回复标记处理进度，再写库；返回有没有待办变了
+pub(crate) fn apply(
+    slack: &Slack,
+    store: &Store,
+    now: u64,
+    people: &mut HashMap<String, SlackUser>,
+    hits: Vec<Hit>,
+) -> Result<bool> {
     let (replies, mut hits): (Vec<_>, Vec<_>) = hits.into_iter().partition(|hit| hit.mine);
     // 搜索结果只有登录名，机器人连登录名都没有；查不到的下一轮再查，查到后 merge 会补正已存的待办
     for hit in hits.iter_mut().filter(|hit| !hit.user.is_empty()) {
@@ -187,7 +204,7 @@ fn sync(
         }
         if let Some(user) = people.get(&hit.user) {
             hit.message.author = user.name.clone();
-            hit.app = user.bot;
+            hit.app |= user.bot;
             hit.known = true;
         }
     }
@@ -202,37 +219,86 @@ fn sync(
         .into_iter()
         .filter(|todo| changed.contains(&todo.key))
         .collect();
-    store.save_slack_todos(&changed, now as i64 * 1000)
+    if changed.is_empty() {
+        return Ok(false);
+    }
+    store.save_slack_todos(&changed, now as i64 * 1000)?;
+    Ok(true)
 }
 
-struct Hit {
-    key: String,
-    place: String,
+pub(crate) struct Hit {
+    pub(crate) key: String,
+    pub(crate) place: String,
     thread: Option<String>,
     user: String,
     /// 自己发的消息不进待办，只用来判断对方的消息有没有回复过
-    mine: bool,
+    pub(crate) mine: bool,
     direct: bool,
-    app: bool,
+    pub(crate) app: bool,
     /// 发送人查到了真实姓名和是不是机器人
     known: bool,
-    message: SlackMessage,
+    pub(crate) message: SlackMessage,
+}
+
+/// 搜索结果和实时事件统一成这个样子，再决定归到哪条待办
+pub(crate) struct Found<'a> {
+    pub channel: &'a str,
+    /// 频道名；群私信是 `mpdm-` 开头的内部名
+    pub channel_name: &'a str,
+    pub ts: &'a str,
+    /// 讨论串起点；不在讨论串里的消息就是它自己的时间戳
+    pub root: String,
+    pub user: &'a str,
+    pub user_name: Option<&'a str>,
+    /// 机器人或应用发的，例如带 bot_id 的消息
+    pub bot: bool,
+    pub text: &'a str,
+    pub permalink: String,
 }
 
 /// 一条搜索结果归到哪条待办
 fn hit(value: &Value, me: &str) -> Option<Hit> {
-    let channel = value["channel_id"].as_str().filter(|c| !c.is_empty())?;
-    let ts = value["ts"].as_str().filter(|ts| !ts.is_empty())?;
     let permalink = value["permalink"].as_str()?;
-    let user = value["user"].as_str().unwrap_or_default();
-    let root = parse_permalink(permalink)?.root;
-    let name = value["channel_name"].as_str().unwrap_or_default();
+    classify(
+        Found {
+            channel: value["channel_id"].as_str().filter(|c| !c.is_empty())?,
+            channel_name: value["channel_name"].as_str().unwrap_or_default(),
+            ts: value["ts"].as_str().filter(|ts| !ts.is_empty())?,
+            root: parse_permalink(permalink)?.root,
+            user: value["user"].as_str().unwrap_or_default(),
+            user_name: value["user_name"].as_str(),
+            bot: false,
+            text: value["text"].as_str().unwrap_or_default(),
+            permalink: permalink.to_string(),
+        },
+        me,
+    )
+}
+
+pub(crate) fn classify(found: Found, me: &str) -> Option<Hit> {
+    let Found {
+        channel,
+        channel_name: name,
+        ts,
+        root,
+        user,
+        user_name,
+        bot,
+        text,
+        permalink,
+    } = found;
+    if channel.is_empty() || ts.is_empty() {
+        return None;
+    }
     let group = name.starts_with("mpdm-");
     let direct = channel.starts_with('D') || group;
     let place = if group {
         "群私信".to_string()
     } else if direct {
         "私信".to_string()
+    } else if name.is_empty() {
+        // 实时消息来自刚加入、还没取到名字的频道
+        "频道".to_string()
     } else {
         format!("#{name}")
     };
@@ -241,8 +307,7 @@ fn hit(value: &Value, me: &str) -> Option<Hit> {
     } else {
         (format!("{channel}:{root}"), Some(root))
     };
-    let author = value["user_name"]
-        .as_str()
+    let author = user_name
         .filter(|name| !name.is_empty())
         .unwrap_or(if user.is_empty() { "应用" } else { user });
     Some(Hit {
@@ -253,13 +318,13 @@ fn hit(value: &Value, me: &str) -> Option<Hit> {
         mine: user == me,
         direct,
         // 没有用户 ID 的消息只可能是集成或机器人发的
-        app: user.is_empty(),
+        app: bot || user.is_empty(),
         known: false,
         message: SlackMessage {
             ts: ts.to_string(),
             author: author.to_string(),
-            text: plain(value["text"].as_str().unwrap_or_default(), me),
-            permalink: permalink.to_string(),
+            text: plain(text, me),
+            permalink,
         },
     })
 }
@@ -397,7 +462,7 @@ pub(crate) fn later(a: &str, b: &str) -> bool {
     parse_ts(a) > parse_ts(b)
 }
 
-fn now_seconds() -> u64 {
+pub(crate) fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -626,7 +691,10 @@ mod tests {
         let direct = json!({"messages": [direct["messages"][0], bot]});
         let runner = Arc::new(
             ScriptedRunner::default()
-                .on(&["auth", "test"], r#"{"user_id":"UME"}"#)
+                .on(
+                    &["auth", "test"],
+                    r#"{"user_id":"UME","url":"https://x.slack.com/"}"#,
+                )
                 .on(&["<@UME> after:2026-11-15"], &mentions.to_string())
                 .on(&["to:me after:2026-11-15"], &direct.to_string())
                 .on(&["from:me after:2026-11-15"], r#"{"messages":[]}"#)

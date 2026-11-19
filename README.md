@@ -17,7 +17,7 @@ A native macOS Rust workspace that embeds the original Claude Code, Codex and pi
 - Optional file tree, syntax-highlighted text editor, and independent worktree shell; both terminal panes have comfortable content padding.
 - Visible terminals build screen snapshots off the UI thread and coalesce output changes. Hidden terminals retain their processes without polling or rebuilding screen rows.
 - SQLite task metadata; native CLI session resume after application restart.
-- Slack watching: messages that mention you and direct messages become todos on the 待办 page, synced by the background service through `slackctl`.
+- Slack watching: messages that mention you and direct messages become todos on the 待办 page in real time, received by the background service through `slackctl listen`.
 - Push-to-talk voice input: hold ⌘⇧Space (or the title-bar microphone) and speak Chinese; the text is recognized on this Mac and typed into the terminal or field that had focus, without pressing Enter.
 
 ## Build
@@ -66,9 +66,9 @@ An agent running in Fay can split work across other agents. Claude Code gets the
 
 ## Slack todos
 
-The 待办 page has a Slack section. Click “开始收取” once to turn Slack messages that need you into todos; the “收取新消息” switch pauses or resumes it. The background service runs the signed-in `slackctl` every two minutes and searches the default workspace for messages that mention you and direct messages sent to you; slackctl has no streaming command, so new messages appear up to two minutes late. The first check after turning it on only collects the last 24 hours. Todos are grouped like Slack's Activity view into @我, 私信 and 应用通知 (messages from bots and apps), with each sender's display name.
+The 待办 page has a Slack section. Click “开始收取” once to turn Slack messages that need you into todos; the “收取新消息” switch pauses or resumes it. The background service keeps `slackctl listen` (slackctl 0.3.0 or later) running against the default workspace, so a message that mentions you or a direct message appears as soon as Slack delivers it. Each time the stream connects or reconnects, and every 15 minutes after that, it also searches for mentions and direct messages to catch anything sent while it was disconnected. When the workspace refuses real-time connections, slackctl is too old, or the sign-in has expired, it falls back to searching every two minutes and the page says why. The first check after turning it on only collects the last 24 hours. Todos are grouped like Slack's Activity view into @我, 私信 and 应用通知 (messages from bots and apps), with each sender's display name.
 
-Messages in one thread become one todo, and loose messages in one direct-message conversation share one todo. Your own later reply in the same thread or conversation marks the earlier messages as handled. Each todo can be opened in Slack, marked done with “完成”, or started as a conversation; starting reads the whole thread into the task description, and the todo counts as done once the conversation is created. A later message in the same thread or conversation brings it back. While collection is on, the background service keeps running after the window closes instead of exiting when idle; “退出并停止所有任务” stops it until Fay opens again.
+Messages in one thread become one todo, and loose messages in one direct-message conversation share one todo. Your own later reply in the same thread or conversation, seen in real time or by the next search, marks the earlier messages as handled. Each todo can be opened in Slack, marked done with “完成”, or started as a conversation; starting reads the whole thread into the task description, and the todo counts as done once the conversation is created. A later message in the same thread or conversation brings it back. While collection is on, the background service keeps running after the window closes instead of exiting when idle; “退出并停止所有任务” stops it until Fay opens again.
 
 ## Voice input
 
