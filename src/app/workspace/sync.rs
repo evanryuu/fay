@@ -143,7 +143,6 @@ impl Workspace {
                 let task = &self.tasks[ix].task;
                 self.tabs
                     .open(task, self.tasks.iter().map(|view| &view.task));
-                self.worktree_filter = Some(task.checkout().to_path_buf());
                 self.project_filter = task.repository().map(PathBuf::from);
             }
             self.tasks[ix].inbox_preview_revision += 1;
@@ -440,9 +439,6 @@ impl Workspace {
                         {
                             this.tabs
                                 .open(&task, this.tasks.iter().map(|view| &view.task));
-                            if this.worktree_filter.is_some() {
-                                this.worktree_filter = Some(task.checkout().to_path_buf());
-                            }
                             this.project_filter = task.repository().map(PathBuf::from);
                         }
                         this.history_status = Some(if skipped == 0 {

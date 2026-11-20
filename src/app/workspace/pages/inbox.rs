@@ -2,11 +2,8 @@ use crate::workspace::*;
 
 impl Workspace {
     pub(crate) fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.worktree_filter = None;
         self.inbox = true;
         self.todos_open = false;
-        self.archived = false;
-        self.project_filter = None;
         self.searching = false;
         self.show_form = false;
         self.focus.focus(window, cx);
@@ -86,223 +83,217 @@ impl Workspace {
             )
         });
         let unread = pending.iter().filter(|view| view.task.is_unread()).count();
+        let muted = cx.theme().muted_foreground;
         v_flex()
             .size_full()
             .min_h_0()
-            .p_6()
-            .gap_4()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("待处理"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} 个待处理会话，{} 个未读",
-                                        pending.len(),
-                                        unread
-                                    )),
-                            ),
-                    )
-                    .child(
-                        Button::new("leave-inbox")
-                            .ghost()
-                            .label("所有未归档会话")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.inbox = false;
-                                this.focus.focus(window, cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .child(list_page_heading(
+                "待处理",
+                format!("{} 个会话等你查看，其中 {unread} 个未读", pending.len()),
+                cx,
+            ))
             .child(
                 v_flex()
                     .id("inbox-list")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .gap_3()
+                    .px_4()
+                    .pb_6()
+                    .gap_0p5()
                     .children(pending.iter().map(|view| {
                         let task = &view.task;
                         let id = task.id().to_owned();
                         let handled_id = id.clone();
+                        let unread = task.is_unread();
                         let project = task
                             .repository()
                             .and_then(Path::file_name)
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "无项目".into());
                         let reply = if view.inbox_preview.is_empty() {
-                            "暂无回复"
+                            "暂无回复".to_owned()
                         } else {
-                            &view.inbox_preview
+                            view.inbox_preview.clone()
                         };
-                        let updated = status::local_time(task.last_activity_ms());
                         let waiting = status::waiting_time(task.attention_since_ms(), now_ms);
                         let details = format!(
-                            "{}\n最新回复：{reply}\n会话目录：{}\nWorktree：{}\n最后更新：{updated}\n{waiting}",
+                            "{}\n会话目录：{}\nWorktree：{}\n最后更新：{}\n{waiting}",
                             task.title(),
                             task.worktree().display(),
                             task.checkout().display(),
+                            status::local_time(task.last_activity_ms()),
                         );
-                        v_flex()
+                        h_flex()
                             .w_full()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded_lg()
-                            .child(Button::new(SharedString::from(format!("inbox-task-{id}")))
-                            .ghost()
-                            .w_full()
-                            .h_auto()
-                            .p_4()
-                            .accessibility_label(format!("打开待处理会话：{details}"))
-                            .tooltip(details)
+                            .max_w(rems(60.))
+                            .gap_2()
                             .child(
-                                v_flex()
-                                    .w_full()
+                                Button::new(SharedString::from(format!("inbox-task-{id}")))
+                                    .ghost()
+                                    .flex_1()
                                     .min_w_0()
-                                    .gap_3()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .min_w_0()
-                                            .gap_3()
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_left()
-                                                            .line_clamp(2)
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .child(task.title().to_owned()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_left()
-                                                            .text_xs()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child(format!("{} · {project}", task.agent().label())),
-                                                    ),
-                                            )
-                                            .when(task.is_unread(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().danger)
-                                                        .child("未读"),
-                                                )
-                                            })
-                                            .when(!task.is_unread(), |el| {
-                                                el.child(div().text_xs().text_color(cx.theme().muted_foreground).child("已查看 · 待处理"))
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .bg(cx.theme().muted)
-                                                    .child(status::status(task.status(), self.window_active, cx.theme())),
-                                            )
-                                            .child(
-                                                Icon::new(IconName::ChevronRight)
-                                                    .size_4()
-                                                    .text_color(cx.theme().muted_foreground),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_left()
-                                            .text_sm()
-                                            .line_clamp(3)
-                                            .child(format!("最新回复：{reply}")),
-                                    )
+                                    .h_auto()
+                                    .px_3()
+                                    .py_2p5()
+                                    .accessibility_label(format!(
+                                        "打开待处理会话：{}，{}，{}{}",
+                                        task.title(),
+                                        task.status().label(),
+                                        waiting,
+                                        if unread { "，未读" } else { "" }
+                                    ))
+                                    .tooltip(details)
                                     .child(
                                         v_flex()
                                             .w_full()
                                             .min_w_0()
                                             .gap_1()
-                                            .text_left()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .truncate()
-                                                    .child(format!("会话目录：{}", task.worktree().display())),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .truncate()
-                                                    .child(format!("Worktree：{}", task.checkout().display())),
-                                            )
                                             .child(
                                                 h_flex()
-                                                    .flex_wrap()
-                                                    .gap_x_4()
-                                                    .gap_y_1()
-                                                    .child(format!("最后更新：{updated}"))
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .gap_2()
+                                                    .child(
+                                                        h_flex()
+                                                            .w_3()
+                                                            .flex_shrink_0()
+                                                            .justify_center()
+                                                            .children(status::row_indicator(
+                                                                task.status(),
+                                                                unread,
+                                                                false,
+                                                                self.window_active,
+                                                                cx.theme(),
+                                                            )),
+                                                    )
                                                     .child(
                                                         div()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(cx.theme().foreground)
-                                                            .child(waiting),
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .when(unread, |el| {
+                                                                el.font_weight(FontWeight::SEMIBOLD)
+                                                            })
+                                                            .child(task.title().to_owned()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_left()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(project),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(format!(
+                                                                "{} · {}",
+                                                                task.status().label(),
+                                                                status::short_ago(
+                                                                    task.last_activity_ms(),
+                                                                    now_ms
+                                                                )
+                                                            )),
                                                     ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .pl_5()
+                                                    .text_left()
+                                                    .text_sm()
+                                                    .text_color(muted)
+                                                    .whitespace_normal()
+                                                    .line_clamp(2)
+                                                    .child(reply),
                                             ),
-                                    ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_conversation(id.clone(), window, cx);
+                                    })),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_conversation(id.clone(), window, cx);
-                            })))
-                            .child(h_flex().px_4().pb_3().justify_end().child(
-                                Button::new(SharedString::from(format!("handle-inbox-{handled_id}")))
-                                    .ghost().small().label("标记已处理")
-                                    .on_click(cx.listener(move |this, _, _, cx| this.set_pending(&handled_id, false, cx)))
-                            ))
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "handle-inbox-{handled_id}"
+                                )))
+                                .ghost()
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Check)
+                                .label("已处理")
+                                .accessibility_label(format!("把「{}」标记为已处理", task.title()))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.set_pending(&handled_id, false, cx),
+                                )),
+                            )
                     }))
                     .when(pending.is_empty(), |el| {
-                        el.child(
-                            v_flex()
-                                .flex_1()
-                                .items_center()
-                                .justify_center()
-                                .gap_3()
-                                .py_12()
-                                .child(
-                                    Icon::new(IconName::Inbox)
-                                        .size_8()
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("暂无待处理会话"),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("需要关注的会话会显示在这里。"),
-                                ),
-                        )
+                        el.child(empty_state(
+                            IconName::Inbox,
+                            "没有待处理的会话",
+                            "Agent 跑完一轮或需要你授权时，会话会出现在这里。",
+                            cx,
+                        ))
                     }),
             )
             .into_any_element()
     }
+}
+
+/// 待处理和待办页共用的页头：标题加一行说明，左边线和列表行对齐
+pub(crate) fn list_page_heading(
+    title: &'static str,
+    description: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
+    v_flex()
+        .flex_shrink_0()
+        .px_7()
+        .pt_8()
+        .pb_4()
+        .gap_1()
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(description.into()),
+        )
+}
+
+/// 列表为空时的居中说明：图标、一句状态和一句下一步
+pub(crate) fn empty_state(
+    icon: IconName,
+    title: &'static str,
+    description: &'static str,
+    cx: &App,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .py_16()
+        .child(
+            Icon::new(icon)
+                .size_8()
+                .mb_2()
+                .text_color(cx.theme().muted_foreground),
+        )
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(description),
+        )
 }

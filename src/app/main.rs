@@ -103,6 +103,7 @@ fn main() -> anyhow::Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_app_identity("com.local.fay", "fay");
+            appearance::install_theme(cx);
             appearance.apply(None, cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-n", NewTask, None),

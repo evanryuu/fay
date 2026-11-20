@@ -92,26 +92,13 @@ impl Workspace {
                             ""
                         }
                     ))
-                    .prefix(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .when(
-                                view.task.status().active() || view.task.needs_attention(),
-                                |el| {
-                                    el.text_color(status::status_color(
-                                        view.task.status(),
-                                        cx.theme(),
-                                    ))
-                                    .child(
-                                        status::status_icon(view.task.status(), self.window_active),
-                                    )
-                                },
-                            )
-                            .when(view.task.is_unread(), |el| {
-                                el.child(div().size_1p5().rounded_full().bg(cx.theme().danger))
-                            }),
-                    )
+                    .prefix(h_flex().flex_shrink_0().children(status::row_indicator(
+                        view.task.status(),
+                        view.task.is_unread(),
+                        view.task.needs_attention(),
+                        self.window_active,
+                        cx.theme(),
+                    )))
                     .suffix(
                         Button::new(SharedString::from(format!("close-tab-{id}")))
                             .ghost()
@@ -124,44 +111,27 @@ impl Workspace {
                                 this.close_tab(&close_id, window, cx);
                             })),
                     )
-            }))
-            .suffix(
-                h_flex().gap_1().child(self.voice_button(cx)).child(
-                    Button::new("new-tab")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Plus)
-                        .accessibility_label("新会话标签")
-                        .tooltip("在当前项目新建会话 · ⌘N")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
-                        ),
-                ),
-            );
+            }));
+        let sidebar = rems(SIDEBAR_REMS).to_pixels(window.rem_size());
         TitleBar::new()
             .w_full()
             .pl_0()
+            .border_b_0()
             .bg(cx.theme().sidebar)
-            .child(
-                h_flex()
-                    .w_72()
-                    .h_full()
-                    .flex_shrink_0()
-                    .pl_20()
-                    .pr_3()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Fay"),
-            )
+            .child(div().w(sidebar).h_full().flex_shrink_0())
             .child(
                 h_flex()
                     // The SDK title bar's inner flex row does not shrink to its viewport.
                     // Bound this row so all opened tabs retain their scroll/menu controls.
-                    .w((window.viewport_size().width - window.rem_size() * 18.).max(px(0.)))
+                    .w((window.viewport_size().width - sidebar).max(px(0.)))
                     .flex_shrink_0()
                     .min_w_0()
                     .h_full()
-                    .child(tabs),
+                    .pl_1()
+                    .pr_2()
+                    .gap_2()
+                    .child(tabs)
+                    .child(self.voice_button(cx)),
             )
     }
 }

@@ -1,31 +1,10 @@
 use fay::session::task::Status;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, Div, Hsla, IntoElement, ParentElement, Styled,
-    Transformation,
+    Animation, AnimationExt, AnyElement, Hsla, IntoElement, ParentElement, Styled, Transformation,
     assets::IconName,
     component::{Icon, Theme, h_flex},
     percentage,
 };
-
-pub(crate) fn status_color(status: Status, theme: &Theme) -> Hsla {
-    match status {
-        Status::Completed => theme.success,
-        Status::Interrupted | Status::Waiting => theme.warning,
-        Status::Failed => theme.danger,
-        Status::Running => theme.info,
-        Status::Ready => theme.muted_foreground,
-    }
-}
-
-/// `animate` 为 false 时运行中显示静止图标：gpui 每帧重画整个窗口，后台转圈白白占 CPU
-pub(crate) fn status(status: Status, animate: bool, theme: &Theme) -> Div {
-    h_flex()
-        .gap_1()
-        .text_xs()
-        .text_color(status_color(status, theme))
-        .child(status_icon(status, animate))
-        .child(status.label())
-}
 
 /// 不带文字也不带颜色的状态图标，颜色由外层的文字颜色决定
 pub(crate) fn status_icon(status: Status, animate: bool) -> AnyElement {
@@ -78,6 +57,64 @@ pub(crate) fn ago(at_ms: i64, now_ms: i64) -> String {
     }
 }
 
+/// 列表行尾的短时间：一周以内说「5分钟」「3小时」「2天」，更早的显示月/日，跨年再带上年份
+pub(crate) fn short_ago(at_ms: i64, now_ms: i64) -> String {
+    if at_ms <= 0 {
+        return String::new();
+    }
+    match now_ms.saturating_sub(at_ms).max(0) / 60_000 {
+        0 => "刚刚".into(),
+        minutes @ 1..60 => format!("{minutes}分钟"),
+        minutes @ 60..1440 => format!("{}小时", minutes / 60),
+        minutes @ 1440..10080 => format!("{}天", minutes / 1440),
+        _ => {
+            let local = |ms| {
+                chrono::DateTime::from_timestamp_millis(ms)
+                    .map(|time| time.with_timezone(&chrono::Local))
+            };
+            match (local(at_ms), local(now_ms)) {
+                (Some(at), Some(now))
+                    if chrono::Datelike::year(&at) == chrono::Datelike::year(&now) =>
+                {
+                    at.format("%-m/%-d").to_string()
+                }
+                (Some(at), _) => at.format("%Y/%-m/%-d").to_string(),
+                _ => String::new(),
+            }
+        }
+    }
+}
+
+/// 列表行尾的状态点：运行中转圈，等回答琥珀色，失败红色，有未读蓝色，只是待处理灰色；都没有时返回 None
+pub(crate) fn row_indicator(
+    status: Status,
+    unread: bool,
+    pending: bool,
+    animate: bool,
+    theme: &Theme,
+) -> Option<AnyElement> {
+    let dot = |color: Hsla| {
+        gpui_kit::div()
+            .size_2()
+            .rounded_full()
+            .bg(color)
+            .into_any_element()
+    };
+    match status {
+        Status::Running => Some(
+            h_flex()
+                .text_color(theme.info)
+                .child(status_icon(status, animate))
+                .into_any_element(),
+        ),
+        Status::Waiting => Some(dot(theme.warning)),
+        Status::Failed => Some(dot(theme.danger)),
+        _ if unread => Some(dot(theme.info)),
+        _ if pending => Some(dot(theme.muted_foreground)),
+        _ => None,
+    }
+}
+
 pub(crate) fn waiting_time(since_ms: Option<i64>, now_ms: i64) -> String {
     let Some(since_ms) = since_ms.filter(|time| *time > 0) else {
         return "待处理时长未知".into();
@@ -94,7 +131,18 @@ pub(crate) fn waiting_time(since_ms: Option<i64>, now_ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ago, local_time, waiting_time};
+    use super::{ago, local_time, short_ago, waiting_time};
+
+    #[test]
+    fn sidebar_times_stay_short_and_fall_back_to_a_date_after_a_week() {
+        let now = 400 * 86_400_000;
+        assert_eq!(short_ago(now - 30_000, now), "刚刚");
+        assert_eq!(short_ago(now - 5 * 60_000, now), "5分钟");
+        assert_eq!(short_ago(now - 3 * 3_600_000, now), "3小时");
+        assert_eq!(short_ago(now - 2 * 86_400_000, now), "2天");
+        assert!(short_ago(now - 30 * 86_400_000, now).contains('/'));
+        assert_eq!(short_ago(0, now), "");
+    }
 
     #[test]
     fn recent_times_read_as_minutes_or_hours_ago() {

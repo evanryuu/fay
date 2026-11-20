@@ -68,9 +68,6 @@ impl Workspace {
         self.inbox = false;
         self.searching = false;
         self.show_form = false;
-        self.worktree_filter = None;
-        self.project_filter = None;
-        self.archived = false;
         self.focus.focus(window, cx);
         if self.todo.fetched_ms.is_none() {
             self.load_todo_cache(window, cx);
@@ -463,10 +460,13 @@ impl Workspace {
         .detach();
     }
 
-    /// 侧栏入口文字；还没同步过时不显示条数，免得把 0 当成真的没有
+    /// Meegle 还没读取过时不计它的条数，免得把 0 当成真的没有
+    pub(crate) fn todo_count(&self) -> usize {
+        self.todo.fetched_ms.map_or(0, |_| self.todo.items.len()) + self.todo.slack.len()
+    }
+
     pub(crate) fn todo_label(&self) -> String {
-        let meegle = self.todo.fetched_ms.map_or(0, |_| self.todo.items.len());
-        match meegle + self.todo.slack.len() {
+        match self.todo_count() {
             0 => "待办".into(),
             count => format!("待办 {count}"),
         }
@@ -517,26 +517,13 @@ impl Workspace {
         v_flex()
             .size_full()
             .min_h_0()
-            .p_6()
-            .gap_4()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("待办"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.todo_summary(count)),
-                    ),
-            )
+            .child(super::inbox::list_page_heading(
+                "待办",
+                self.todo_summary(count),
+                cx,
+            ))
             .when_some(self.todo.start_error.clone(), |el, error| {
-                el.child(error_note(error, cx))
+                el.child(div().px_7().pb_4().child(error_note(error, cx)))
             })
             .child(
                 v_flex()
@@ -544,6 +531,8 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .px_4()
+                    .pb_8()
                     .gap_8()
                     .child(self.slack_section(cx))
                     .child(self.meegle_section(cx)),
@@ -643,15 +632,15 @@ impl Workspace {
         .collect::<Vec<_>>()
         .join(" · ");
         let start_item = item.clone();
+        let hover = cx.theme().accent.opacity(0.6);
         h_flex()
             .w_full()
             .min_w_0()
             .gap_3()
-            .px_4()
+            .px_3()
             .py_3()
-            .border_1()
-            .border_color(cx.theme().border)
             .rounded_lg()
+            .hover(|el| el.bg(hover))
             .child(
                 v_flex()
                     .flex_1()
@@ -867,15 +856,15 @@ impl Workspace {
                 .join(" ")
         });
         let (done, started) = (todo.clone(), todo.clone());
+        let hover = cx.theme().accent.opacity(0.6);
         h_flex()
             .w_full()
             .min_w_0()
             .gap_3()
-            .px_4()
+            .px_3()
             .py_3()
-            .border_1()
-            .border_color(cx.theme().border)
             .rounded_lg()
+            .hover(|el| el.bg(hover))
             .child(
                 v_flex()
                     .flex_1()
@@ -1028,6 +1017,7 @@ fn section_header(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     h_flex()
+        .px_3()
         .gap_3()
         .child(
             div()
@@ -1050,6 +1040,8 @@ fn section_header(
 
 fn group_title(label: &str, count: usize, cx: &mut Context<Workspace>) -> AnyElement {
     div()
+        .px_3()
+        .pt_1()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(cx.theme().muted_foreground)

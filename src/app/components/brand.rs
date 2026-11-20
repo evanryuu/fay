@@ -13,18 +13,6 @@ const SEEDS: usize = 3;
 const MOTION_DURATION: Duration = Duration::from_millis(620);
 const BOIL_DURATION: Duration = Duration::from_millis(140);
 
-/// The shared, embedded sidebar mark. GPUI caches the decoded image by its ID.
-pub fn mark() -> Arc<Image> {
-    static MARK: OnceLock<Arc<Image>> = OnceLock::new();
-    MARK.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../../assets/brand/fay-mark.png").to_vec(),
-        ))
-    })
-    .clone()
-}
-
 /// A reversible hover illustration. Animation frames are requested only while
 /// this view is rendered, so leaving the welcome page cannot leave a timer alive.
 pub struct PuppyIllustration {

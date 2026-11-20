@@ -7,36 +7,18 @@ impl Workspace {
             .size_full()
             .min_h_0()
             .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(view.task.title().to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(if view.task.is_finished() {
-                                        "已完成并归档 · 对话记录只读"
-                                    } else {
-                                        "已归档 · 对话记录只读"
-                                    }),
-                            ),
-                    )
-                    .child(self.rename_action(ix, cx))
-                    .child(
+                self.page_header(
+                    self.conversation_heading(
+                        &view.task,
+                        Some(if view.task.is_finished() {
+                            "已完成并归档 · 只读"
+                        } else {
+                            "已归档 · 只读"
+                        }),
+                        cx,
+                    ),
+                    [
+                        self.more_menu(ix, cx).into_any_element(),
                         Button::new("unarchive-conversation")
                             .outline()
                             .small()
@@ -46,10 +28,13 @@ impl Workspace {
                                 move |this, _, window, cx| {
                                     this.unarchive_conversation(&id, window, cx)
                                 }
-                            })),
-                    ),
+                            }))
+                            .into_any_element(),
+                    ],
+                    cx,
+                ),
             )
-            .child(div().flex_1().min_h_0().p_4().when_some(
+            .child(div().flex_1().min_h_0().px_5().py_4().when_some(
                 view.archive_preview.clone(),
                 |el, editor| {
                     el.child(
