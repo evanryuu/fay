@@ -878,7 +878,6 @@ impl Workspace {
                             if this.selected.as_deref() == Some(id.as_str()) {
                                 this.archived = true;
                                 this.inbox = false;
-                                this.project_filter = None;
                                 this.focus.focus(window, cx);
                                 this.load_archive(ix, window, cx);
                             }

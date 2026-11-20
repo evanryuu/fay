@@ -1,4 +1,5 @@
 use crate::workspace::*;
+use gpui_kit::component::menu::DropdownMenu;
 
 impl Workspace {
     pub(crate) fn task_content(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -37,10 +38,28 @@ impl Workspace {
                 |el| {
                     el.child(
                         v_flex()
-                            .p_4()
-                            .gap_3()
-                            .items_start()
-                            .child(if view.task.imported() { "这是导入的历史会话。打开后会在原目录恢复 CLI，不会创建新的 worktree。" } else { "会话已停止，worktree 和 CLI 历史记录已保留。" })
+                            .flex_1()
+                            .min_h_0()
+                            .items_center()
+                            .justify_center()
+                            .gap_4()
+                            .p_8()
+                            .child(
+                                Icon::new(IconName::SquareTerminal)
+                                    .size_8()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .max_w(rems(28.))
+                                    .text_center()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if view.task.imported() {
+                                        "这是导入的历史会话。打开后会在原目录恢复 CLI，不会创建新的 worktree。"
+                                    } else {
+                                        "会话已停止，worktree 和 CLI 历史记录都还在。"
+                                    }),
+                            )
                             .child(
                                 Button::new("resume-agent")
                                     .primary()
@@ -138,225 +157,149 @@ impl Workspace {
         } else {
             main
         };
+        let show_code = view.show_code;
+        let terminal_shown = view.shown_terminal().is_some();
+        let status = view.task.status();
+        let actions = vec![
+            div()
+                .flex_shrink_0()
+                .when(status.active(), |el| {
+                    el.child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .children(status::row_indicator(
+                                status,
+                                false,
+                                false,
+                                self.window_active,
+                                cx.theme(),
+                            ))
+                            .child(status.label()),
+                    )
+                })
+                .into_any_element(),
+            div()
+                .min_w_0()
+                .children(self.linked_items_line(view.task.id(), cx))
+                .into_any_element(),
+            h_flex()
+                .flex_shrink_0()
+                .gap_0p5()
+                .child(
+                    Button::new("toggle-code")
+                        .ghost()
+                        .small()
+                        .icon(IconName::PanelRight)
+                        .selected(show_code)
+                        .toggled(show_code)
+                        .accessibility_label(if show_code {
+                            "收起文件与编辑器"
+                        } else {
+                            "打开文件与编辑器"
+                        })
+                        .tooltip("文件与编辑器")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(ix) = this.index() {
+                                this.tasks[ix].show_code = !this.tasks[ix].show_code;
+                                if this.tasks[ix].show_code {
+                                    let id = this.tasks[ix].task.id().to_owned();
+                                    this.refresh_files(id, window, cx);
+                                }
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("toggle-terminal")
+                        .ghost()
+                        .small()
+                        .icon(IconName::SquareTerminal)
+                        .selected(terminal_shown)
+                        .toggled(terminal_shown)
+                        .disabled(!terminal_shown && (view.archiving || view.task.is_archived()))
+                        .accessibility_label(if terminal_shown {
+                            "收起终端"
+                        } else {
+                            "打开终端"
+                        })
+                        .tooltip(if terminal_shown {
+                            "收起终端，里面的进程继续运行"
+                        } else {
+                            "在工作目录打开终端"
+                        })
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx)),
+                        ),
+                )
+                .child(self.more_menu(ix, cx))
+                .into_any_element(),
+        ];
         v_flex()
             .size_full()
             .min_h_0()
-            .child(
-                h_flex()
-                    .px_4()
-                    .h(rems(3.5))
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(self.conversation_heading(&view.task, cx))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{}  ·  {}  ·  {}",
-                                        view.task.agent().label(),
-                                        view.task.branch(),
-                                        view.task.status().label()
-                                    )),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_shrink_0()
-                            .items_end()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(
-                                                Button::new("toggle-code")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::PanelRight)
-                                                    .selected(view.show_code)
-                                                    .toggled(view.show_code)
-                                                    .accessibility_label(if view.show_code {
-                                                        "收起文件与编辑器"
-                                                    } else {
-                                                        "打开文件与编辑器"
-                                                    })
-                                                    .tooltip(if view.show_code {
-                                                        "收起文件与编辑器"
-                                                    } else {
-                                                        "文件与编辑器"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            if let Some(ix) = this.index() {
-                                                                this.tasks[ix].show_code =
-                                                                    !this.tasks[ix].show_code;
-                                                                if this.tasks[ix].show_code {
-                                                                    let id = this.tasks[ix]
-                                                                        .task
-                                                                        .id()
-                                                                        .to_owned();
-                                                                    this.refresh_files(
-                                                                        id, window, cx,
-                                                                    );
-                                                                }
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("toggle-terminal")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::SquareTerminal)
-                                                    .selected(view.shown_terminal().is_some())
-                                                    .toggled(view.shown_terminal().is_some())
-                                                    .disabled(
-                                                        !view.shown_terminal().is_some()
-                                                            && (view.archiving
-                                                                || view.task.is_archived()),
-                                                    )
-                                                    .accessibility_label(
-                                                        if view.shown_terminal().is_some() {
-                                                            "收起终端"
-                                                        } else {
-                                                            "打开终端"
-                                                        },
-                                                    )
-                                                    .tooltip(if view.shown_terminal().is_some() {
-                                                        "收起终端，里面的进程继续运行"
-                                                    } else {
-                                                        "在工作目录打开终端"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.toggle_terminal(window, cx)
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(self.rename_action(ix, cx))
-                                            .child(self.pending_action(ix, cx))
-                                            .child(
-                                                Button::new("copy-worktree")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Copy)
-                                                    .accessibility_label("复制工作目录路径")
-                                                    .tooltip("复制工作目录路径")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(ix) = this.index() {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    this.tasks[ix]
-                                                                        .task
-                                                                        .worktree()
-                                                                        .to_string_lossy()
-                                                                        .into_owned(),
-                                                                ),
-                                                            );
-                                                        }
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(
-                                                Button::new("finish-conversation")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::CircleCheck)
-                                                    .accessibility_label("完成并归档…")
-                                                    .tooltip("完成并归档…")
-                                                    .disabled(view.archiving)
-                                                    .on_click(cx.listener({
-                                                        let id = view.task.id().to_owned();
-                                                        move |this, _, window, cx| {
-                                                            this.request_archive(
-                                                                &id,
-                                                                Closure::Completed,
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("archive-conversation")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(gpui_kit::assets::IconName::Archive)
-                                                    .accessibility_label("归档…")
-                                                    .tooltip("归档…")
-                                                    .disabled(view.archiving)
-                                                    .on_click(cx.listener({
-                                                        let id = view.task.id().to_owned();
-                                                        move |this, _, window, cx| {
-                                                            this.request_archive(
-                                                                &id,
-                                                                Closure::Archived,
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        }
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            .children(self.linked_items_line(view.task.id(), cx)),
-                    ),
-            )
+            .child(self.page_header(self.conversation_heading(&view.task, None, cx), actions, cx))
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 
-    pub(crate) fn conversation_heading(&self, task: &AgentTask, cx: &Context<Self>) -> AnyElement {
+    /// 会话类页面共用的单行头部：左边标题和来源，右边操作；高度固定，切换会话时不跳
+    pub(crate) fn page_header(
+        &self,
+        heading: AnyElement,
+        actions: impl IntoIterator<Item = AnyElement>,
+        cx: &Context<Self>,
+    ) -> Div {
+        h_flex()
+            .h_12()
+            .flex_shrink_0()
+            .pl_5()
+            .pr_3()
+            .gap_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1().min_w_0().child(heading))
+            .children(actions)
+    }
+
+    /// 「⋯」菜单和侧栏右键菜单是同一份，改一处两边都变
+    pub(crate) fn more_menu(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        Button::new("conversation-more")
+            .ghost()
+            .small()
+            .icon(IconName::Ellipsis)
+            .accessibility_label("会话操作")
+            .dropdown_menu_with_anchor(Anchor::TopRight, self.conversation_menu(ix, cx))
+    }
+
+    /// 标题后面跟着目录和分支；note 替换分支位置，用在归档、外部这类没有分支可看的页面
+    pub(crate) fn conversation_heading(
+        &self,
+        task: &AgentTask,
+        note: Option<&str>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         // Use the CLI cwd, not the repository or the containing checkout.
         let path = task.worktree().to_string_lossy().into_owned();
-        let label = if path.chars().count() > 48 {
-            let tail = task
-                .worktree()
-                .components()
-                .rev()
-                .take(2)
-                .collect::<Vec<_>>();
-            format!(
-                "…/{}",
-                tail.into_iter()
-                    .rev()
-                    .map(|part| part.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/")
-            )
-        } else {
-            path.clone()
-        };
+        let directory = task
+            .worktree()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
         let parent = task.parent().and_then(|id| {
             self.tasks
                 .iter()
                 .find(|view| view.task.id() == id)
                 .map(|view| (id.to_owned(), view.task.title().to_owned()))
         });
+        let muted = cx.theme().muted_foreground;
         h_flex()
             .min_w_0()
             .gap_3()
             .child(
                 div()
-                    .max_w(relative(0.5))
+                    .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(task.title().to_owned()),
@@ -376,49 +319,38 @@ impl Workspace {
             .child(
                 h_flex()
                     .id("conversation-working-directory")
-                    .flex_1()
-                    .min_w_0()
+                    .flex_shrink_0()
+                    .max_w(rems(14.))
                     .gap_1()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(muted)
                     .child(Icon::new(IconName::FolderClosed).size_3p5().flex_shrink_0())
-                    .child(div().min_w_0().truncate().child(label))
+                    .child(div().min_w_0().truncate().child(directory))
                     .tooltip(move |window, cx| {
                         tooltip::Tooltip::new(format!("终端工作目录：{path}")).build(window, cx)
                     }),
             )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(muted)
+                    .when(note.is_none(), |el| {
+                        el.child(
+                            Icon::new(gpui_kit::assets::IconName::GitBranch)
+                                .size_3p5()
+                                .flex_shrink_0(),
+                        )
+                    })
+                    .child(
+                        div().min_w_0().truncate().child(
+                            note.map(str::to_owned)
+                                .unwrap_or_else(|| task.branch().to_owned()),
+                        ),
+                    ),
+            )
             .into_any_element()
-    }
-
-    pub(crate) fn rename_action(&self, ix: usize, cx: &mut Context<Self>) -> Button {
-        let id = self.tasks[ix].task.id().to_owned();
-        Button::new("rename-conversation")
-            .ghost()
-            .small()
-            .icon(gpui_kit::assets::IconName::Pencil)
-            .accessibility_label("重命名会话…")
-            .tooltip("重命名会话…")
-            .on_click(cx.listener(move |this, _, window, cx| this.request_rename(&id, window, cx)))
-    }
-
-    pub(crate) fn pending_action(&self, ix: usize, cx: &mut Context<Self>) -> Button {
-        let task = &self.tasks[ix].task;
-        let id = task.id().to_owned();
-        let pending = task.needs_attention();
-        let label = if pending {
-            "标记已处理"
-        } else {
-            "加入待处理"
-        };
-        Button::new(SharedString::from(format!("pending-action-{id}")))
-            .ghost()
-            .small()
-            .icon(IconName::Inbox)
-            .selected(pending)
-            .toggled(pending)
-            .accessibility_label(label)
-            .tooltip(label)
-            .disabled(self.tasks[ix].archiving || task.is_archived())
-            .on_click(cx.listener(move |this, _, _, cx| this.set_pending(&id, !pending, cx)))
     }
 }

@@ -12,7 +12,9 @@ gpui_kit::assets::icon_assets!(
         ListTodo,
         Mic,
         Bell,
-        Check
+        Check,
+        SquarePen,
+        GitBranch
     ]
 );
 
@@ -69,6 +71,12 @@ mod tests {
             IconName::RefreshCw,
             IconName::Bell,
             IconName::Check,
+            IconName::SquarePen,
+            IconName::GitBranch,
+            IconName::Settings2,
+            IconName::Ellipsis,
+            IconName::ArrowLeft,
+            IconName::CircleAlert,
         ] {
             assert!(!FayAssets.load(&icon.path()).unwrap().unwrap().is_empty());
         }

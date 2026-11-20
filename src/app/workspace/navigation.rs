@@ -1,39 +1,6 @@
 use super::*;
 
 impl Workspace {
-    pub(crate) fn switch_worktree(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.project_filter = self
-            .tasks
-            .iter()
-            .find(|view| view.task.checkout() == path)
-            .and_then(|view| view.task.repository().map(Path::to_path_buf));
-        let selected = self.tabs.switch(
-            &path,
-            self.ordered_tasks()
-                .into_iter()
-                .map(|ix| &self.tasks[ix].task),
-            self.archived,
-        );
-        self.worktree_filter = Some(path);
-        if let Some(id) = selected {
-            self.inbox = false;
-            self.select(id, window, cx);
-        } else {
-            self.selected = None;
-            self.show_form = false;
-            self.searching = false;
-            self.inbox = false;
-            self.todos_open = false;
-            self.focus.focus(window, cx);
-            cx.notify();
-        }
-    }
-
     pub(crate) fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.tabs.close(id);
         if self.selected.as_deref() == Some(id) {
@@ -92,11 +59,9 @@ impl Workspace {
             self.archived = task.is_archived();
             self.tabs
                 .open(&task, self.tasks.iter().map(|view| &view.task));
-            self.worktree_filter = Some(task.checkout().to_path_buf());
             self.project_filter = task.repository().map(Path::to_path_buf);
-            if let Some(project) = &self.project_filter {
-                self.expanded_projects.insert(project.clone());
-            }
+            self.collapsed_projects
+                .remove(task.repository().unwrap_or(Path::new("")));
             if let Some(index) = self.tabs.ids().iter().position(|tab| tab == &id) {
                 self.tab_scroll.scroll_to_item(index);
             }
@@ -161,10 +126,8 @@ impl Workspace {
         }
         self.searching = false;
         self.show_form = true;
-        self.worktree_filter = None;
         self.inbox = false;
         self.todos_open = false;
-        self.archived = false;
         self.error = None;
         if let Some(project) = &self.project_filter {
             let path = project.to_string_lossy().into_owned();

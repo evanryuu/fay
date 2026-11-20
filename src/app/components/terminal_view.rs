@@ -573,70 +573,54 @@ impl Render for TerminalView {
             .size_full()
             .min_h_0()
             .bg(cx.theme().background)
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_1()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if self.terminal.closed() {
-                                "终端 · 已退出"
-                            } else {
-                                "终端 · 原生 CLI"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("terminal-help")
-                            .flex()
-                            .size_5()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(IconName::Info)
-                                    .size_3p5()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(
-                                    "双击选词，三击选行\n⌘C 复制，⌘V 粘贴\n按住 Option 点击打开链接",
-                                )
-                                .build(window, cx)
-                            }),
-                    )
-                    .child(
-                        Button::new("terminal-interrupt")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Square)
-                            .accessibility_label("中断，发送 Ctrl-C")
-                            .tooltip("中断（Ctrl-C）")
-                            .disabled(self.terminal.closed())
-                            .on_click(cx.listener(|this, _, _, cx| this.write(&[3], cx))),
-                    )
-                    .child(
-                        Button::new("terminal-copy")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Copy)
-                            .accessibility_label("复制终端全部输出")
-                            .tooltip("复制终端全部输出")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    this.terminal.screen().join("\n"),
-                                ))
-                            })),
-                    )
-                    .when(self.hideable, |el| {
-                        el.child(
+            // 会话终端没有标题条：中断和复制全部输出在右键菜单里；可收起的工作目录终端才需要这一条
+            .when(self.hideable, |el| {
+                el.child(
+                    h_flex()
+                        .h_8()
+                        .flex_shrink_0()
+                        .pl_5()
+                        .pr_2()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if self.terminal.closed() {
+                                    "终端 · 已退出"
+                                } else {
+                                    "终端"
+                                }),
+                        )
+                        .child(
+                            Button::new("terminal-interrupt")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Square)
+                                .accessibility_label("中断，发送 Ctrl-C")
+                                .tooltip("中断（Ctrl-C）")
+                                .disabled(self.terminal.closed())
+                                .on_click(cx.listener(|this, _, _, cx| this.write(&[3], cx))),
+                        )
+                        .child(
+                            Button::new("terminal-copy")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .accessibility_label("复制终端全部输出")
+                                .tooltip("复制终端全部输出")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        this.terminal.screen().join("\n"),
+                                    ))
+                                })),
+                        )
+                        .child(
                             Button::new("terminal-hide")
                                 .ghost()
                                 .xsmall()
@@ -644,9 +628,9 @@ impl Render for TerminalView {
                                 .accessibility_label("收起终端")
                                 .tooltip("收起终端，里面的进程继续运行")
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(Hide))),
-                        )
-                    }),
-            )
+                        ),
+                )
+            })
             .child(
                 v_flex()
                     .id("terminal-screen")
@@ -656,7 +640,8 @@ impl Render for TerminalView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .px_4()
+                    .pl_5()
+                    .pr_3()
                     .py_3()
                     .overflow_hidden()
                     .track_focus(&self.focus)
@@ -709,6 +694,11 @@ impl Render for TerminalView {
                         let copy_view = menu_view.clone();
                         let paste_view = menu_view.clone();
                         let select_view = menu_view.clone();
+                        let copy_all_view = menu_view.clone();
+                        let interrupt_view = menu_view.clone();
+                        let closed = menu_view
+                            .read_with(cx, |this, _| this.terminal.closed())
+                            .unwrap_or(true);
                         menu.item(PopupMenuItem::new("复制").disabled(!can_copy).on_click(
                             move |_, window, cx| {
                                 let _ = copy_view.update(cx, |this, cx| {
@@ -732,6 +722,28 @@ impl Render for TerminalView {
                                 this.select_all(cx);
                             });
                         }))
+                        .item(
+                            PopupMenuItem::new("复制屏幕内容").on_click(move |_, _, cx| {
+                                let _ = copy_all_view.update(cx, |this, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        this.terminal.screen().join("\n"),
+                                    ))
+                                });
+                            }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("中断（Ctrl-C）")
+                                .disabled(closed)
+                                .on_click(move |_, window, cx| {
+                                    let _ = interrupt_view.update(cx, |this, cx| {
+                                        this.focus.focus(window, cx);
+                                        this.write(&[3], cx);
+                                    });
+                                }),
+                        )
+                        .separator()
+                        .label("双击选词，三击选行，按住 Option 点击打开链接")
                     })
                     .child(
                         // One padded viewport owns text, PTY sizing and IME coordinates.

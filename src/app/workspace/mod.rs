@@ -6,11 +6,7 @@ use crate::{
         UseLightAppearance, VoiceInput,
     },
     appearance::Appearance,
-    components::{
-        brand::{self, PuppyIllustration},
-        status,
-        terminal_view::TerminalView,
-    },
+    components::{brand::PuppyIllustration, status, terminal_view::TerminalView},
     notifications::{self, Ticket},
 };
 use fay::{
@@ -20,7 +16,7 @@ use fay::{
     integrations::external::{self, ClaudeEvent, Monitor},
     session::{
         history,
-        naming::{checkout_name, conversation_title, directory_conversation},
+        naming::{conversation_title, directory_conversation},
         search,
         tabs::ConversationTabs,
         task::{AgentKind, Closure, Status, Task as AgentTask},
@@ -161,8 +157,10 @@ pub struct Workspace {
     selected: Option<String>,
     tabs: ConversationTabs,
     tab_scroll: ScrollHandle,
-    worktree_filter: Option<PathBuf>,
-    expanded_projects: BTreeSet<PathBuf>,
+    /// 侧栏里收起的项目；默认全部展开
+    collapsed_projects: BTreeSet<PathBuf>,
+    /// 侧栏里点过「显示其余」、列出全部会话的项目
+    expanded_lists: BTreeSet<PathBuf>,
     show_form: bool,
     new_options_open: bool,
     inbox: bool,
@@ -172,7 +170,6 @@ pub struct Workspace {
     trackers: Trackers,
     archived: bool,
     project_filter: Option<PathBuf>,
-    projects_open: bool,
     history_importing: bool,
     history_status: Option<String>,
     external_enabled: bool,
@@ -198,10 +195,25 @@ pub struct Workspace {
     appearance: Appearance,
     window_active: bool,
     sidebar: Entity<Part>,
-    conversation_list: Entity<Part>,
     page: Entity<Part>,
     _subscriptions: Vec<Subscription>,
     notification_retries: Vec<Ticket>,
+}
+
+/// 侧栏宽度，标题栏左段和侧栏共用这一个值才能对齐
+pub(crate) const SIDEBAR_REMS: f32 = 16.5;
+
+/// 缩进成圆角卡片：贴边的底色会盖住主面板左上角的圆角
+fn banner(cx: &App) -> Div {
+    h_flex()
+        .mx_3()
+        .mt_3()
+        .px_3()
+        .py_2()
+        .gap_3()
+        .rounded(cx.theme().radius_lg)
+        .bg(cx.theme().muted)
+        .text_sm()
 }
 
 /// GPUI 会连带重画所有祖先视图，缓存后的区域只在 Workspace 通知或自身动画时重建；缓存视图的尺寸只看样式，所以只能用在由父级撑开的区域
@@ -316,9 +328,23 @@ impl Workspace {
             }
         })
         .detach();
+        // 侧栏和列表里的「5分钟」只在重画时更新，窗口在前台时每分钟重画一次
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                smol::Timer::after(std::time::Duration::from_secs(60)).await;
+                let alive = this.update_in(cx, |_, window, cx| {
+                    if window.is_window_active() {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let workspace = cx.entity();
         let sidebar = Part::new(&workspace, |this, cx| this.sidebar(cx), cx);
-        let conversation_list = Part::new(&workspace, |this, cx| this.conversation_list(cx), cx);
         let page = Part::new(&workspace, |this, cx| this.page(cx), cx);
         let trackers = Trackers::detect(&store);
         let mut this = Self {
@@ -336,8 +362,8 @@ impl Workspace {
             selected: None,
             tabs: ConversationTabs::default(),
             tab_scroll: ScrollHandle::new(),
-            worktree_filter: None,
-            expanded_projects: BTreeSet::new(),
+            collapsed_projects: BTreeSet::new(),
+            expanded_lists: BTreeSet::new(),
             show_form: false,
             new_options_open: false,
             inbox: false,
@@ -347,7 +373,6 @@ impl Workspace {
             trackers,
             archived: false,
             project_filter: None,
-            projects_open: true,
             history_importing: false,
             history_status: None,
             external_enabled: false,
@@ -386,7 +411,6 @@ impl Workspace {
             appearance,
             window_active: window.is_window_active(),
             sidebar,
-            conversation_list,
             page,
             _subscriptions: vec![],
             notification_retries: vec![],
@@ -646,8 +670,9 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .items_stretch()
+                    .bg(cx.theme().sidebar)
                     .child(
-                        div().w_72().flex_shrink_0().child(
+                        div().w(rems(SIDEBAR_REMS)).flex_shrink_0().child(
                             self.sidebar
                                 .clone()
                                 .cached(StyleRefinement::default().size_full()),
@@ -658,17 +683,35 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .bg(cx.theme().background)
+                            .border_l_1()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .rounded_tl(cx.theme().radius_lg)
                             .when_some(self.update_banner(cx), |el, text| {
                                 let switching = self.daemon_upgrading;
                                 let confirm = !self.switch_effects(cx).is_empty();
                                 el.child(
-                                    h_flex()
-                                        .p_3()
-                                        .gap_2()
-                                        .bg(cx.theme().muted)
-                                        .child(div().flex_1().child(text))
+                                    banner(cx)
+                                        .child(
+                                            Icon::new(IconName::Info)
+                                                .size_4()
+                                                .flex_shrink_0()
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(div().flex_1().min_w_0().child(text))
                                         .when(!switching, |el| {
                                             el.child(
+                                                Button::new("dismiss-update")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("收起")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.update_banner_hidden = true;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
                                                 Button::new("switch-daemon")
                                                     .outline()
                                                     .small()
@@ -683,29 +726,19 @@ impl Render for Workspace {
                                                         },
                                                     )),
                                             )
-                                        })
-                                        .when(!switching, |el| {
-                                            el.child(
-                                                Button::new("dismiss-update")
-                                                    .ghost()
-                                                    .small()
-                                                    .label("收起")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.update_banner_hidden = true;
-                                                        cx.notify();
-                                                    })),
-                                            )
                                         }),
                                 )
                             })
                             .when_some(self.error.clone(), |el, error| {
                                 el.child(
-                                    h_flex()
-                                        .p_3()
-                                        .gap_2()
-                                        .bg(cx.theme().muted)
-                                        .text_color(cx.theme().danger)
-                                        .child(div().flex_1().child(error))
+                                    banner(cx)
+                                        .child(
+                                            Icon::new(IconName::CircleAlert)
+                                                .size_4()
+                                                .flex_shrink_0()
+                                                .text_color(cx.theme().danger),
+                                        )
+                                        .child(div().flex_1().min_w_0().child(error))
                                         .child(
                                             Button::new("dismiss-error")
                                                 .ghost()
@@ -763,7 +796,7 @@ impl Workspace {
                 .child(self.puppy.clone())
                 .child(
                     div()
-                        .text_2xl()
+                        .text_xl()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("让 Agent 在独立 worktree 中工作"),
                 )
@@ -771,15 +804,34 @@ impl Workspace {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("创建任务，复用本机 CLI，随时查看代码和运行结果。"),
+                        .child("用本机的 Claude Code、Codex 或 pi，随时查看代码和运行结果。"),
                 )
                 .child(
-                    Button::new("first-task")
-                        .primary()
-                        .label("新会话")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
+                    h_flex()
+                        .pt_2()
+                        .gap_2()
+                        .child(
+                            Button::new("first-task")
+                                .primary()
+                                .label("新会话")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.new_conversation(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("welcome-search")
+                                .outline()
+                                .label("搜索会话")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_search(window, cx)),
+                                ),
                         ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("⌘N 新会话 · ⌘K 搜索 · ⌘W 关闭标签"),
                 )
                 .into_any_element()
         };
