@@ -211,6 +211,11 @@ fn dto(view: &View) -> Value {
         "running": view.running(),
         "attached": view.terminal.is_some(),
         "shell": view.shell_open(),
+        "shellAttached": view.shell.is_some(),
+        // 原会话文件没了的导入会话恢复不了 CLI，会话页改为显示保存的正文
+        "launchBlocked": create::check_launch(task).is_err(),
+        "worktreeExists": task.worktree().exists(),
+        "repositoryExists": task.repository().is_some_and(|path| path.exists()),
         "shellRun": view.shell_run,
         "run": view.run,
         "archiving": view.archiving,
@@ -901,7 +906,7 @@ impl Fay {
                     ThreadsafeFunctionCallMode::NonBlocking,
                 );
             }
-            // 后台服务在终端进程退出时断开订阅；工作目录终端没有 Agent 事件，要靠这里刷新界面
+            // 终端关闭时输出流结束；工作目录终端没有 Agent 事件，要靠这里刷新界面
             Fay::send(&emit, state_ref.lock().unwrap().snapshot());
         });
         Ok(Some(replay.into()))
@@ -936,6 +941,36 @@ impl Fay {
         };
         if let Some(terminal) = terminal {
             terminal.resize(rows as u16, cols as u16).map_err(error)?;
+        }
+        Ok(())
+    }
+
+    /// 滚轮交给后台服务里的终端：CLI 开着鼠标模式时发鼠标报告，备用屏幕里发方向键；`modifiers` 第 1 位 Shift、第 2 位 Option、第 3 位 Control
+    #[napi]
+    pub fn wheel(
+        &self,
+        key: String,
+        lines: i32,
+        row: u32,
+        col: u32,
+        modifiers: u32,
+    ) -> napi::Result<()> {
+        let (id, shell) = pane_key(&key);
+        let terminal = {
+            let mut state = self.lock();
+            state.index(id).and_then(|ix| state.views[ix].pane(shell).0)
+        };
+        if let Some(terminal) = terminal {
+            terminal
+                .scroll_wheel(
+                    lines,
+                    row as usize,
+                    col as usize,
+                    modifiers & 1 != 0,
+                    modifiers & 2 != 0,
+                    modifiers & 4 != 0,
+                )
+                .map_err(error)?;
         }
         Ok(())
     }

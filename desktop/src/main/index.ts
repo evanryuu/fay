@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { BrowserWindow, Menu, Notification, app, dialog, ipcMain, shell } from 'electron';
+import { BrowserWindow, Menu, Notification, app, dialog, ipcMain, nativeTheme, shell } from 'electron';
 import type { Command, Draft, FayEvent } from '../shared/types';
 import { fayExecutable, loadNative, type NativeFay } from './native';
 
@@ -37,7 +37,10 @@ function notify(event: Extract<FayEvent, { kind: 'notice' }>) {
   });
   notice.on('failed', (_e, reason) => {
     unsent.set(event.tag, event);
-    send('fay:event', { kind: 'error', message: `无法发送系统通知：${reason}` });
+    send('fay:event', {
+      kind: 'error',
+      message: `无法发送系统通知：${reason}。请在系统设置 → 通知中允许 Fay 通知；返回 Fay 后会重试未读任务的通知`,
+    });
   });
   notice.show();
   notices.set(event.tag, notice);
@@ -76,23 +79,24 @@ function controller(): NativeFay {
 function registerIpc() {
   handle('snapshot', () => JSON.parse(controller().snapshot()));
   handle('attach', (id: string) => controller().attach(id));
-  // 终端进程退出或后台服务断开后写入会失败；只告诉界面，不能变成主进程的未捕获异常
-  const terminalError = (error: unknown) =>
-    send('fay:event', { kind: 'error', message: error instanceof Error ? error.message : String(error) });
-  ipcMain.on('write', (_e, id: string, data: string, binary: boolean) => {
+  // 终端进程退出或后台服务断开后写入会失败：原因显示在那个终端下面，不能变成主进程的未捕获异常
+  const failing = new Set<string>();
+  const terminal = (key: string, run: () => void) => {
     try {
-      fay?.write(id, Buffer.from(data, binary ? 'latin1' : 'utf8'));
+      run();
+      if (failing.delete(key)) send('fay:event', { kind: 'terminalError', key, message: null });
     } catch (error) {
-      terminalError(error);
+      failing.add(key);
+      send('fay:event', { kind: 'terminalError', key, message: error instanceof Error ? error.message : String(error) });
     }
-  });
-  ipcMain.on('resize', (_e, id: string, cols: number, rows: number) => {
-    try {
-      fay?.resize(id, cols, rows);
-    } catch (error) {
-      terminalError(error);
-    }
-  });
+  };
+  ipcMain.on('write', (_e, id: string, data: string, binary: boolean) =>
+    terminal(id, () => fay?.write(id, Buffer.from(data, binary ? 'latin1' : 'utf8'))),
+  );
+  ipcMain.on('resize', (_e, id: string, cols: number, rows: number) => terminal(id, () => fay?.resize(id, cols, rows)));
+  ipcMain.on('wheel', (_e, key: string, lines: number, row: number, col: number, shift: boolean, alt: boolean, control: boolean) =>
+    terminal(key, () => fay?.wheel(key, lines, row, col, (shift ? 1 : 0) | (alt ? 2 : 0) | (control ? 4 : 0))),
+  );
   ipcMain.on('setPalette', (_e, fg: number, bg: number, ansi: number[]) => fay?.setPalette(fg, bg, ansi));
   ipcMain.on('openConversation', (_e, id: string, resume: boolean) => fay?.openConversation(id, resume));
   ipcMain.on('resume', (_e, id: string) => fay?.resume(id));
@@ -195,8 +199,9 @@ function menu() {
         item('语音输入（⌘⇧Space）', undefined, { kind: 'voice' }),
         item('关闭会话标签', 'CmdOrCtrl+W', { kind: 'closeTab' }),
         item('重新打开关闭的会话标签', 'CmdOrCtrl+Shift+T', { kind: 'reopenTab' }),
-        item('下一个会话标签', 'Ctrl+Tab', { kind: 'nextTab' }),
-        item('上一个会话标签', 'Ctrl+Shift+Tab', { kind: 'previousTab' }),
+        // macOS 上 Ctrl+Tab 的菜单快捷键不可靠，按键由界面处理，菜单里只显示
+        { ...item('下一个会话标签', 'Ctrl+Tab', { kind: 'nextTab' }), registerAccelerator: false },
+        { ...item('上一个会话标签', 'Ctrl+Shift+Tab', { kind: 'previousTab' }), registerAccelerator: false },
         { type: 'separator' },
         {
           label: '外观',
@@ -240,7 +245,9 @@ function menu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-function createWindow() {
+function createWindow(appearance: string) {
+  // 和渲染进程用同一个保存值，窗口出现前的底色也对得上
+  const dark = appearance === 'dark' || (appearance === 'system' && nativeTheme.shouldUseDarkColors);
   window = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -249,7 +256,7 @@ function createWindow() {
     show: false,
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 14, y: 14 },
-    backgroundColor: '#f7f7f8',
+    backgroundColor: dark ? '#1b1b1d' : '#f7f7f8',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -272,8 +279,8 @@ function createWindow() {
     for (const event of [...unsent.values()]) notify(event);
   });
   window.on('closed', () => (window = null));
-  if (process.env.ELECTRON_RENDERER_URL) window.loadURL(process.env.ELECTRON_RENDERER_URL);
-  else window.loadFile(join(__dirname, '../renderer/index.html'));
+  if (process.env.ELECTRON_RENDERER_URL) window.loadURL(`${process.env.ELECTRON_RENDERER_URL}?appearance=${appearance}`);
+  else window.loadFile(join(__dirname, '../renderer/index.html'), { query: { appearance } });
 }
 
 /** 先写完状态再把事件交还后台服务，之后这个进程不再写数据库 */
@@ -288,7 +295,7 @@ app.whenReady().then(() => {
   fay = native.Fay.open(dataRoot(), fayExecutable(), onEvent, (id, data) => send('fay:output', id, data));
   registerIpc();
   menu();
-  createWindow();
+  createWindow(fay.appearance());
   fay.settleDaemon().catch((error: Error) => onEvent(JSON.stringify({ kind: 'error', message: error.message })));
 });
 

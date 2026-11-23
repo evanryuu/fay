@@ -15,6 +15,47 @@ interface Entry {
   /** 重放内容写进去之前到达的输出，写完重放再按顺序补上 */
   pending: Uint8Array[] | null;
   size: { cols: number; rows: number } | null;
+  /** CLI 打开了鼠标模式；xterm 自己不进这个模式，拖动始终是本地选中文字 */
+  mouse: boolean;
+}
+
+/** 鼠标报告相关的 DEC 私有模式：按键、拖动、移动，以及几种坐标编码 */
+const MOUSE_MODES = new Set([9, 1000, 1001, 1002, 1003, 1005, 1006, 1015]);
+
+/** 和 GPUI 版一样只把滚轮交给 CLI：拦下鼠标模式的开关，自己记住 CLI 要不要滚轮报告 */
+function trackMouse(term: Terminal, entry: Entry) {
+  const handler = (on: boolean) => (params: (number | number[])[]) => {
+    const modes = params.flat();
+    if (modes.some((mode) => MOUSE_MODES.has(mode) && mode !== 1005 && mode !== 1006 && mode !== 1015)) entry.mouse = on;
+    // 只含鼠标模式时整条拦下；混着别的模式时交给 xterm，少见，宁可让它也进鼠标模式
+    return modes.every((mode) => MOUSE_MODES.has(mode));
+  };
+  term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, handler(true));
+  term.parser.registerCsiHandler({ prefix: '?', final: 'l' }, handler(false));
+}
+
+/** 鼠标模式或备用屏幕里，滚轮交给后台服务的终端去发报告或方向键；其余时候 xterm 自己滚历史 */
+function forwardWheel(term: Terminal, entry: Entry, key: string) {
+  let remainder = 0;
+  entry.host.addEventListener(
+    'wheel',
+    (event) => {
+      if (event.shiftKey || (!entry.mouse && term.buffer.active.type !== 'alternate')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const screen = entry.host.querySelector('.xterm-screen')?.getBoundingClientRect();
+      if (!screen) return;
+      const cellHeight = screen.height / term.rows;
+      remainder += event.deltaMode === 1 ? event.deltaY * cellHeight : event.deltaY;
+      const lines = Math.trunc(remainder / cellHeight);
+      if (lines === 0) return;
+      remainder -= lines * cellHeight;
+      const row = Math.max(0, Math.floor((event.clientY - screen.top) / cellHeight));
+      const col = Math.max(0, Math.floor(((event.clientX - screen.left) / screen.width) * term.cols));
+      fay.wheel(key, -lines, row, col, event.shiftKey, event.altKey, event.ctrlKey);
+    },
+    { capture: true, passive: false },
+  );
 }
 
 const entries = new Map<string, Entry>();
@@ -72,12 +113,12 @@ function theme() {
     cyan: color('cyan'),
     white: dark ? foreground : muted,
     brightBlack: muted,
-    brightRed: color('red'),
-    brightGreen: color('green'),
-    brightYellow: color('yellow'),
-    brightBlue: color('blue'),
-    brightMagenta: color('magenta'),
-    brightCyan: color('cyan'),
+    brightRed: color('bright-red'),
+    brightGreen: color('bright-green'),
+    brightYellow: color('bright-yellow'),
+    brightBlue: color('bright-blue'),
+    brightMagenta: color('bright-magenta'),
+    brightCyan: color('bright-cyan'),
     brightWhite: foreground,
   };
 }
@@ -147,6 +188,8 @@ function create(id: string, run: number | null): Entry {
     allowProposedApi: true,
     // Option 留给按词编辑和点击链接：Option 加字母发 ESC 前缀，和 GPUI 版一样
     macOptionIsMeta: true,
+    // 右键打开终端菜单，不顺手选中一个词
+    rightClickSelectsWord: false,
     theme: theme(),
     linkHandler: { activate: openWithOption },
   });
@@ -173,7 +216,9 @@ function create(id: string, run: number | null): Entry {
     },
     true,
   );
-  const entry: Entry = { run, term, fit, host, opened: false, webgl: null, pending: [], size: null };
+  const entry: Entry = { run, term, fit, host, opened: false, webgl: null, pending: [], size: null, mouse: false };
+  trackMouse(term, entry);
+  forwardWheel(term, entry, id);
   fay
     .attach(id)
     .then((replay) => {
@@ -251,6 +296,48 @@ export function show(id: string, run: number | null, container: HTMLElement): ()
 
 export function focus(id: string) {
   entries.get(id)?.term.focus();
+}
+
+export function hasSelection(key: string): boolean {
+  return entries.get(key)?.term.hasSelection() ?? false;
+}
+
+export function copySelection(key: string) {
+  const term = entries.get(key)?.term;
+  if (term?.hasSelection()) navigator.clipboard.writeText(term.getSelection());
+}
+
+export function selectAll(key: string) {
+  entries.get(key)?.term.selectAll();
+}
+
+/** 当前屏幕上看得到的每一行，去掉行尾空格 */
+export function screenText(key: string): string {
+  const term = entries.get(key)?.term;
+  if (!term) return '';
+  const buffer = term.buffer.active;
+  const lines: string[] = [];
+  for (let row = 0; row < term.rows; row++) lines.push(buffer.getLine(buffer.viewportY + row)?.translateToString(true) ?? '');
+  return lines.join('\n');
+}
+
+/** 和 ⌘V 一样：有文字就按粘贴发送（CLI 开着括号粘贴模式时会自动包上），只有图片时发 Ctrl-V */
+export async function paste(key: string) {
+  const term = entries.get(key)?.term;
+  if (!term) return;
+  const text = await navigator.clipboard.readText().catch(() => '');
+  if (text) {
+    term.paste(text);
+    return;
+  }
+  const items = await navigator.clipboard.read().catch(() => []);
+  if (items.some((item) => item.types.some((type) => type.startsWith('image/')))) fay.write(key, '\x16');
+}
+
+/** 剪贴板里有能粘贴的文字或图片 */
+export async function canPaste(): Promise<boolean> {
+  const items = await navigator.clipboard.read().catch(() => []);
+  return items.some((item) => item.types.some((type) => type === 'text/plain' || type.startsWith('image/')));
 }
 
 /** 会话被删掉或归档后丢掉它的 xterm */

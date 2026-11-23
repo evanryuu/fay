@@ -23,6 +23,11 @@ const SIDEBAR_WIDTH = 264;
 
 const CLOSED: Panels = { code: false, terminal: false };
 
+const initialAppearance: Appearance = (() => {
+  const value = new URLSearchParams(location.search).get('appearance');
+  return value === 'system' || value === 'dark' ? value : 'light';
+})();
+
 export function App() {
   const { snapshot, error, setError } = useSnapshot();
   const todos = useTodos();
@@ -38,7 +43,10 @@ export function App() {
   const [archivedView, setArchivedView] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
-  const [appearance, setAppearanceState] = useState<Appearance>('light');
+  // 主进程在网址里带上保存的外观，第一帧就用对的颜色，深色用户不会先看到一下浅色
+  const [appearance, setAppearanceState] = useState<Appearance>(initialAppearance);
+  const [searchKey, setSearchKey] = useState(0);
+  const [daemonErrorHidden, setDaemonErrorHidden] = useState(false);
   const [draft, setDraftState] = useState<Draft>({
     repository: '',
     prompt: '',
@@ -82,7 +90,7 @@ export function App() {
     const keep = new Set<string>();
     for (const task of tasks) {
       if (task.attached) keep.add(task.id);
-      if (task.shell) keep.add(`${task.id}#shell`);
+      if (task.shellAttached) keep.add(`${task.id}#shell`);
     }
     terminals.forget(keep);
     editors.forget(new Set(tasks.filter((task) => !task.archived).map((task) => task.id)));
@@ -160,6 +168,8 @@ export function App() {
       openSearch: () => {
         const { page } = latest.current;
         if (page !== 'search') setUnderSearch(page === 'new' || page === 'todos' ? 'conversation' : page);
+        // 已经在搜索页时再按 ⌘K 清空关键词、重新聚焦并更新正文
+        setSearchKey((value) => value + 1);
         setPage('search');
       },
       openInbox: () => setPage('inbox'),
@@ -309,13 +319,17 @@ export function App() {
       },
       toggleCode: (id) =>
         setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), code: !all[id]?.code } })),
+      hideTerminal: (id) => {
+        setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), terminal: false } }));
+        // 隐藏的终端仍持有焦点时快捷键会落空，把焦点交还给 Agent 终端
+        terminals.focus(id);
+      },
       toggleTerminal: async (id) => {
         const task = lookup(id);
         if (!task) return;
         const shown = latest.current.panels[id]?.terminal;
         if (task.shell && shown) {
-          setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), terminal: false } }));
-          terminals.focus(id);
+          actions.hideTerminal(id);
           return;
         }
         if (task.archiving || task.archived) return;
@@ -527,11 +541,24 @@ export function App() {
     [actions, setAppearance, requestQuit, voice],
   );
 
+  // Ctrl+Tab 切换标签：在终端之前截住，xterm 会把它当成 Tab 发给 CLI
+  useEffect(() => {
+    const down = async (event: KeyboardEvent) => {
+      if (event.key !== 'Tab' || !event.ctrlKey || event.metaKey || event.altKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const id = await fay.adjacentTab(event.shiftKey);
+      if (id) actions.openConversation(id);
+    };
+    window.addEventListener('keydown', down, true);
+    return () => window.removeEventListener('keydown', down, true);
+  }, [actions]);
+
   if (!snapshot) return <div className="h-full bg-sidebar" />;
 
   const covering = page !== 'conversation';
   const task = find(selected);
-  const shownError = error ?? snapshot.daemonError;
+  const shownError = error ?? (daemonErrorHidden ? null : snapshot.daemonError);
   let content;
   if (page === 'conversation')
     content = task ? (
@@ -582,6 +609,7 @@ export function App() {
   else if (page === 'search')
     content = (
       <Search
+        key={searchKey}
         snapshot={snapshot}
         now={now}
         onClose={() => {
@@ -673,17 +701,18 @@ export function App() {
               <Banner
                 tone="error"
                 actions={
-                  error && (
-                    <Button size="sm" onClick={() => setError(null)}>
-                      关闭
-                    </Button>
-                  )
+                  <Button size="sm" onClick={() => (error ? setError(null) : setDaemonErrorHidden(true))}>
+                    关闭
+                  </Button>
                 }
               >
                 {shownError}
               </Banner>
             )}
-            <div className="min-h-0 flex-1">{content}</div>
+            {/* 换页时淡入；会话页的终端不做，免得终端在动画期间看不清 */}
+            <div key={page === 'conversation' ? `conversation:${selected ?? ''}` : page} className={`min-h-0 flex-1 ${page === 'conversation' && task ? '' : 'page-enter'}`}>
+              {content}
+            </div>
           </main>
         </div>
       </div>

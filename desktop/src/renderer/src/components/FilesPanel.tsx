@@ -57,7 +57,7 @@ function Highlighted({ text, query }: { text: string; query: string }) {
 
 const row = 'flex h-7 w-full min-w-0 items-center gap-1 rounded px-2 text-left text-[13px] outline-none hover:bg-secondary-hover focus-visible:ring-2 focus-visible:ring-ring';
 
-export function FilesPanel({ id, focusSearch }: { id: string; focusSearch: number }) {
+export function FilesPanel({ id, focusSearch, status }: { id: string; focusSearch: number; status: string }) {
   const actions = useActions();
   const [files, setFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
@@ -77,6 +77,12 @@ export function FilesPanel({ id, focusSearch }: { id: string; focusSearch: numbe
       .finally(() => setLoading(false));
   };
   useEffect(refresh, [id]);
+  // Agent 跑完一轮可能改了文件，和 GPUI 版一样重新读一遍文件树
+  const previous = useRef(status);
+  useEffect(() => {
+    if (previous.current === 'Running' && status !== 'Running') refresh();
+    previous.current = status;
+  }, [status]);
 
   useEffect(() => {
     if (focusSearch === 0) return;

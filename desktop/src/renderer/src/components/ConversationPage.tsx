@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { DropdownMenu } from 'radix-ui';
-import { Ellipsis, FolderClosed, GitBranch, PanelRight, SquareTerminal, X } from 'lucide-react';
+import { ContextMenu, DropdownMenu } from 'radix-ui';
+import { ChevronDown, Copy, Ellipsis, FolderClosed, GitBranch, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
 import type { Conversation, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
@@ -10,7 +10,7 @@ import { ConversationDropdownItems } from './ConversationMenu';
 import { FilesPanel } from './FilesPanel';
 import { Split } from './Split';
 import { RowIndicator } from './status';
-import { Button, IconButton, Tip, menuContent } from './ui';
+import { Button, IconButton, Tip, menuContent, menuItem, menuLabel, menuSeparator } from './ui';
 
 /** 每个会话自己的面板开关，切换会话后保持原样 */
 export interface Panels {
@@ -143,13 +143,90 @@ function Transcript({ task, label }: { task: Conversation; label: string }) {
   );
 }
 
-function TerminalPane({ terminalKey, run, label }: { terminalKey: string; run: number | null; label: string }) {
+/** 终端的右键菜单，和 GPUI 版一样：复制粘贴、全选、复制屏幕内容、中断 */
+function TerminalPane({ terminalKey, run, label, alive }: { terminalKey: string; run: number | null; label: string; alive: boolean }) {
   const host = useRef<HTMLDivElement>(null);
+  const [menu, setMenu] = useState({ copy: false, paste: false });
+  const [failure, setFailure] = useState<string | null>(null);
+  useEffect(
+    () =>
+      fay.onEvent((event) => {
+        if (event.kind === 'terminalError' && event.key === terminalKey) setFailure(event.message);
+      }),
+    [terminalKey],
+  );
   useEffect(() => {
     if (!host.current) return;
     return terminals.show(terminalKey, run, host.current);
   }, [terminalKey, run]);
-  return <div ref={host} className="min-h-0 flex-1 overflow-hidden py-2 pl-4" aria-label={label} />;
+  const refocus = () => terminals.focus(terminalKey);
+  return (
+    <ContextMenu.Root
+      onOpenChange={async (open) => {
+        if (!open) return;
+        setMenu({ copy: terminals.hasSelection(terminalKey), paste: false });
+        const paste = await terminals.canPaste();
+        setMenu((current) => ({ ...current, paste }));
+      }}
+    >
+      <ContextMenu.Trigger asChild>
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div ref={host} className="min-h-0 flex-1 overflow-hidden py-2 pl-4" aria-label={label} />
+          {failure && (
+            <div role="alert" className="shrink-0 px-4 py-1 text-xs text-danger">
+              {failure}
+            </div>
+          )}
+        </div>
+      </ContextMenu.Trigger>
+      <ContextMenu.Portal>
+        <ContextMenu.Content className={menuContent} onCloseAutoFocus={(event) => event.preventDefault()}>
+          <ContextMenu.Item className={menuItem} disabled={!menu.copy} onSelect={() => (terminals.copySelection(terminalKey), refocus())}>
+            复制
+          </ContextMenu.Item>
+          <ContextMenu.Item className={menuItem} disabled={!menu.paste} onSelect={() => (terminals.paste(terminalKey), refocus())}>
+            粘贴
+          </ContextMenu.Item>
+          <ContextMenu.Separator className={menuSeparator} />
+          <ContextMenu.Item className={menuItem} onSelect={() => (terminals.selectAll(terminalKey), refocus())}>
+            全选
+          </ContextMenu.Item>
+          <ContextMenu.Item className={menuItem} onSelect={() => navigator.clipboard.writeText(terminals.screenText(terminalKey))}>
+            复制屏幕内容
+          </ContextMenu.Item>
+          <ContextMenu.Separator className={menuSeparator} />
+          <ContextMenu.Item className={menuItem} disabled={!alive} onSelect={() => (fay.write(terminalKey, '\x03'), refocus())}>
+            中断（Ctrl-C）
+          </ContextMenu.Item>
+          <ContextMenu.Separator className={menuSeparator} />
+          <ContextMenu.Label className={menuLabel}>双击选词，三击选行，按住 Option 点击打开链接</ContextMenu.Label>
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
+  );
+}
+
+/** 工作目录终端：标题栏说明进程有没有退出，带中断、复制全部和收起；进程退出后保留最后的画面 */
+function ShellPane({ task }: { task: Conversation }) {
+  const actions = useActions();
+  const key = `${task.id}#shell`;
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-8 shrink-0 items-center gap-1 border-b border-border pr-1 pl-4 text-xs text-muted-foreground">
+        <span className="flex-1">{task.shell ? '终端' : '终端 · 已退出'}</span>
+        <IconButton size="xs" label="中断（Ctrl-C）" disabled={!task.shell} onClick={() => fay.write(key, '\x03')}>
+          <OctagonX className="size-3.5" />
+        </IconButton>
+        <IconButton size="xs" label="复制屏幕内容" onClick={() => navigator.clipboard.writeText(terminals.screenText(key))}>
+          <Copy className="size-3.5" />
+        </IconButton>
+        <IconButton size="xs" label="收起终端" tip="收起终端，里面的进程继续运行" onClick={() => actions.hideTerminal(task.id)}>
+          <ChevronDown className="size-3.5" />
+        </IconButton>
+      </div>
+      <TerminalPane terminalKey={key} run={task.shellRun} label="工作目录终端" alive={task.shell} />
+    </div>
+  );
 }
 
 function EditorPane({ task, dirty, saving }: { task: Conversation; dirty: boolean; saving: boolean }) {
@@ -253,16 +330,21 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
   }
 
   const active = task.status === 'Running' || task.status === 'Waiting';
-  const shellShown = panels.terminal && task.shell;
+  const shellShown = panels.terminal && task.shellAttached;
   const conversation = (
     <div className="flex h-full min-h-0 flex-col">
-      {task.attached && <TerminalPane terminalKey={task.id} run={task.run} label="Agent 终端" />}
+      {task.attached && <TerminalPane terminalKey={task.id} run={task.run} label="Agent 终端" alive={task.running} />}
+      {!task.attached && task.launchBlocked && (
+        <div className="min-h-0 flex-1 px-5 py-4">
+          <Transcript task={task} label="历史会话缓存正文" />
+        </div>
+      )}
       {!task.running && <Stopped task={task} />}
     </div>
   );
   const code = (
     <Split key="code-panes" name="code-panes" direction="row" fixed="first" size={176} min={120} label="调整文件列表宽度">
-      <FilesPanel id={task.id} focusSearch={focusFileSearch} />
+      <FilesPanel id={task.id} focusSearch={focusFileSearch} status={task.status} />
       <EditorPane task={task} dirty={dirty} saving={saving} />
     </Split>
   );
@@ -311,7 +393,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
         {shellShown ? (
           <Split key="workspace-terminal" name="workspace-terminal" direction="column" size={272} min={96} label="调整终端高度">
             {main}
-            <TerminalPane terminalKey={`${task.id}#shell`} run={task.shellRun} label="工作目录终端" />
+            <ShellPane task={task} />
           </Split>
         ) : (
           main

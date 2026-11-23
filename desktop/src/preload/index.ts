@@ -25,6 +25,7 @@ const api: FayApi = {
   attach: (id) => call('attach', id),
   write: (id, data, binary) => ipcRenderer.send('write', id, data, binary === true),
   resize: (id, cols, rows) => ipcRenderer.send('resize', id, cols, rows),
+  wheel: (key, lines, row, col, shift, alt, control) => ipcRenderer.send('wheel', key, lines, row, col, shift, alt, control),
   setPalette: (fg, bg, ansi) => ipcRenderer.send('setPalette', fg, bg, ansi),
   openConversation: (id, resume) => ipcRenderer.send('openConversation', id, resume),
   resume: (id) => ipcRenderer.send('resume', id),

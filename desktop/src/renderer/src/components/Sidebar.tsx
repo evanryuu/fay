@@ -27,7 +27,7 @@ export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos';
 export type Appearance = 'system' | 'light' | 'dark';
 
 type Row =
-  | { kind: 'project'; path: string; count: number; collapsed: boolean }
+  | { kind: 'project'; path: string; count: number; collapsed: boolean; exists: boolean }
   | { kind: 'conversation'; task: Conversation }
   | { kind: 'more'; path: string; hidden: number };
 
@@ -66,7 +66,7 @@ function sidebarRows(
   const rows: Row[] = [];
   for (const [path, members] of groups) {
     const isCollapsed = collapsed.has(path);
-    rows.push({ kind: 'project', path, count: members.length, collapsed: isCollapsed });
+    rows.push({ kind: 'project', path, count: members.length, collapsed: isCollapsed, exists: members.some((task) => task.repositoryExists) });
     if (isCollapsed) continue;
     const at = members.findIndex((task) => task.id === selected);
     const shown = expanded.has(path) ? members.length : Math.max(RECENT_PER_PROJECT, at + 1);
@@ -286,7 +286,7 @@ function ProjectRow(props: {
           <ContextMenu.Item className={menuItem} onSelect={() => navigator.clipboard.writeText(path)}>
             复制项目路径
           </ContextMenu.Item>
-          <ContextMenu.Item className={menuItem} onSelect={() => fay.revealPath(path)}>
+          <ContextMenu.Item className={menuItem} disabled={!props.row.exists} onSelect={() => fay.revealPath(path)}>
             在访达中显示
           </ContextMenu.Item>
         </ContextMenu.Content>
@@ -369,7 +369,12 @@ function SettingsMenu(props: { snapshot: Snapshot; appearance: Appearance; setAp
           <DropdownMenu.Item
             className={menuItem}
             disabled={importing}
-            onSelect={() => fay.importHistory().catch((error: Error) => actions.showError(error.message))}
+            onSelect={() =>
+              fay
+                .importHistory()
+                .then(() => fay.refreshSearchIndex())
+                .catch((error: Error) => actions.showError(error.message))
+            }
           >
             {importing ? '正在同步本机会话…' : '同步本机会话'}
           </DropdownMenu.Item>
