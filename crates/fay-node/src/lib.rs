@@ -118,6 +118,8 @@ struct State {
     received: async_channel::Receiver<Notice>,
     /// 交还事件之后窗口不再是写入方，迟到的事件只补写状态
     released: bool,
+    /// 窗口在退出；换后台服务时也会交还事件，只有这个标志表示不会再接回来
+    quitting: bool,
     stale: bool,
     upgrading: bool,
     banner_hidden: bool,
@@ -488,6 +490,7 @@ impl Fay {
             daemon_events,
             received: received.clone(),
             released: false,
+            quitting: false,
             stale,
             upgrading: false,
             banner_hidden: false,
@@ -708,7 +711,7 @@ impl Fay {
                 return;
             };
             loop {
-                if fay.lock().released {
+                if fay.lock().quitting {
                     return;
                 }
                 match monitor.pending() {
@@ -1070,7 +1073,7 @@ impl Fay {
     pub fn import_history(&self) -> AsyncTask<ImportJob> {
         let mut state = self.lock();
         let run =
-            !state.importing && !state.released && state.views.iter().all(|view| !view.archiving);
+            !state.importing && !state.quitting && state.views.iter().all(|view| !view.archiving);
         if run {
             state.importing = true;
             self.changed(&state);
@@ -1218,9 +1221,10 @@ impl Fay {
         self.emit.unref(&env)?;
         self.emit_output.unref(&env)?;
         let mut state = self.lock();
-        if state.released {
+        if state.quitting {
             return Ok(());
         }
+        state.quitting = true;
         let mut terminals = vec![];
         for view in &mut state.views {
             terminals.extend(view.shell.take());
@@ -1564,6 +1568,10 @@ impl NapiTask for SwitchJob {
                     fay.report(warning);
                 }
                 state.released = false;
+                // 切换期间新后台服务发来的 Slack 同步通知被当作交还后的事件丢掉了，这里补读一次
+                let store = state.store.clone();
+                state.todo.reload_slack(&store);
+                fay.todos_changed(&state);
                 state.stale = replaced.stale;
                 state.daemon = Ok(replaced.client);
                 state.banner_hidden = false;

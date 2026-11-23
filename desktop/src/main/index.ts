@@ -65,10 +65,23 @@ function controller(): NativeFay {
 function registerIpc() {
   handle('snapshot', () => JSON.parse(controller().snapshot()));
   handle('attach', (id: string) => controller().attach(id));
-  ipcMain.on('write', (_e, id: string, data: string, binary: boolean) =>
-    fay?.write(id, Buffer.from(data, binary ? 'latin1' : 'utf8')),
-  );
-  ipcMain.on('resize', (_e, id: string, cols: number, rows: number) => fay?.resize(id, cols, rows));
+  // 终端进程退出或后台服务断开后写入会失败；只告诉界面，不能变成主进程的未捕获异常
+  const terminalError = (error: unknown) =>
+    send('fay:event', { kind: 'error', message: error instanceof Error ? error.message : String(error) });
+  ipcMain.on('write', (_e, id: string, data: string, binary: boolean) => {
+    try {
+      fay?.write(id, Buffer.from(data, binary ? 'latin1' : 'utf8'));
+    } catch (error) {
+      terminalError(error);
+    }
+  });
+  ipcMain.on('resize', (_e, id: string, cols: number, rows: number) => {
+    try {
+      fay?.resize(id, cols, rows);
+    } catch (error) {
+      terminalError(error);
+    }
+  });
   ipcMain.on('setPalette', (_e, fg: number, bg: number, ansi: number[]) => fay?.setPalette(fg, bg, ansi));
   ipcMain.on('openConversation', (_e, id: string, resume: boolean) => fay?.openConversation(id, resume));
   ipcMain.on('resume', (_e, id: string) => fay?.resume(id));
