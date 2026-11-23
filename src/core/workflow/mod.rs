@@ -5,3 +5,4 @@ pub mod events;
 pub mod import;
 pub mod notice;
 pub mod persist;
+pub mod switch;
