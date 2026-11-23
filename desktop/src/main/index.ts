@@ -16,7 +16,7 @@ if (app.isPackaged && CLI_MODES.has(process.argv[1] ?? '')) {
 }
 
 // Chromium 的缓存默认放在以应用名命名的目录，和 Fay 的数据目录同名，必须分开
-app.setPath('userData', join(app.getPath('appData'), app.isPackaged ? 'fay-electron' : 'fay-electron-dev'));
+app.setPath('userData', join(app.getPath('appData'), app.isPackaged ? 'fay-electron' : 'fay-electron-dev-chromium'));
 
 // 同一时间只有一个窗口占有后台服务；再打开一次时回到已有的窗口
 if (!app.requestSingleInstanceLock()) app.exit(0);

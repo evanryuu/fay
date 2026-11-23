@@ -43,12 +43,13 @@ export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: nu
     fay.refreshSearchIndex().catch(() => {});
   }, [finished]);
 
+  // 换了关键词时先清空，免得旧结果挂在「正在搜索…」下面；会话状态更新时不清，列表不跟着闪
+  useEffect(() => setResults([]), [query]);
+
   // 会话列表变了（归档、更新正文完成、新会话）也要重新查一遍
   useEffect(() => {
     const current = ++revision.current;
     setLoading(true);
-    // 新的一次搜索开始时先清空，免得旧结果挂在「正在搜索…」下面
-    setResults([]);
     const timer = setTimeout(
       () => {
         fay

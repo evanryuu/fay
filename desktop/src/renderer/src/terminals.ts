@@ -1,4 +1,4 @@
-import { Terminal } from '@xterm/xterm';
+import { Terminal, type ILink } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -37,6 +37,7 @@ function trackMouse(term: Terminal, entry: Entry) {
 /** 鼠标模式或备用屏幕里，滚轮交给后台服务的终端去发报告或方向键；其余时候 xterm 自己滚历史 */
 function forwardWheel(term: Terminal, entry: Entry, key: string) {
   let remainder = 0;
+  let direction = 0;
   entry.host.addEventListener(
     'wheel',
     (event) => {
@@ -46,6 +47,10 @@ function forwardWheel(term: Terminal, entry: Entry, key: string) {
       const screen = entry.host.querySelector('.xterm-screen')?.getBoundingClientRect();
       if (!screen) return;
       const cellHeight = screen.height / term.rows;
+      // 换了滚动方向就丢掉上一段剩下的距离，免得反向的第一下迟钝
+      const sign = Math.sign(event.deltaY);
+      if (sign !== direction) remainder = 0;
+      direction = sign;
       remainder += event.deltaMode === 1 ? event.deltaY * cellHeight : event.deltaY;
       const lines = Math.trunc(remainder / cellHeight);
       if (lines === 0) return;
@@ -146,12 +151,18 @@ const OPTION_EDIT: Record<string, string> = {
   Backspace: '\x1b\x7f',
 };
 
-/** 鼠标移动和按键时记下 Option 有没有按着，链接只在按着时出现 */
+/** 鼠标停着的那一行的链接；按下或松开 Option 时更新它们的下划线和手形指针，不用等鼠标再动 */
+let hovered: ILink[] = [];
 let optionHeld = false;
-for (const name of ['mousemove', 'mousedown', 'keydown', 'keyup'] as const) {
-  window.addEventListener(name, (event) => (optionHeld = event.altKey), true);
+function setOption(held: boolean) {
+  if (held === optionHeld) return;
+  optionHeld = held;
+  for (const link of hovered) link.decorations = { pointerCursor: held, underline: held };
 }
-window.addEventListener('blur', () => (optionHeld = false));
+for (const name of ['mousemove', 'mousedown', 'keydown', 'keyup'] as const) {
+  window.addEventListener(name, (event) => setOption(event.altKey), true);
+}
+window.addEventListener('blur', () => setOption(false));
 
 /** 按住 Option 点击才打开链接，普通点击留给选中文字 */
 function openWithOption(event: MouseEvent, url: string) {
@@ -208,10 +219,17 @@ function create(id: string, run: number | null): Entry {
   silenceQueries(term);
   const fit = new FitAddon();
   term.loadAddon(fit);
-  // 只在按住 Option 时把文字当成链接：不按 Option 时不下划线、不变手形
+  // 链接一直识别，打开要按住 Option；下划线和手形指针只在按住 Option 时出现
   const register = term.registerLinkProvider.bind(term);
   term.registerLinkProvider = (provider) =>
-    register({ provideLinks: (line, callback) => (optionHeld ? provider.provideLinks(line, callback) : callback(undefined)) });
+    register({
+      provideLinks: (line, callback) =>
+        provider.provideLinks(line, (links) => {
+          for (const link of links ?? []) link.decorations = { pointerCursor: optionHeld, underline: optionHeld };
+          hovered = links ?? [];
+          callback(links);
+        }),
+    });
   term.loadAddon(new WebLinksAddon(openWithOption));
   keys(term, id);
   term.onData((data) => fay.write(id, data));
