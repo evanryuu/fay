@@ -2,14 +2,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Darwin ] || { echo 'macOS is required' >&2; exit 1; }
-ALLOW_HEAVY=1 cargo build --release --locked
+# 桌面界面是 desktop/ 里的 Electron 应用，包里带着不含界面的 fay 命令行和后台服务
+[ -d desktop/node_modules ] || (cd desktop && npm ci)
+node desktop/scripts/package.mjs
 app=outputs/fay.app
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp packaging/macos/Info.plist "$app/Contents/Info.plist"
-cp packaging/macos/fay.icns "$app/Contents/Resources/fay.icns"
-# Keep any running older process mapped to its existing executable.
-cp "${CARGO_TARGET_DIR:-target}/release/fay" "$app/Contents/MacOS/fay.next"
-mv "$app/Contents/MacOS/fay.next" "$app/Contents/MacOS/fay"
-codesign --force --deep --sign - "$app"
-codesign --verify --deep --strict "$app"
+rm -rf "$app"
+ditto desktop/dist/mac-arm64/fay.app "$app"
 ditto -c -k --sequesterRsrc --keepParent "$app" "outputs/fay-macOS-$(uname -m).zip"

@@ -22,7 +22,7 @@ interface Entry {
 /** 鼠标报告相关的 DEC 私有模式：按键、拖动、移动，以及几种坐标编码 */
 const MOUSE_MODES = new Set([9, 1000, 1001, 1002, 1003, 1005, 1006, 1015]);
 
-/** 和 GPUI 版一样只把滚轮交给 CLI：拦下鼠标模式的开关，自己记住 CLI 要不要滚轮报告 */
+/** 只把滚轮交给 CLI，拖动始终是本地选中：拦下鼠标模式的开关，自己记住 CLI 要不要滚轮报告 */
 function trackMouse(term: Terminal, entry: Entry) {
   const handler = (on: boolean) => (params: (number | number[])[]) => {
     const modes = params.flat();
@@ -158,7 +158,7 @@ function openWithOption(event: MouseEvent, url: string) {
   if (event.altKey) fay.openExternal(url);
 }
 
-/** 和 GPUI 版终端一致的按键：返回要执行的动作，null 表示交给 xterm 处理 */
+/** 终端自己处理的按键：返回要执行的动作，null 表示交给 xterm 处理 */
 function action(term: Terminal, id: string, event: KeyboardEvent): (() => void) | null {
   const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
   if (event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -195,7 +195,7 @@ function create(id: string, run: number | null): Entry {
     lineHeight: 1.38,
     scrollback: 10000,
     allowProposedApi: true,
-    // Option 留给按词编辑和点击链接：Option 加字母发 ESC 前缀，和 GPUI 版一样
+    // Option 留给按词编辑和点击链接：Option 加字母发 ESC 前缀
     macOptionIsMeta: true,
     // Option 点击只打开链接，不能顺手发方向键挪光标；Option 拖动是普通选中，不是按列选中
     altClickMovesCursor: false,
@@ -208,7 +208,7 @@ function create(id: string, run: number | null): Entry {
   silenceQueries(term);
   const fit = new FitAddon();
   term.loadAddon(fit);
-  // 和 GPUI 版一样只在按住 Option 时把文字当成链接：不按 Option 时不下划线、不变手形
+  // 只在按住 Option 时把文字当成链接：不按 Option 时不下划线、不变手形
   const register = term.registerLinkProvider.bind(term);
   term.registerLinkProvider = (provider) =>
     register({ provideLinks: (line, callback) => (optionHeld ? provider.provideLinks(line, callback) : callback(undefined)) });

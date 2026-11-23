@@ -19,4 +19,4 @@ Fay 的品牌图形是一只黑色垂耳、白色脸部的小狗，配一个暖�
 node scripts/generate-brand.mjs
 ```
 
-`--skip-icns` 可以只更新矢量、PNG 和预览，保留已有的 ICNS。生成器复用了用户指定的 hand-drawn-illustration 技能中的笔刷算法，相关代码在 `scripts/brand-brush.mjs`。应用中的普通操作图标继续使用 GPUI Kit 的图标。
+`--skip-icns` 可以只更新矢量、PNG 和预览，保留已有的 ICNS。生成器复用了用户指定的 hand-drawn-illustration 技能中的笔刷算法，相关代码在 `scripts/brand-brush.mjs`。应用中的普通操作图标使用 lucide 图标。

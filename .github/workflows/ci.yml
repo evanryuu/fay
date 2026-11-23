@@ -24,13 +24,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Test core and native terminal
-        run: cargo test --locked --no-default-features
-      - name: Lint desktop
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Build desktop
-        run: cargo build --locked
-      - name: Lint fay-node
-        run: cargo clippy --locked -p fay-node --all-targets -- -D warnings
+        run: cargo test --locked
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build
+        run: cargo build --locked --workspace
 
   desktop:
     runs-on: macos-15

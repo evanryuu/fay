@@ -23,7 +23,7 @@ export interface Listening {
   finishing: boolean;
 }
 
-/** 按住说话的状态机，和 GPUI 版 workspace/voice.rs 的行为一致 */
+/** 按住说话的状态机：按住说话松开结束，短按切换成再按一次结束 */
 export function useVoice(showError: (message: string) => void) {
   const [listening, setListening] = useState<Listening | null>(null);
   const current = useRef<Listening | null>(null);

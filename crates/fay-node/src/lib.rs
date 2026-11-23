@@ -1219,7 +1219,7 @@ impl Fay {
         })
     }
 
-    /// 外观设置存在数据目录的 appearance 文件里，和 src/app/appearance.rs 读写同一个文件
+    /// 外观设置存在数据目录的 appearance 文件里，内容是 system、light 或 dark
     #[napi]
     pub fn appearance(&self) -> String {
         let root = self.lock().store.root().join("appearance");

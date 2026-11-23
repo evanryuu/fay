@@ -2,7 +2,7 @@
 name = "fay"
 version = "0.1.0"
 edition = "2024"
-description = "A native macOS workspace for local coding agents"
+description = "A macOS workspace for local coding agents"
 license = "MIT"
 repository = "https://github.com/evanryuu/fay"
 publish = false
@@ -11,9 +11,8 @@ publish = false
 members = [".", "crates/fay-node"]
 
 [features]
-default = ["desktop"]
-desktop = ["voice", "dep:gpui-kit", "dep:smol", "dep:chrono", "dep:rust-embed", "dep:objc2-user-notifications"]
-# 按住说话用的系统语音识别；GPUI 窗口和 Electron 窗口的原生模块都用它
+default = []
+# 按住说话用的系统语音识别，桌面界面的原生模块 fay-node 打开它
 voice = ["dep:objc2", "dep:objc2-foundation", "dep:block2", "dep:objc2-speech", "dep:objc2-avf-audio"]
 
 [lib]
@@ -35,16 +34,10 @@ alacritty_terminal = "0.25"
 libc = "0.2"
 async-channel = "2"
 base64 = "0.22"
-smol = { version = "2", optional = true }
-chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
-gpui-kit = { version = "=0.7.3", features = ["tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-toml", "tree-sitter-markdown"], optional = true }
-# GPUI icons must remain bundled in the packaged development build, too.
-rust-embed = { version = "8", features = ["debug-embed"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL"], optional = true }
-objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound"], optional = true }
 block2 = { version = "0.6", optional = true }
 objc2-speech = { version = "0.3", default-features = false, features = ["std", "block2", "SFSpeechRecognizer", "SFSpeechRecognitionRequest", "SFSpeechRecognitionTask", "SFSpeechRecognitionResult", "SFTranscription", "objc2-avf-audio"], optional = true }
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "block2", "AVAudioEngine", "AVAudioNode", "AVAudioIONode", "AVAudioBuffer", "AVAudioFormat", "AVAudioTime", "AVAudioTypes", "AVAudioApplication"], optional = true }

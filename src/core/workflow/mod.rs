@@ -1,4 +1,4 @@
-//! 会话流程：桌面界面无关的规则，GPUI 窗口和 Electron 窗口共用
+//! 会话流程：和桌面界面无关的规则，桌面界面通过 fay-node 调用
 pub mod archive;
 pub mod create;
 pub mod events;

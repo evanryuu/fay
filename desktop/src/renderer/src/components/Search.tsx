@@ -31,7 +31,7 @@ export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: nu
       .catch((failure: Error) => setError(failure.message));
   }, []);
 
-  // 和 GPUI 版一样：搜索页开着时，有会话跑完一轮就重新读一遍对话正文
+  // 搜索页开着时，有会话跑完一轮就重新读一遍对话正文
   const finished = snapshot.tasks
     .filter((task) => task.status === 'Completed' || task.status === 'Failed' || !task.running)
     .map((task) => `${task.id}:${task.status}:${task.running}`)
