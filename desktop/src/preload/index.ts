@@ -41,6 +41,7 @@ const api: FayApi = {
   preview: (id) => call('preview', id),
   search: (query) => call('search', query),
   importHistory: () => call('importHistory'),
+  refreshSearchIndex: () => call('refreshSearchIndex'),
   switchDaemon: () => call('switchDaemon'),
   hideBanner: () => ipcRenderer.send('hideBanner'),
   openTab: (id) => ipcRenderer.send('openTab', id),

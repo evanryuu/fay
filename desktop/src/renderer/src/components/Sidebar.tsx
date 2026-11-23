@@ -90,7 +90,7 @@ export function Sidebar(props: Props) {
   const unread = snapshot.tasks.filter((task) => task.unread).length;
   const archivedCount = snapshot.tasks.filter((task) => task.archived).length;
   const busy = snapshot.creating || snapshot.tasks.some((task) => task.archiving);
-  const syncing = snapshot.importing ? '正在同步本机会话' : null;
+  const syncing = snapshot.importing ? '正在同步本机会话' : snapshot.indexing ? '正在更新会话正文，用于搜索' : null;
   const toggleExpanded = (path: string) =>
     setExpanded((current) => {
       const next = new Set(current);

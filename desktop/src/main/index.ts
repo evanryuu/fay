@@ -96,6 +96,7 @@ function registerIpc() {
   handle('preview', (id: string) => controller().preview(id));
   handle('search', async (query: string) => JSON.parse(await controller().search(query)));
   handle('importHistory', () => controller().importHistory());
+  handle('refreshSearchIndex', () => controller().refreshSearchIndex());
   handle('switchDaemon', () => controller().switchDaemon());
   handle('pickDirectory', async (title: string) => {
     const result = await dialog.showOpenDialog(window!, { title, properties: ['openDirectory'] });

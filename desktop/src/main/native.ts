@@ -31,6 +31,7 @@ export interface NativeFay {
   preview(id: string): Promise<string>;
   search(query: string): Promise<string>;
   importHistory(): Promise<string | null>;
+  refreshSearchIndex(): Promise<number | null>;
   quit(stopAgents: boolean): void;
   quitConfirmation(stopAgents: boolean): string;
   appearance(): string;
