@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import type { Command, FayApi, FayEvent } from '../shared/types';
 
 type Reply<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -57,6 +57,7 @@ const api: FayApi = {
   pickDirectory: (title) => call('pickDirectory', title),
   revealPath: (path) => ipcRenderer.send('revealPath', path),
   openExternal: (url) => ipcRenderer.send('openExternal', url),
+  pathForFile: (file) => webUtils.getPathForFile(file),
   openShell: (id) => call('openShell', id),
   files: (id) => call('files', id),
   searchFiles: (id, query) => call('searchFiles', id, query),
