@@ -41,13 +41,15 @@ function PendingTodo({ todos, creating }: { todos: Todos; creating: boolean }) {
 
 const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
 
-function Field({ label, value, onChange, disabled }: { label: string; value: string; onChange(value: string): void; disabled: boolean }) {
+function Field(props: { label: string; value: string; placeholder?: string; onChange(value: string): void; disabled: boolean }) {
+  const { label, value, placeholder, onChange, disabled } = props;
   return (
     <label className="flex items-center gap-3">
       <span className="w-28 shrink-0 text-[13px]">{label}</span>
       <input
         aria-label={label}
         value={value}
+        placeholder={placeholder}
         disabled={disabled}
         onChange={(event) => onChange(event.target.value)}
         className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[13px] outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
@@ -155,9 +157,15 @@ export function NewConversation(props: Props) {
         </div>
         {props.optionsOpen && (
           <div className="flex w-full flex-col gap-3 rounded-xl bg-muted p-4">
-            <Field label="自定义名称" value={draft.title} disabled={creating} onChange={(title) => props.setDraft({ title })} />
+            <Field label="自定义名称" value={draft.title} placeholder="例如：为登录页添加测试" disabled={creating} onChange={(title) => props.setDraft({ title })} />
             <Field label="起始分支" value={draft.base} disabled={creating} onChange={(base) => props.setDraft({ base })} />
-            <Field label="CLI 路径" value={draft.executable} disabled={creating} onChange={(executable) => props.setDraft({ executable })} />
+            <Field
+              label="CLI 路径"
+              value={draft.executable}
+              placeholder="选择或输入 CLI 可执行文件的绝对路径"
+              disabled={creating}
+              onChange={(executable) => props.setDraft({ executable })}
+            />
             <div className="text-xs text-muted-foreground">名称默认取任务第一行。新 worktree 不包含原目录未提交的修改。</div>
           </div>
         )}

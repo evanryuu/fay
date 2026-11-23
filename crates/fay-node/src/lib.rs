@@ -840,6 +840,7 @@ impl Fay {
             return Err(error("请等待会话同步或创建完成后再归档。"));
         }
         state.views[ix].archiving = true;
+        state.history = None;
         let view = &state.views[ix];
         let terminals: Vec<_> = view.terminal.iter().chain(&view.shell).cloned().collect();
         let job = ArchiveJob {

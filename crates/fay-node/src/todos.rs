@@ -100,7 +100,7 @@ impl TodoState {
             "links": self.index.by_task.iter().map(|(task, links)| {
                 (task.clone(), links.iter().map(|link| with_key(link, link.item.key())).collect::<Value>())
             }).collect::<serde_json::Map<_, _>>(),
-            "trackerLabels": self.trackers.kinds().iter().map(|kind| (kind.key(), kind.label())).collect::<std::collections::BTreeMap<_, _>>(),
+            "trackerLabels": TrackerKind::ALL.iter().map(|kind| (kind.key(), kind.label())).collect::<std::collections::BTreeMap<_, _>>(),
             "setup": todos::MEEGLE_SETUP,
         })
     }

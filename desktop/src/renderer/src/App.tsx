@@ -148,6 +148,8 @@ export function App() {
         else setSelected(null);
       },
       newConversation: (project) => {
+        // 正在新建会话时 ⌘N 和欢迎页按钮都不起作用
+        if (latest.current.snapshot?.creating) return;
         // 表单已经开着时（比如在侧栏换项目）保留待关联的待办；新打开的表单不带旧关联
         if (latest.current.page !== 'new') fay.releaseTodo(false, true);
         if (project !== undefined) setProjectFilter(project);
@@ -215,8 +217,13 @@ export function App() {
           await dialogs.notice({ title: 'Meegle 还不能用', body: todos?.setup ?? '' });
           return;
         }
-        const url = await dialogs.prompt({ title: '关联 Meegle 工作项', label: '工作项链接', value: '', confirm: '关联' });
-        if (!url) return;
+        const values = await dialogs.form({
+          title: '关联 Meegle 工作项',
+          confirm: '关联',
+          fields: [{ name: 'url', label: '工作项链接', placeholder: '粘贴 Meegle 工作项链接' }],
+        });
+        if (!values) return;
+        const url = values.url;
         try {
           await fay.linkWorkItem(id, url);
         } catch (failure) {
@@ -232,6 +239,7 @@ export function App() {
         }
         const ask = await fay.archiveConfirmation(task.id, closure);
         if (ask && !(await dialogs.confirm(ask))) return;
+        setError(null);
         try {
           await fay.archive(task.id, closure);
           // 归档后代码面板和终端都收起，取消归档时从会话本身开始

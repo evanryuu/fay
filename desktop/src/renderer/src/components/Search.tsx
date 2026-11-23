@@ -47,6 +47,8 @@ export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: nu
   useEffect(() => {
     const current = ++revision.current;
     setLoading(true);
+    // 新的一次搜索开始时先清空，免得旧结果挂在「正在搜索…」下面
+    setResults([]);
     const timer = setTimeout(
       () => {
         fay
