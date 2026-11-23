@@ -27,7 +27,7 @@ export function useConversationItems(task: Conversation, busy: boolean) {
     { label: '关联 Meegle 工作项…', disabled: !linkable, run: () => actions.requestLinkWorkItem(task.id) },
     'separator',
     { label: '复制工作目录路径', run: () => navigator.clipboard.writeText(task.worktree) },
-    { label: '在访达中显示', run: () => fay.revealPath(task.worktree) },
+    { label: '在访达中显示', disabled: !task.worktreeExists, run: () => fay.revealPath(task.worktree) },
     'separator',
   ];
   if (task.archived) {

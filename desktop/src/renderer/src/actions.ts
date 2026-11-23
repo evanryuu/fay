@@ -23,6 +23,8 @@ export interface Actions {
   discardFile(id: string): void;
   toggleCode(id: string): void;
   toggleTerminal(id: string): void;
+  /** 收起工作目录终端；进程退出后也只是收起，不会重新打开一个 */
+  hideTerminal(id: string): void;
   requestCreateWorkItem(id: string): void;
   externalSettings(): void;
   requestLinkWorkItem(id: string): void;

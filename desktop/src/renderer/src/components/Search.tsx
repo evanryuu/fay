@@ -83,7 +83,8 @@ export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: nu
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && results[0]) actions.openConversation(results[0].id);
+              // 输入法还在选字时的回车是确认拼音，不是打开结果
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing && results[0]) actions.openConversation(results[0].id);
             }}
             className="min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-muted-foreground select-text"
           />

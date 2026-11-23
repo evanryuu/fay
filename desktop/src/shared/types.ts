@@ -35,6 +35,12 @@ export interface Conversation {
   shell: boolean;
   /** 第几次打开工作目录终端 */
   shellRun: number;
+  /** 工作目录终端接着，进程退出后也保留最后的画面 */
+  shellAttached: boolean;
+  /** 恢复不了 CLI（导入的会话原文件没了），会话页显示保存的正文 */
+  launchBlocked: boolean;
+  worktreeExists: boolean;
+  repositoryExists: boolean;
   archiving: boolean;
 }
 
@@ -158,7 +164,9 @@ export type FayEvent =
   | { kind: 'dismiss'; tag: string }
   | { kind: 'error'; message: string }
   | ({ kind: 'todos' } & Todos)
-  | { kind: 'voice'; id: number; partial?: string; final?: string; failed?: string };
+  | { kind: 'voice'; id: number; partial?: string; final?: string; failed?: string }
+  /** 终端写入失败的原因显示在那个终端下面；message 为 null 时已经恢复 */
+  | { kind: 'terminalError'; key: string; message: string | null };
 
 /** 主进程转给界面的命令：菜单、快捷键和系统通知点击 */
 export type Command =
@@ -190,6 +198,8 @@ export interface FayApi {
   /** binary 为 true 时每个字符就是一个字节（xterm 的 onBinary） */
   write(id: string, data: string, binary?: boolean): void;
   resize(id: string, cols: number, rows: number): void;
+  /** lines 为正往上滚；row、col 从 0 开始 */
+  wheel(key: string, lines: number, row: number, col: number, shift: boolean, alt: boolean, control: boolean): void;
   setPalette(foreground: number, background: number, ansi: number[]): void;
   openConversation(id: string, resume: boolean): void;
   resume(id: string): void;
