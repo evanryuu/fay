@@ -1,4 +1,5 @@
 //! 归档和「完成并归档」：停终端、保存正文、先存归档状态再清理 worktree
+use super::Confirmation;
 use crate::{
     daemon::RemoteTerminal,
     session::{
@@ -12,13 +13,6 @@ use std::{
     sync::{Arc, mpsc},
     time::Duration,
 };
-
-/// 需要先让人确认时的标题、说明和确认按钮
-pub struct Confirmation {
-    pub title: &'static str,
-    pub message: String,
-    pub confirm: &'static str,
-}
 
 /// 只有「完成并归档」一个 Fay 建的会话会动目录，所以只有它需要确认
 pub fn confirmation(task: &Task, closure: Closure) -> Option<Confirmation> {
@@ -40,6 +34,7 @@ pub fn confirmation(task: &Task, closure: Closure) -> Option<Confirmation> {
         title: "完成并归档会话？",
         message,
         confirm: "完成并归档",
+        cancel: "取消",
     })
 }
 

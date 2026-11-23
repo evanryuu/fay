@@ -5,4 +5,13 @@ pub mod events;
 pub mod import;
 pub mod notice;
 pub mod persist;
+pub mod quit;
 pub mod switch;
+
+/// 要先让人确认的一步：标题、说明和两个按钮
+pub struct Confirmation {
+    pub title: &'static str,
+    pub message: String,
+    pub confirm: &'static str,
+    pub cancel: &'static str,
+}

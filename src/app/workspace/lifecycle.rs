@@ -542,17 +542,27 @@ impl Workspace {
             self.finish_quit(false, cx);
             return;
         }
+        self.confirm_quit(quit::confirm_quit(), false, window, cx);
+    }
+
+    fn confirm_quit(
+        &mut self,
+        ask: workflow::Confirmation,
+        stop_agents: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let view = view.clone();
             dialog
                 .confirm()
-                .title("退出 fay？")
-                .child("未保存的编辑会丢失。Agent 会在后台继续运行，下次打开 Fay 可以接着看。")
-                .ok_text("退出")
-                .cancel_text("继续工作")
+                .title(ask.title)
+                .child(ask.message.clone())
+                .ok_text(ask.confirm)
+                .cancel_text(ask.cancel)
                 .on_ok(move |_, _, cx| {
-                    let _ = view.update(cx, |this, cx| this.finish_quit(false, cx));
+                    let _ = view.update(cx, |this, cx| this.finish_quit(stop_agents, cx));
                     true
                 })
         });
@@ -568,23 +578,14 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let view = view.clone();
-            dialog.confirm().title("停止所有任务并退出？")
-                .child("正在运行的 Agent 和终端会停止，未保存的编辑会丢失。任务、会话记录和 worktree 会保留。")
-                .ok_text("停止任务并退出").cancel_text("继续工作")
-                .on_ok(move |_, _, cx| { let _ = view.update(cx, |this, cx| this.finish_quit(true, cx)); true })
-        });
+        self.confirm_quit(quit::confirm_stop(), true, window, cx);
     }
 
     /// 先把窗口里的状态写完，再把 Agent 事件交还后台服务，两边不会同时写同一个会话
     pub(crate) fn finish_quit(&mut self, stop_agents: bool, cx: &mut Context<Self>) {
         if stop_agents {
-            for ix in 0..self.tasks.len() {
-                if self.tasks[ix].task.status().active() && !self.tasks[ix].task.is_external() {
-                    self.tasks[ix].task.transition(Status::Interrupted);
-                }
+            for view in &mut self.tasks {
+                quit::stop(&mut view.task);
             }
         }
         let terminals: Vec<_> = self
@@ -628,20 +629,14 @@ impl Workspace {
             let Notice::Agent(envelope) = notice else {
                 continue;
             };
-            if let Some(ix) = self.event_target(&envelope) {
-                agent::apply(&mut self.tasks[ix].task, envelope.event);
-                let _ = self.store.save(&self.tasks[ix].task);
-            } else if !self
+            let known = self
                 .tasks
                 .iter()
-                .any(|view| view.task.id() == envelope.task_id)
-                && let Ok(Some(mut task)) = self.store.task(&envelope.task_id)
-                && task.accepts_events(envelope.run)
-            {
-                // 还没来得及显示的子任务：窗口接管期间后台服务不写库，这里补上
-                agent::apply(&mut task, envelope.event);
-                let _ = self.store.save(&task);
-            }
+                .any(|view| view.task.id() == envelope.task_id);
+            let shown = self
+                .event_target(&envelope)
+                .map(|ix| &mut self.tasks[ix].task);
+            quit::settle(&self.store, envelope, shown, known);
         }
     }
 
@@ -669,7 +664,7 @@ impl Workspace {
                     .title(ask.title)
                     .child(ask.message.clone())
                     .ok_text(ask.confirm)
-                    .cancel_text("取消")
+                    .cancel_text(ask.cancel)
                     .on_ok(move |_, window, cx| {
                         let _ = owner.update(cx, |this, cx| {
                             this.archive_conversation(id.clone(), closure, window, cx)
