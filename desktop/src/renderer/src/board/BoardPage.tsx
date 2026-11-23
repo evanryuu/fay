@@ -90,6 +90,8 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
   colors.current ??= readColors();
   const raf = useRef(0);
   const linkTimer = useRef(0);
+  const buffers = useRef<{ balls: Float32Array; groups: Float32Array; sessions: Float32Array }>(null!);
+  buffers.current ??= { balls: new Float32Array(MAX_BALLS * 4), groups: new Float32Array(MAX_GROUPS * 4), sessions: new Float32Array(MAX_SESSIONS * 4) };
   const start = useRef(performance.now());
 
   // 每次挂载用新画布，卸载时释放 WebGL 上下文，免得来回切页面攒下一堆上下文挤掉终端的
@@ -179,9 +181,10 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
         }
       }
     }
-    const balls = new Float32Array(MAX_BALLS * 4);
-    const groups = new Float32Array(MAX_GROUPS * 4);
-    const sessions = new Float32Array(MAX_SESSIONS * 4);
+    const { balls, groups, sessions } = buffers.current;
+    balls.fill(0);
+    groups.fill(0);
+    sessions.fill(0);
     let count = 0;
     const push = (x: number, y: number, radius: number, code: number) => {
       if (count >= MAX_BALLS) return;
