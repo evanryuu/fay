@@ -1,0 +1,44 @@
+import { useEffect, useState } from 'react';
+import type { Snapshot } from '@shared/types';
+import { fay } from './api';
+
+/** 控制器推来的整份状态和最新一条错误 */
+export function useSnapshot() {
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    fay.snapshot().then((value) => live && setSnapshot((current) => current ?? value));
+    const stop = fay.onEvent((event) => {
+      if (event.kind === 'snapshot') setSnapshot(event);
+      else if (event.kind === 'error') setError(event.message);
+    });
+    return () => {
+      live = false;
+      stop();
+    };
+  }, []);
+  return { snapshot, error, setError };
+}
+
+/** 列表里的「5分钟」只在重画时更新，每分钟重画一次 */
+export function useMinuteClock() {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
+/** 跟随系统时监听系统外观变化 */
+export function useDarkMode() {
+  const query = window.matchMedia('(prefers-color-scheme: dark)');
+  const [dark, setDark] = useState(query.matches);
+  useEffect(() => {
+    const listener = (event: MediaQueryListEvent) => setDark(event.matches);
+    query.addEventListener('change', listener);
+    return () => query.removeEventListener('change', listener);
+  }, [query]);
+  return dark;
+}

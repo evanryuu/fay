@@ -1,0 +1,63 @@
+import { join } from 'node:path';
+import { app } from 'electron';
+
+/** fay_node.node 导出的控制器；方法名是 napi-rs 把 snake_case 转成的 camelCase */
+export interface NativeFay {
+  settleDaemon(): Promise<void>;
+  switchDaemon(): Promise<void>;
+  snapshot(): string;
+  setPalette(foreground: number, background: number, ansi: number[]): void;
+  hideBanner(): void;
+  openTab(id: string): void;
+  closeTab(id: string): string | null;
+  adjacentTab(backwards: boolean): string | null;
+  reopenClosedTab(): string | null;
+  repositoryFor(directory: string): string;
+  discover(agent: string): string | null;
+  create(repository: string, prompt: string, title: string, base: string, agent: string, executable: string): Promise<string>;
+  checkDraft(repository: string, prompt: string, title: string, base: string, agent: string, executable: string): string | null;
+  startInDirectory(directory: string, agent: string, executable: string): Promise<string>;
+  openConversation(id: string, resume: boolean): void;
+  resume(id: string): void;
+  setPending(id: string, pending: boolean): void;
+  rename(id: string, title: string): void;
+  archiveConfirmation(id: string, closure: string): string | null;
+  archive(id: string, closure: string): Promise<string>;
+  unarchive(id: string): void;
+  attach(id: string): Buffer | null;
+  write(id: string, data: Buffer): void;
+  resize(id: string, cols: number, rows: number): void;
+  transcript(id: string): Promise<string>;
+  preview(id: string): Promise<string>;
+  search(query: string): Promise<string>;
+  importHistory(): Promise<string | null>;
+  quit(stopAgents: boolean): void;
+  quitConfirmation(stopAgents: boolean): string;
+  appearance(): string;
+  setAppearance(key: string): void;
+}
+
+interface NativeModule {
+  Fay: {
+    open(
+      dataRoot: string | null,
+      fayExe: string,
+      onEvent: (json: string) => void,
+      onOutput: (id: string, data: Buffer) => void,
+    ): NativeFay;
+  };
+}
+
+/** 打包后在 Resources/native，开发时在 desktop/native（npm run native 生成） */
+function nativeDir(): string {
+  return app.isPackaged ? join(process.resourcesPath, 'native') : join(app.getAppPath(), 'native');
+}
+
+export function loadNative(): NativeModule {
+  return require(join(nativeDir(), 'fay_node.node')) as NativeModule;
+}
+
+/** 后台服务和 hook 用的 fay 可执行文件；FAY_EXE 可以指向别的构建 */
+export function fayExecutable(): string {
+  return process.env.FAY_EXE || join(nativeDir(), 'fay');
+}

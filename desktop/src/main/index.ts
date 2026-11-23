@@ -1,0 +1,218 @@
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { BrowserWindow, Menu, Notification, app, dialog, ipcMain, shell } from 'electron';
+import type { Command, Draft, FayEvent } from '../shared/types';
+import { fayExecutable, loadNative, type NativeFay } from './native';
+
+let window: BrowserWindow | null = null;
+let fay: NativeFay | null = null;
+let released = false;
+/** 按会话通知的 tag 记下已弹出的通知，读过或归档时要收回 */
+const notices = new Map<string, Notification>();
+
+/** 开发时默认用独立数据目录，不碰正在用的 Fay；打包后和 GPUI 版共用默认目录 */
+function dataRoot(): string | null {
+  if (process.env.FAY_DATA) return process.env.FAY_DATA;
+  return app.isPackaged ? null : join(homedir(), 'Library/Application Support/fay-electron-dev');
+}
+
+function send(channel: string, ...args: unknown[]) {
+  if (window && !window.isDestroyed()) window.webContents.send(channel, ...args);
+}
+
+function command(value: Command) {
+  send('fay:command', value);
+}
+
+function onEvent(json: string) {
+  const event = JSON.parse(json) as FayEvent;
+  if (event.kind === 'notice') {
+    notices.get(event.tag)?.close();
+    const notice = new Notification({ title: event.title, body: event.body });
+    notice.on('click', () => {
+      window?.show();
+      window?.focus();
+      command({ kind: 'open', id: event.id });
+    });
+    notice.show();
+    notices.set(event.tag, notice);
+    return;
+  }
+  if (event.kind === 'dismiss') {
+    notices.get(event.tag)?.close();
+    notices.delete(event.tag);
+  }
+  send('fay:event', event);
+}
+
+/** napi 抛出的错误经过 ipcMain.handle 会被包上一层前缀，这里只把原话交给界面 */
+function handle<A extends unknown[], R>(channel: string, run: (...args: A) => R | Promise<R>) {
+  ipcMain.handle(channel, async (_event, ...args) => {
+    try {
+      return { ok: true, value: await run(...(args as A)) };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+}
+
+function controller(): NativeFay {
+  if (!fay) throw new Error('Fay 还没有准备好');
+  return fay;
+}
+
+function registerIpc() {
+  handle('snapshot', () => JSON.parse(controller().snapshot()));
+  handle('attach', (id: string) => controller().attach(id));
+  ipcMain.on('write', (_e, id: string, data: string, binary: boolean) =>
+    fay?.write(id, Buffer.from(data, binary ? 'latin1' : 'utf8')),
+  );
+  ipcMain.on('resize', (_e, id: string, cols: number, rows: number) => fay?.resize(id, cols, rows));
+  ipcMain.on('setPalette', (_e, fg: number, bg: number, ansi: number[]) => fay?.setPalette(fg, bg, ansi));
+  ipcMain.on('openConversation', (_e, id: string, resume: boolean) => fay?.openConversation(id, resume));
+  ipcMain.on('resume', (_e, id: string) => fay?.resume(id));
+  ipcMain.on('setPending', (_e, id: string, pending: boolean) => fay?.setPending(id, pending));
+  ipcMain.on('rename', (_e, id: string, title: string) => fay?.rename(id, title));
+  ipcMain.on('hideBanner', () => fay?.hideBanner());
+  ipcMain.on('openTab', (_e, id: string) => fay?.openTab(id));
+  handle('closeTab', (id: string) => controller().closeTab(id));
+  handle('adjacentTab', (backwards: boolean) => controller().adjacentTab(backwards));
+  handle('reopenClosedTab', () => controller().reopenClosedTab());
+  handle('repositoryFor', (directory: string) => controller().repositoryFor(directory));
+  handle('archiveConfirmation', (id: string, closure: string) => {
+    const json = controller().archiveConfirmation(id, closure);
+    return json ? JSON.parse(json) : null;
+  });
+  handle('archive', (id: string, closure: string) => controller().archive(id, closure));
+  handle('unarchive', (id: string) => controller().unarchive(id));
+  handle('create', (d: Draft) => controller().create(d.repository, d.prompt, d.title, d.base, d.agent, d.executable));
+  handle('checkDraft', (d: Draft) => {
+    const json = controller().checkDraft(d.repository, d.prompt, d.title, d.base, d.agent, d.executable);
+    return json ? JSON.parse(json) : null;
+  });
+  handle('startInDirectory', (dir: string, agent: string, exe: string) => controller().startInDirectory(dir, agent, exe));
+  handle('discover', (agent: string) => controller().discover(agent));
+  handle('transcript', (id: string) => controller().transcript(id));
+  handle('preview', (id: string) => controller().preview(id));
+  handle('search', async (query: string) => JSON.parse(await controller().search(query)));
+  handle('importHistory', () => controller().importHistory());
+  handle('switchDaemon', () => controller().switchDaemon());
+  handle('pickDirectory', async (title: string) => {
+    const result = await dialog.showOpenDialog(window!, { title, properties: ['openDirectory'] });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+  ipcMain.on('revealPath', (_e, path: string) => shell.showItemInFolder(path));
+  handle('quitConfirmation', (stopAgents: boolean) => JSON.parse(controller().quitConfirmation(stopAgents)));
+  ipcMain.on('finishQuit', (_e, stopAgents: boolean) => {
+    release(stopAgents);
+    app.quit();
+  });
+  handle('appearance', () => controller().appearance());
+  handle('setAppearance', (key: string) => controller().setAppearance(key));
+}
+
+function menu() {
+  const item = (label: string, accelerator: string | undefined, value: Command): Electron.MenuItemConstructorOptions => ({
+    label,
+    accelerator,
+    click: () => command(value),
+  });
+  const template: Electron.MenuItemConstructorOptions[] = [
+    {
+      label: app.name,
+      submenu: [
+        item('新会话', 'CmdOrCtrl+N', { kind: 'new' }),
+        item('搜索会话…', 'CmdOrCtrl+K', { kind: 'search' }),
+        item('关闭会话标签', 'CmdOrCtrl+W', { kind: 'closeTab' }),
+        item('重新打开关闭的会话标签', 'CmdOrCtrl+Shift+T', { kind: 'reopenTab' }),
+        item('下一个会话标签', 'Ctrl+Tab', { kind: 'nextTab' }),
+        item('上一个会话标签', 'Ctrl+Shift+Tab', { kind: 'previousTab' }),
+        { type: 'separator' },
+        {
+          label: '外观',
+          submenu: [
+            item('跟随系统', undefined, { kind: 'appearance', value: 'system' }),
+            item('浅色', undefined, { kind: 'appearance', value: 'light' }),
+            item('深色', undefined, { kind: 'appearance', value: 'dark' }),
+          ],
+        },
+        { type: 'separator' },
+        { role: 'hide', label: '隐藏 Fay' },
+        { role: 'hideOthers', label: '隐藏其他' },
+        { type: 'separator' },
+        item('退出', 'CmdOrCtrl+Q', { kind: 'quit', stopAgents: false }),
+        item('退出并停止所有任务', undefined, { kind: 'quit', stopAgents: true }),
+      ],
+    },
+    {
+      label: '编辑',
+      submenu: [
+        { role: 'undo', label: '撤销' },
+        { role: 'redo', label: '重做' },
+        { type: 'separator' },
+        { role: 'cut', label: '剪切' },
+        { role: 'copy', label: '拷贝' },
+        { role: 'paste', label: '粘贴' },
+        { role: 'selectAll', label: '全选' },
+      ],
+    },
+    {
+      label: '窗口',
+      submenu: [
+        { role: 'minimize', label: '最小化' },
+        { role: 'zoom', label: '缩放' },
+        item('下一个会话标签', 'CmdOrCtrl+Alt+Right', { kind: 'nextTab' }),
+        item('上一个会话标签', 'CmdOrCtrl+Alt+Left', { kind: 'previousTab' }),
+        ...(app.isPackaged ? [] : [{ type: 'separator' as const }, { role: 'toggleDevTools' as const }, { role: 'reload' as const }]),
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function createWindow() {
+  window = new BrowserWindow({
+    width: 1440,
+    height: 920,
+    minWidth: 1080,
+    minHeight: 720,
+    show: false,
+    titleBarStyle: 'hiddenInset',
+    trafficLightPosition: { x: 14, y: 14 },
+    backgroundColor: '#f7f7f8',
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  window.once('ready-to-show', () => window?.show());
+  // 关窗口和 ⌘Q 走同一个确认流程，确认后由 finishQuit 真正退出
+  window.on('close', (event) => {
+    if (released) return;
+    event.preventDefault();
+    command({ kind: 'quit', stopAgents: false });
+  });
+  window.on('closed', () => (window = null));
+  if (process.env.ELECTRON_RENDERER_URL) window.loadURL(process.env.ELECTRON_RENDERER_URL);
+  else window.loadFile(join(__dirname, '../renderer/index.html'));
+}
+
+/** 先写完状态再把事件交还后台服务，之后这个进程不再写数据库 */
+function release(stopAgents: boolean) {
+  if (released || !fay) return;
+  released = true;
+  fay.quit(stopAgents);
+}
+
+app.whenReady().then(() => {
+  const native = loadNative();
+  fay = native.Fay.open(dataRoot(), fayExecutable(), onEvent, (id, data) => send('fay:output', id, data));
+  registerIpc();
+  menu();
+  createWindow();
+  fay.settleDaemon().catch((error: Error) => onEvent(JSON.stringify({ kind: 'error', message: error.message })));
+});
+
+app.on('window-all-closed', () => app.quit());
+app.on('will-quit', () => release(false));

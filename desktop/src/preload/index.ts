@@ -1,0 +1,59 @@
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import type { Command, FayApi, FayEvent } from '../shared/types';
+
+type Reply<T> = { ok: true; value: T } | { ok: false; error: string };
+
+async function call<T>(channel: string, ...args: unknown[]): Promise<T> {
+  const reply = (await ipcRenderer.invoke(channel, ...args)) as Reply<T>;
+  if (!reply.ok) throw new Error(reply.error);
+  return reply.value;
+}
+
+function listen<A extends unknown[]>(channel: string, listener: (...args: A) => void) {
+  const wrapped = (_event: IpcRendererEvent, ...args: unknown[]) => listener(...(args as A));
+  ipcRenderer.on(channel, wrapped);
+  return () => {
+    ipcRenderer.off(channel, wrapped);
+  };
+}
+
+const api: FayApi = {
+  snapshot: () => call('snapshot'),
+  onEvent: (listener) => listen<[FayEvent]>('fay:event', listener),
+  onOutput: (listener) => listen<[string, Uint8Array]>('fay:output', listener),
+  onCommand: (listener) => listen<[Command]>('fay:command', listener),
+  attach: (id) => call('attach', id),
+  write: (id, data, binary) => ipcRenderer.send('write', id, data, binary === true),
+  resize: (id, cols, rows) => ipcRenderer.send('resize', id, cols, rows),
+  setPalette: (fg, bg, ansi) => ipcRenderer.send('setPalette', fg, bg, ansi),
+  openConversation: (id, resume) => ipcRenderer.send('openConversation', id, resume),
+  resume: (id) => ipcRenderer.send('resume', id),
+  setPending: (id, pending) => ipcRenderer.send('setPending', id, pending),
+  rename: (id, title) => ipcRenderer.send('rename', id, title),
+  archiveConfirmation: (id, closure) => call('archiveConfirmation', id, closure),
+  archive: (id, closure) => call('archive', id, closure),
+  unarchive: (id) => call('unarchive', id),
+  create: (draft) => call('create', draft),
+  checkDraft: (draft) => call('checkDraft', draft),
+  startInDirectory: (directory, agent, executable) => call('startInDirectory', directory, agent, executable),
+  discover: (agent) => call('discover', agent),
+  transcript: (id) => call('transcript', id),
+  preview: (id) => call('preview', id),
+  search: (query) => call('search', query),
+  importHistory: () => call('importHistory'),
+  switchDaemon: () => call('switchDaemon'),
+  hideBanner: () => ipcRenderer.send('hideBanner'),
+  openTab: (id) => ipcRenderer.send('openTab', id),
+  closeTab: (id) => call('closeTab', id),
+  adjacentTab: (backwards) => call('adjacentTab', backwards),
+  reopenClosedTab: () => call('reopenClosedTab'),
+  repositoryFor: (directory) => call('repositoryFor', directory),
+  quitConfirmation: (stopAgents) => call('quitConfirmation', stopAgents),
+  finishQuit: (stopAgents) => ipcRenderer.send('finishQuit', stopAgents),
+  appearance: () => call('appearance'),
+  setAppearance: (value) => call('setAppearance', value),
+  pickDirectory: (title) => call('pickDirectory', title),
+  revealPath: (path) => ipcRenderer.send('revealPath', path),
+};
+
+contextBridge.exposeInMainWorld('fay', api);
