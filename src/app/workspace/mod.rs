@@ -13,7 +13,7 @@ use fay::{
     agent::{self, Envelope, Event},
     daemon::{Client, Kind, Notice, RemoteTerminal, TerminalInfo},
     document::Document,
-    integrations::external::{self, ClaudeEvent, Monitor},
+    integrations::external::ClaudeEvent,
     session::{
         history,
         naming::directory_conversation,

@@ -550,13 +550,8 @@ impl Workspace {
         let current = self.appearance;
         let importing = self.history_importing;
         let history = self.history_status.clone();
-        let external = if self.external_changing {
-            "外部 Claude Code：正在连接…"
-        } else if self.external_enabled {
-            "外部 Claude Code：已开启…"
-        } else {
-            "外部 Claude Code：未启用…"
-        };
+        let external =
+            fay::workflow::external::menu_label(self.external_changing, self.external_enabled);
         let external_changing = self.external_changing;
         let workspace = cx.entity().downgrade();
         Button::new("settings")
