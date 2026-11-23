@@ -7,5 +7,6 @@ cd "$(dirname "$0")/.."
 node desktop/scripts/package.mjs
 app=outputs/fay.app
 rm -rf "$app"
-ditto desktop/dist/mac-arm64/fay.app "$app"
+# electron-builder 在 Apple 芯片上输出到 dist/mac-arm64，Intel 上是 dist/mac
+ditto "$(ls -d desktop/dist/mac*/fay.app | head -1)" "$app"
 ditto -c -k --sequesterRsrc --keepParent "$app" "outputs/fay-macOS-$(uname -m).zip"
