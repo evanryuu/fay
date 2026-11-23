@@ -1,0 +1,1114 @@
+//! Electron 窗口的会话控制器：持有数据库、写库线程、后台服务连接和全部会话，规则都来自 fay::workflow
+use fay::{
+    agent::{self, Envelope, Event},
+    daemon::{Client, Kind, Notice, RemoteTerminal, TerminalInfo},
+    session::{
+        naming::directory_conversation,
+        search,
+        task::{AgentKind, Closure, Status, Task as Conversation},
+    },
+    storage::{self, store::Store},
+    terminal::TerminalPalette,
+    workflow::{archive, create, events, import, notice, persist::Persister, quit, switch},
+};
+use napi::{
+    Env, JsFunction, Task as NapiTask,
+    bindgen_prelude::{AsyncTask, Buffer},
+    threadsafe_function::{
+        ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
+    },
+};
+use napi_derive::napi;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+    thread,
+    time::Duration,
+};
+
+/// 界面重新接上终端时能重放的输出上限
+const OUTPUT_KEEP: usize = 2 << 20;
+
+type Emit = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
+type EmitOutput = ThreadsafeFunction<(String, Vec<u8>), ErrorStrategy::Fatal>;
+
+fn error(message: impl std::fmt::Display) -> napi::Error {
+    napi::Error::from_reason(message.to_string())
+}
+
+/// 一个会话和它接着的 Agent 终端
+struct View {
+    task: Conversation,
+    terminal: Option<Arc<RemoteTerminal>>,
+    /// 当前接着的终端是第几轮；只接受这一轮的事件
+    run: Option<u64>,
+    archiving: bool,
+    /// 订阅后台服务原始输出之后留下的一段，界面重开时从这里重放
+    output: Option<Arc<Mutex<VecDeque<u8>>>>,
+}
+
+impl View {
+    fn new(task: Conversation) -> Self {
+        Self {
+            task,
+            terminal: None,
+            run: None,
+            archiving: false,
+            output: None,
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.terminal.as_ref().is_some_and(|terminal| !terminal.closed())
+    }
+}
+
+struct State {
+    store: Arc<Store>,
+    persist: Persister,
+    daemon: Result<Client, String>,
+    daemon_events: async_channel::Sender<Notice>,
+    /// 交还事件之后还没处理的通知要直接补写进数据库
+    received: async_channel::Receiver<Notice>,
+    /// 交还事件之后窗口不再是写入方，迟到的事件只补写状态
+    released: bool,
+    stale: bool,
+    upgrading: bool,
+    banner_hidden: bool,
+    views: Vec<View>,
+    exe: PathBuf,
+    palette: TerminalPalette,
+    importing: bool,
+    creating: usize,
+    history: Option<String>,
+}
+
+impl State {
+    fn index(&self, id: &str) -> Option<usize> {
+        self.views.iter().position(|view| view.task.id() == id)
+    }
+
+    fn census(&self) -> switch::Census {
+        let live = self.views.iter().filter(|view| view.running()).count();
+        let busy = self
+            .views
+            .iter()
+            .filter(|view| view.running() && view.task.status().active())
+            .count();
+        switch::Census {
+            live,
+            busy,
+            shells: 0,
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        let mut order: Vec<usize> = (0..self.views.len()).collect();
+        order.sort_by_key(|ix| std::cmp::Reverse(self.views[*ix].task.last_activity_ms()));
+        let tasks: Vec<Value> = order.iter().map(|ix| dto(&self.views[*ix])).collect();
+        json!({
+            "kind": "snapshot",
+            "tasks": tasks,
+            "banner": switch::banner(self.census(), self.upgrading, self.stale, self.banner_hidden),
+            "switchEffects": switch::effects(self.census()),
+            "history": self.history,
+            "importing": self.importing,
+            "creating": self.creating > 0,
+            "daemonError": self.daemon.as_ref().err(),
+        })
+    }
+}
+
+fn dto(view: &View) -> Value {
+    let task = &view.task;
+    json!({
+        "id": task.id(),
+        "title": task.title(),
+        "prompt": task.prompt(),
+        "status": format!("{:?}", task.status()),
+        "statusLabel": task.status().label(),
+        "unread": task.is_unread(),
+        "pending": task.needs_attention(),
+        "attentionSinceMs": task.attention_since_ms(),
+        "lastActivityMs": task.last_activity_ms(),
+        "repository": task.repository(),
+        "worktree": task.worktree(),
+        "checkout": task.checkout(),
+        "branch": task.branch(),
+        "agent": format!("{:?}", task.agent()),
+        "agentLabel": task.agent().label(),
+        "archived": task.is_archived(),
+        "finished": task.is_finished(),
+        "imported": task.imported(),
+        "external": task.is_external(),
+        "existingDirectory": task.uses_existing_directory(),
+        "parent": task.parent(),
+        "preview": task.external_preview(),
+        "running": view.running(),
+        "archiving": view.archiving,
+    })
+}
+
+fn agent_kind(name: &str) -> napi::Result<AgentKind> {
+    AgentKind::ALL
+        .into_iter()
+        .find(|kind| format!("{kind:?}").eq_ignore_ascii_case(name))
+        .ok_or_else(|| error(format!("不认识的 Agent：{name}")))
+}
+
+fn closure(name: &str) -> Closure {
+    if name.eq_ignore_ascii_case("completed") {
+        Closure::Completed
+    } else {
+        Closure::Archived
+    }
+}
+
+#[napi]
+pub struct Fay {
+    state: Arc<Mutex<State>>,
+    emit: Emit,
+    emit_output: EmitOutput,
+}
+
+impl Fay {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    fn send(emit: &Emit, value: Value) {
+        emit.call(value.to_string(), ThreadsafeFunctionCallMode::NonBlocking);
+    }
+
+    fn changed(&self, state: &State) {
+        Self::send(&self.emit, state.snapshot());
+    }
+
+    fn report(&self, message: impl std::fmt::Display) {
+        Self::send(&self.emit, json!({"kind": "error", "message": message.to_string()}));
+    }
+
+    /// 窗口在 Fay 里启动或恢复一个会话的 CLI
+    fn start(&self, state: &mut State, ix: usize, resumed_by_switch: bool) -> Result<(), String> {
+        if state.upgrading || state.views[ix].task.is_archived() || state.views[ix].archiving {
+            return Ok(());
+        }
+        if state.views[ix].running() {
+            return Ok(());
+        }
+        create::check_launch(&state.views[ix].task)?;
+        state.views[ix].run = None;
+        state.views[ix].output = None;
+        if resumed_by_switch {
+            state.views[ix].task.restart();
+        } else {
+            state.views[ix].task.start();
+        }
+        state.persist.save(&state.views[ix].task);
+        let task = state.views[ix].task.clone();
+        let launched = match &state.daemon {
+            Ok(client) => client.launch(&task, state.palette).map_err(|e| e.to_string()),
+            Err(error) => Err(error.clone()),
+        };
+        match launched {
+            Ok(terminal) => {
+                state.views[ix].terminal = Some(terminal);
+                state.views[ix].run = Some(task.run());
+                Ok(())
+            }
+            Err(error) => {
+                state.views[ix].task.transition(Status::Failed);
+                state.persist.save(&state.views[ix].task);
+                Err(error)
+            }
+        }
+    }
+
+    fn handle(state_ref: &Arc<Mutex<State>>, emit: &Emit, notice: Notice) {
+        let mut state = state_ref.lock().unwrap();
+        if state.released {
+            settle(&mut state, notice);
+            return;
+        }
+        match notice {
+            Notice::Agent(envelope) => Self::agent_event(&mut state, emit, envelope),
+            Notice::Spawned { task, terminal } => {
+                let Ok(client) = state.daemon.clone() else {
+                    return;
+                };
+                let ix = match state.index(task.id()) {
+                    Some(ix) if state.views[ix].terminal.is_some() => return,
+                    Some(ix) => ix,
+                    None => {
+                        state.views.push(View::new(*task));
+                        state.views.len() - 1
+                    }
+                };
+                match client.attach(&terminal) {
+                    Ok(remote) => {
+                        state.views[ix].terminal = Some(remote);
+                        state.views[ix].run = Some(terminal.run);
+                    }
+                    Err(error) => {
+                        Self::send(emit, json!({"kind": "error", "message": error.to_string()}))
+                    }
+                }
+            }
+            Notice::SlackTodos => Self::send(emit, json!({"kind": "slackTodos"})),
+        }
+        Self::send(emit, state.snapshot());
+    }
+
+    fn agent_event(state: &mut State, emit: &Emit, envelope: Envelope) {
+        if envelope.task_id.is_empty() {
+            if let Event::Failed(message) = envelope.event {
+                Self::send(emit, json!({"kind": "error", "message": message}));
+            }
+            return;
+        }
+        if matches!(envelope.event, Event::LinksChanged) {
+            Self::send(emit, json!({"kind": "links"}));
+            return;
+        }
+        let Some(ix) = state.views.iter().position(|view| {
+            view.task.id() == envelope.task_id
+                && events::accepts(&view.task, envelope.run, view.run, view.archiving)
+        }) else {
+            return;
+        };
+        let outcome = events::apply_agent_event(&mut state.views[ix].task, envelope.event);
+        if let Some(message) = outcome.error {
+            Self::send(emit, json!({"kind": "error", "message": message}));
+        }
+        if let Some(ticket) = outcome.notice {
+            Self::send(
+                emit,
+                json!({"kind": "notice", "id": ticket.id, "tag": ticket.tag(), "title": ticket.title(), "body": ticket.body()}),
+            );
+        }
+        state.persist.save(&state.views[ix].task);
+        if outcome.reindex {
+            state.persist.index(&state.views[ix].task);
+        }
+    }
+
+    fn dismiss(&self, id: &str) {
+        Self::send(&self.emit, json!({"kind": "dismiss", "tag": notice::tag(id)}));
+    }
+
+    fn with_task(&self, id: &str, edit: impl FnOnce(&mut State, usize) -> bool) {
+        let mut state = self.lock();
+        if let Some(ix) = state.index(id)
+            && edit(&mut state, ix)
+        {
+            let task = state.views[ix].task.clone();
+            state.persist.save(&task);
+            self.changed(&state);
+        }
+    }
+}
+
+#[napi]
+impl Fay {
+    /// `on_event` 收到 JSON 字符串；`on_output` 收到会话 ID 和终端原始字节
+    #[napi(factory)]
+    pub fn open(
+        data_root: Option<String>,
+        fay_exe: String,
+        on_event: JsFunction,
+        on_output: JsFunction,
+    ) -> napi::Result<Fay> {
+        let emit: Emit = on_event.create_threadsafe_function(
+            0,
+            |ctx: ThreadSafeCallContext<String>| Ok(vec![ctx.env.create_string(&ctx.value)?]),
+        )?;
+        let emit_output: EmitOutput = on_output.create_threadsafe_function(
+            0,
+            |ctx: ThreadSafeCallContext<(String, Vec<u8>)>| {
+                let (id, bytes) = ctx.value;
+                Ok(vec![
+                    ctx.env.create_string(&id)?.into_unknown(),
+                    ctx.env.create_buffer_with_data(bytes)?.into_raw().into_unknown(),
+                ])
+            },
+        )?;
+        let root = data_root
+            .map(PathBuf::from)
+            .unwrap_or_else(storage::default_root);
+        let exe = PathBuf::from(fay_exe);
+        let store = Arc::new(Store::open(&root).map_err(error)?);
+        let (daemon_events, received) = async_channel::unbounded();
+        let (daemon, terminals, stale) =
+            match Client::connect_or_spawn(&root, &exe, daemon_events.clone()).and_then(
+                |(client, stale)| {
+                    client.own()?;
+                    let terminals = client.terminals()?;
+                    Ok((client, terminals, stale))
+                },
+            ) {
+                Ok((client, terminals, stale)) => (Ok(client), terminals, stale.is_some()),
+                Err(failure) => (
+                    Err(format!("无法连接后台服务，暂时不能运行 Agent：{failure:#}")),
+                    vec![],
+                    false,
+                ),
+            };
+        let alive: BTreeSet<String> = terminals
+            .iter()
+            .filter(|info| info.kind == Kind::Agent && !info.closed)
+            .map(|info| info.task_id.clone())
+            .collect();
+        let tasks = store.load_except(&alive).map_err(error)?;
+        let errors = daemon_events.clone();
+        let persist = Persister::spawn(store.clone(), move |message| {
+            let _ = errors.send_blocking(Notice::Agent(Envelope {
+                task_id: String::new(),
+                run: 0,
+                event: Event::Failed(message),
+            }));
+        });
+        let mut state = State {
+            store,
+            persist,
+            daemon,
+            daemon_events,
+            received: received.clone(),
+            released: false,
+            stale,
+            upgrading: false,
+            banner_hidden: false,
+            views: tasks.into_iter().map(View::new).collect(),
+            exe,
+            palette: TerminalPalette::new(0xececed, 0x161618, [0x808080; 16]),
+            importing: false,
+            creating: 0,
+            history: None,
+        };
+        reattach(&mut state, terminals);
+        let fay = Fay {
+            state: Arc::new(Mutex::new(state)),
+            emit,
+            emit_output,
+        };
+        let state = fay.state.clone();
+        let emit = fay.emit.clone();
+        thread::spawn(move || {
+            while let Ok(notice) = received.recv_blocking() {
+                Fay::handle(&state, &emit, notice);
+            }
+        });
+        Ok(fay)
+    }
+
+    /// 窗口打开后调用：Agent 都停在输入框时直接换成当前版本的后台服务
+    #[napi]
+    pub fn settle_daemon(&self) -> AsyncTask<SwitchJob> {
+        let state = self.lock();
+        let run = switch::switch_on_open(state.census(), state.stale);
+        drop(state);
+        self.switch_job(run)
+    }
+
+    #[napi]
+    pub fn switch_daemon(&self) -> AsyncTask<SwitchJob> {
+        self.switch_job(true)
+    }
+
+    fn switch_job(&self, run: bool) -> AsyncTask<SwitchJob> {
+        let mut prepared = None;
+        if run {
+            let mut state = self.lock();
+            if state.stale
+                && !state.upgrading
+                && state.creating == 0
+                && state.views.iter().all(|view| !view.archiving)
+                && let Ok(old) = state.daemon.clone()
+            {
+                state.upgrading = true;
+                let mut resume = vec![];
+                let mut terminals = vec![];
+                for view in &mut state.views {
+                    if view.running() {
+                        switch::interrupt(&mut view.task);
+                        resume.push(view.task.id().to_owned());
+                    }
+                    terminals.extend(view.terminal.take());
+                    view.run = None;
+                    view.output = None;
+                }
+                release(&mut state);
+                prepared = Some(Prepared {
+                    old,
+                    terminals,
+                    resume,
+                    root: state.store.root().to_path_buf(),
+                    exe: state.exe.clone(),
+                    events: state.daemon_events.clone(),
+                });
+                self.changed(&state);
+            }
+        }
+        AsyncTask::new(SwitchJob {
+            fay: self.handle_clone(),
+            prepared,
+            result: None,
+        })
+    }
+
+    #[napi]
+    pub fn snapshot(&self) -> String {
+        self.lock().snapshot().to_string()
+    }
+
+    /// 界面的主题颜色，用来回答终端里的颜色查询
+    #[napi]
+    pub fn set_palette(&self, foreground: u32, background: u32, ansi: Vec<u32>) {
+        let mut colors = [0x808080; 16];
+        for (slot, color) in colors.iter_mut().zip(ansi) {
+            *slot = color;
+        }
+        self.lock().palette = TerminalPalette::new(foreground, background, colors);
+    }
+
+    #[napi]
+    pub fn hide_banner(&self) {
+        let mut state = self.lock();
+        state.banner_hidden = true;
+        self.changed(&state);
+    }
+
+    #[napi]
+    pub fn discover(&self, agent: String) -> napi::Result<Option<String>> {
+        Ok(agent::discover(agent_kind(&agent)?).map(|path| path.to_string_lossy().into_owned()))
+    }
+
+    /// 新会话表单；返回新会话的 ID
+    #[napi]
+    pub fn create(
+        &self,
+        repository: String,
+        prompt: String,
+        title: String,
+        base: String,
+        agent: String,
+        executable: String,
+    ) -> napi::Result<AsyncTask<CreateJob>> {
+        let draft = create::Draft {
+            repository: repository.trim().into(),
+            prompt,
+            title,
+            base,
+            agent: agent_kind(&agent)?,
+            executable: executable.trim().into(),
+        };
+        draft.validate().map_err(|invalid| error(invalid.message()))?;
+        self.begin_create()?;
+        Ok(AsyncTask::new(CreateJob {
+            fay: self.handle_clone(),
+            plan: Some(CreatePlan::Worktree(draft)),
+            created: None,
+        }))
+    }
+
+    /// 在项目目录里直接开 CLI，不建 worktree
+    #[napi]
+    pub fn start_in_directory(
+        &self,
+        directory: String,
+        agent: String,
+        executable: String,
+    ) -> napi::Result<AsyncTask<CreateJob>> {
+        let agent = agent_kind(&agent)?;
+        let executable = PathBuf::from(executable.trim());
+        create::check_directory_executable(agent, &executable).map_err(error)?;
+        self.begin_create()?;
+        Ok(AsyncTask::new(CreateJob {
+            fay: self.handle_clone(),
+            plan: Some(CreatePlan::Directory(directory.into(), agent, executable)),
+            created: None,
+        }))
+    }
+
+    fn begin_create(&self) -> napi::Result<()> {
+        let mut state = self.lock();
+        if state.upgrading || state.views.iter().any(|view| view.archiving) {
+            return Err(error("正在切换后台服务或归档会话，完成后再新建。"));
+        }
+        state.creating += 1;
+        self.changed(&state);
+        Ok(())
+    }
+
+    fn handle_clone(&self) -> Fay {
+        Fay {
+            state: self.state.clone(),
+            emit: self.emit.clone(),
+            emit_output: self.emit_output.clone(),
+        }
+    }
+
+    /// 打开一个会话：标记已读，收掉它的通知；需要时恢复 CLI
+    #[napi]
+    pub fn open_conversation(&self, id: String, resume: bool) {
+        let mut state = self.lock();
+        let Some(ix) = state.index(&id) else {
+            return;
+        };
+        if !state.views[ix].archiving {
+            state.views[ix].task.acknowledge();
+            let task = state.views[ix].task.clone();
+            state.persist.save(&task);
+        }
+        self.dismiss(&id);
+        let task = &state.views[ix].task;
+        let resumable = !task.is_external() && (task.run() > 0 || task.session().is_some());
+        if resume && resumable && !state.views[ix].running()
+            && let Err(message) = self.start(&mut state, ix, false)
+        {
+            self.report(message);
+        }
+        self.changed(&state);
+    }
+
+    /// 停止了的会话点「打开 CLI 会话」
+    #[napi]
+    pub fn resume(&self, id: String) {
+        let mut state = self.lock();
+        if let Some(ix) = state.index(&id)
+            && let Err(message) = self.start(&mut state, ix, false)
+        {
+            self.report(message);
+        }
+        self.changed(&state);
+    }
+
+    #[napi]
+    pub fn set_pending(&self, id: String, pending: bool) {
+        if !pending {
+            self.dismiss(&id);
+        }
+        self.with_task(&id, |state, ix| {
+            if state.views[ix].archiving || state.views[ix].task.is_archived() {
+                return false;
+            }
+            if pending {
+                state.views[ix].task.mark_pending();
+            } else {
+                state.views[ix].task.mark_handled();
+            }
+            true
+        });
+    }
+
+    #[napi]
+    pub fn rename(&self, id: String, title: String) {
+        self.with_task(&id, |state, ix| state.views[ix].task.rename(&title));
+    }
+
+    /// 需要确认时返回 {title, message, confirm, cancel} 的 JSON
+    #[napi]
+    pub fn archive_confirmation(&self, id: String, closure_name: String) -> Option<String> {
+        let state = self.lock();
+        let ix = state.index(&id)?;
+        archive::confirmation(&state.views[ix].task, closure(&closure_name)).map(|ask| {
+            json!({"title": ask.title, "message": ask.message, "confirm": ask.confirm, "cancel": ask.cancel}).to_string()
+        })
+    }
+
+    #[napi]
+    pub fn archive(&self, id: String, closure_name: String) -> napi::Result<AsyncTask<ArchiveJob>> {
+        let mut state = self.lock();
+        let ix = state.index(&id).ok_or_else(|| error("会话已经不存在"))?;
+        if state.views[ix].task.is_archived() || state.views.iter().any(|view| view.archiving) {
+            return Err(error("正在归档另一个会话，完成后再试。"));
+        }
+        if state.importing || state.creating > 0 {
+            return Err(error("请等待会话同步或创建完成后再归档。"));
+        }
+        state.views[ix].archiving = true;
+        let terminals: Vec<_> = state.views[ix].terminal.iter().cloned().collect();
+        let job = ArchiveJob {
+            fay: self.handle_clone(),
+            id: id.clone(),
+            closure: closure(&closure_name),
+            task: Some(state.views[ix].task.clone()),
+            terminals,
+            peers: state.views.iter().map(|view| view.task.clone()).collect(),
+            store: state.store.clone(),
+            flushed: Some(state.persist.flush()),
+            result: None,
+        };
+        self.dismiss(&id);
+        self.changed(&state);
+        Ok(AsyncTask::new(job))
+    }
+
+    #[napi]
+    pub fn unarchive(&self, id: String) -> napi::Result<()> {
+        let mut state = self.lock();
+        let ix = state.index(&id).ok_or_else(|| error("会话已经不存在"))?;
+        if !state.views[ix].task.is_archived() {
+            return Ok(());
+        }
+        archive::check_reopen(&state.views[ix].task).map_err(error)?;
+        state.views[ix].task.unarchive();
+        let task = state.views[ix].task.clone();
+        state.persist.save(&task);
+        self.changed(&state);
+        Ok(())
+    }
+
+    /// 接上一个会话的终端：返回重放内容，之后的输出从 on_output 推过来
+    #[napi]
+    pub fn attach(&self, id: String) -> napi::Result<Option<Buffer>> {
+        let mut state = self.lock();
+        let Some(ix) = state.index(&id) else {
+            return Ok(None);
+        };
+        let Some(terminal) = state.views[ix].terminal.clone() else {
+            return Ok(None);
+        };
+        if let Some(kept) = &state.views[ix].output {
+            return Ok(Some(kept.lock().unwrap().iter().copied().collect::<Vec<_>>().into()));
+        }
+        let (replay, receiver) = terminal.subscribe_output().map_err(error)?;
+        let kept = Arc::new(Mutex::new(VecDeque::from(replay.clone())));
+        state.views[ix].output = Some(kept.clone());
+        let emit = self.emit_output.clone();
+        let task_id = id.clone();
+        thread::spawn(move || {
+            while let Ok(bytes) = receiver.recv_blocking() {
+                {
+                    let mut kept = kept.lock().unwrap();
+                    kept.extend(&bytes);
+                    let excess = kept.len().saturating_sub(OUTPUT_KEEP);
+                    kept.drain(..excess);
+                }
+                emit.call((task_id.clone(), bytes), ThreadsafeFunctionCallMode::NonBlocking);
+            }
+        });
+        Ok(Some(replay.into()))
+    }
+
+    #[napi]
+    pub fn write(&self, id: String, data: Buffer) -> napi::Result<()> {
+        let mut state = self.lock();
+        let Some(ix) = state.index(&id) else {
+            return Ok(());
+        };
+        let Some(terminal) = state.views[ix].terminal.clone() else {
+            return Ok(());
+        };
+        // 回车直接交给 CLI；这里只更新侧栏的最近活动
+        if data.contains(&b'\r') {
+            state.views[ix].task.record_input();
+            let task = state.views[ix].task.clone();
+            state.persist.save(&task);
+        }
+        drop(state);
+        terminal.write(&data).map_err(error)
+    }
+
+    #[napi]
+    pub fn resize(&self, id: String, cols: u32, rows: u32) -> napi::Result<()> {
+        let terminal = {
+            let state = self.lock();
+            state.index(&id).and_then(|ix| state.views[ix].terminal.clone())
+        };
+        if let Some(terminal) = terminal {
+            terminal.resize(rows as u16, cols as u16).map_err(error)?;
+        }
+        Ok(())
+    }
+
+    /// 已归档和外部会话显示的正文
+    #[napi]
+    pub fn transcript(&self, id: String) -> AsyncTask<TextJob> {
+        let state = self.lock();
+        let task = state.index(&id).map(|ix| state.views[ix].task.clone());
+        AsyncTask::new(TextJob {
+            store: state.store.clone(),
+            kind: TextKind::Transcript(task),
+            result: None,
+        })
+    }
+
+    /// 待处理列表里的最新回复
+    #[napi]
+    pub fn preview(&self, id: String) -> AsyncTask<TextJob> {
+        let state = self.lock();
+        let task = state.index(&id).map(|ix| state.views[ix].task.clone());
+        AsyncTask::new(TextJob {
+            store: state.store.clone(),
+            kind: TextKind::Preview(task),
+            result: None,
+        })
+    }
+
+    /// 返回 [{task, excerpt}] 的 JSON；空查询返回最近的会话
+    #[napi]
+    pub fn search(&self, query: String) -> AsyncTask<TextJob> {
+        let state = self.lock();
+        AsyncTask::new(TextJob {
+            store: state.store.clone(),
+            kind: TextKind::Search(query),
+            result: None,
+        })
+    }
+
+    #[napi]
+    pub fn import_history(&self) -> AsyncTask<ImportJob> {
+        let mut state = self.lock();
+        let run = !state.importing && !state.released && state.views.iter().all(|view| !view.archiving);
+        if run {
+            state.importing = true;
+            self.changed(&state);
+        }
+        AsyncTask::new(ImportJob {
+            fay: self.handle_clone(),
+            store: run.then(|| state.store.clone()),
+            result: None,
+        })
+    }
+
+    /// 关窗口：写完状态、交还事件给后台服务；`stop_agents` 时先停掉所有 Agent
+    #[napi]
+    pub fn quit(&self, stop_agents: bool) {
+        let mut state = self.lock();
+        if state.released {
+            return;
+        }
+        let mut terminals = vec![];
+        if stop_agents {
+            for view in &mut state.views {
+                quit::stop(&mut view.task);
+                terminals.extend(view.terminal.take());
+            }
+        }
+        for terminal in terminals {
+            terminal.shutdown();
+        }
+        release(&mut state);
+    }
+}
+
+/// 写完、交还、补写在同一把锁里做完，交还之后只剩后台服务一个写入方
+fn release(state: &mut State) {
+    for view in &state.views {
+        state.persist.save(&view.task);
+    }
+    state.persist.flush_within(Duration::from_secs(3));
+    state.released = true;
+    let Ok(client) = state.daemon.clone() else {
+        return;
+    };
+    let _ = client.release();
+    while let Ok(notice) = state.received.try_recv() {
+        settle(state, notice);
+    }
+}
+
+/// 派发出来的新会话已经由后台服务写进数据库，这里只补写状态
+fn settle(state: &mut State, notice: Notice) {
+    let Notice::Agent(envelope) = notice else {
+        return;
+    };
+    let known = state.index(&envelope.task_id).is_some();
+    let shown = state.views.iter_mut().find(|view| {
+        view.task.id() == envelope.task_id
+            && events::accepts(&view.task, envelope.run, view.run, view.archiving)
+    });
+    quit::settle(&state.store, envelope, shown.map(|view| &mut view.task), known);
+}
+
+fn reattach(state: &mut State, terminals: Vec<TerminalInfo>) {
+    let Ok(client) = state.daemon.clone() else {
+        return;
+    };
+    for info in terminals {
+        match client.attach(&info) {
+            Ok(terminal) if info.kind == Kind::Agent => {
+                if let Some(ix) = state.index(&info.task_id) {
+                    state.views[ix].terminal = Some(terminal);
+                    state.views[ix].run = Some(info.run);
+                }
+            }
+            Ok(terminal) => terminal.shutdown(),
+            Err(_) => {}
+        }
+    }
+}
+
+enum CreatePlan {
+    Worktree(create::Draft),
+    Directory(PathBuf, AgentKind, PathBuf),
+}
+
+pub struct CreateJob {
+    fay: Fay,
+    plan: Option<CreatePlan>,
+    created: Option<Conversation>,
+}
+
+impl NapiTask for CreateJob {
+    type Output = ();
+    type JsValue = String;
+
+    fn compute(&mut self) -> napi::Result<()> {
+        let task = match self.plan.take().ok_or_else(|| error("重复执行"))? {
+            CreatePlan::Worktree(draft) => {
+                create::create_worktree(draft.task(), &draft.repository, draft.base())
+            }
+            CreatePlan::Directory(directory, agent, executable) => {
+                directory_conversation(&directory, agent, executable)
+            }
+        };
+        self.created = Some(task.map_err(|e| error(format!("{e:#}")))?);
+        Ok(())
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> napi::Result<String> {
+        let task = self.created.take().ok_or_else(|| error("没有建出会话"))?;
+        let id = task.id().to_owned();
+        let mut state = self.fay.lock();
+        state.creating -= 1;
+        state.persist.save(&task);
+        state.views.push(View::new(task));
+        let ix = state.views.len() - 1;
+        if let Err(message) = self.fay.start(&mut state, ix, false) {
+            self.fay.report(message);
+        }
+        self.fay.changed(&state);
+        Ok(id)
+    }
+
+    fn reject(&mut self, _: Env, failure: napi::Error) -> napi::Result<String> {
+        let mut state = self.fay.lock();
+        state.creating -= 1;
+        self.fay.changed(&state);
+        Err(failure)
+    }
+}
+
+pub struct ArchiveJob {
+    fay: Fay,
+    id: String,
+    closure: Closure,
+    task: Option<Conversation>,
+    terminals: Vec<Arc<RemoteTerminal>>,
+    peers: Vec<Conversation>,
+    store: Arc<Store>,
+    flushed: Option<std::sync::mpsc::Receiver<()>>,
+    result: Option<(anyhow::Result<archive::Closed>, Conversation)>,
+}
+
+impl NapiTask for ArchiveJob {
+    type Output = ();
+    type JsValue = String;
+
+    fn compute(&mut self) -> napi::Result<()> {
+        let task = self.task.take().ok_or_else(|| error("重复执行"))?;
+        let flushed = self.flushed.take().ok_or_else(|| error("重复执行"))?;
+        self.result = Some(archive::close(
+            task,
+            self.closure,
+            std::mem::take(&mut self.terminals),
+            &self.peers,
+            &self.store,
+            flushed,
+        ));
+        Ok(())
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> napi::Result<String> {
+        let (result, task) = self.result.take().ok_or_else(|| error("没有归档结果"))?;
+        let mut state = self.fay.lock();
+        let Some(ix) = state.index(&self.id) else {
+            return Ok(String::new());
+        };
+        state.views[ix].archiving = false;
+        state.views[ix].task = task;
+        let outcome = match result {
+            Ok(closed) => {
+                state.views[ix].terminal = None;
+                state.views[ix].run = None;
+                state.views[ix].output = None;
+                state.history = Some(closed.status().into());
+                if let Some(warning) = &closed.warning {
+                    self.fay.report(warning);
+                }
+                Ok(closed.status().to_owned())
+            }
+            Err(failure) => {
+                state.views[ix].task.transition(Status::Interrupted);
+                let task = state.views[ix].task.clone();
+                state.persist.save(&task);
+                Err(error(format!("未能归档：{failure:#}")))
+            }
+        };
+        self.fay.changed(&state);
+        outcome
+    }
+}
+
+pub struct ImportJob {
+    fay: Fay,
+    store: Option<Arc<Store>>,
+    result: Option<anyhow::Result<import::Scan>>,
+}
+
+impl NapiTask for ImportJob {
+    type Output = ();
+    type JsValue = Option<String>;
+
+    fn compute(&mut self) -> napi::Result<()> {
+        if let Some(store) = &self.store {
+            self.result = Some(import::scan(store));
+        }
+        Ok(())
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> napi::Result<Option<String>> {
+        let Some(result) = self.result.take() else {
+            return Ok(None);
+        };
+        let mut state = self.fay.lock();
+        state.importing = false;
+        let status = match result {
+            Ok(scan) => {
+                let stored = scan.stored_ids();
+                state
+                    .views
+                    .retain(|view| import::keep(&view.task, &stored, view.running()));
+                let mut known: BTreeSet<String> =
+                    state.views.iter().map(|view| view.task.id().to_owned()).collect();
+                for task in &scan.tasks {
+                    if known.insert(task.id().to_owned()) {
+                        state.views.push(View::new(task.clone()));
+                    } else if let Some(view) =
+                        state.views.iter_mut().find(|view| view.task.id() == task.id())
+                    {
+                        let running = view.running();
+                        import::merge(&mut view.task, task, running);
+                    }
+                }
+                scan.status()
+            }
+            Err(failure) => format!("导入失败：{failure:#}"),
+        };
+        state.history = Some(status.clone());
+        self.fay.changed(&state);
+        Ok(Some(status))
+    }
+}
+
+struct Prepared {
+    old: Client,
+    terminals: Vec<Arc<RemoteTerminal>>,
+    resume: Vec<String>,
+    root: PathBuf,
+    exe: PathBuf,
+    events: async_channel::Sender<Notice>,
+}
+
+pub struct SwitchJob {
+    fay: Fay,
+    prepared: Option<Prepared>,
+    result: Option<(anyhow::Result<switch::Replaced>, Vec<String>)>,
+}
+
+impl NapiTask for SwitchJob {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> napi::Result<()> {
+        if let Some(job) = self.prepared.take() {
+            let replaced = switch::replace(job.old, job.terminals, &job.root, &job.exe, job.events);
+            self.result = Some((replaced, job.resume));
+        }
+        Ok(())
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> napi::Result<()> {
+        let Some((result, resume)) = self.result.take() else {
+            return Ok(());
+        };
+        let fay = &self.fay;
+        let mut state = fay.lock();
+        state.upgrading = false;
+        match result {
+            Ok(replaced) => {
+                if let Some(warning) = replaced.warning() {
+                    fay.report(warning);
+                }
+                state.released = false;
+                state.stale = replaced.stale;
+                state.daemon = Ok(replaced.client);
+                state.banner_hidden = false;
+                for id in resume {
+                    if let Some(ix) = state.index(&id)
+                        && let Err(message) = fay.start(&mut state, ix, true)
+                    {
+                        fay.report(message);
+                    }
+                }
+            }
+            Err(failure) => {
+                state.daemon = Err(format!("无法连接后台服务，暂时不能运行 Agent：{failure:#}"));
+                state.stale = false;
+                fay.report(switch::failure(&failure));
+            }
+        }
+        fay.changed(&state);
+        Ok(())
+    }
+}
+
+enum TextKind {
+    Transcript(Option<Conversation>),
+    Preview(Option<Conversation>),
+    Search(String),
+}
+
+pub struct TextJob {
+    store: Arc<Store>,
+    kind: TextKind,
+    result: Option<anyhow::Result<String>>,
+}
+
+impl NapiTask for TextJob {
+    type Output = ();
+    type JsValue = String;
+
+    fn compute(&mut self) -> napi::Result<()> {
+        let store = &self.store;
+        self.result = Some(match &self.kind {
+            TextKind::Transcript(Some(task)) => archive::transcript(store, task),
+            TextKind::Preview(Some(task)) => Ok(task
+                .external_preview()
+                .map(str::to_owned)
+                .or_else(|| search::preview_task(store.root(), task).ok().flatten())
+                .unwrap_or_default()),
+            TextKind::Transcript(None) | TextKind::Preview(None) => Ok(String::new()),
+            TextKind::Search(query) => store.search(query).map(|results| {
+                Value::Array(
+                    results
+                        .iter()
+                        .map(|(task, excerpt)| json!({"id": task.id(), "excerpt": excerpt, "task": dto(&View::new(task.clone()))}))
+                        .collect(),
+                )
+                .to_string()
+            }),
+        });
+        Ok(())
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> napi::Result<String> {
+        self.result
+            .take()
+            .unwrap_or_else(|| Ok(String::new()))
+            .map_err(|failure| error(format!("{failure:#}")))
+    }
+}

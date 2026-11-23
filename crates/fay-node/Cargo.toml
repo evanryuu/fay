@@ -1,0 +1,21 @@
+[package]
+name = "fay-node"
+version = "0.1.0"
+edition = "2024"
+description = "Fay's session controller for the Electron desktop app"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+fay = { path = "../..", default-features = false }
+napi = { version = "2", default-features = false, features = ["napi8"] }
+napi-derive = "2"
+serde_json = "1"
+
+[build-dependencies]
+napi-build = "2"

@@ -7,6 +7,9 @@ license = "MIT"
 repository = "https://github.com/evanryuu/fay"
 publish = false
 
+[workspace]
+members = [".", "crates/fay-node"]
+
 [features]
 default = ["desktop"]
 desktop = ["dep:gpui-kit", "dep:smol", "dep:chrono", "dep:rust-embed", "dep:objc2", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:objc2-speech", "dep:objc2-avf-audio"]
