@@ -266,28 +266,30 @@ impl Workspace {
 
     /// 连着另一个版本的后台服务时的提示；忙的 Agent 数每次绘制现算，不会停在旧数字上
     pub(crate) fn update_banner(&self, cx: &App) -> Option<String> {
-        if self.daemon_upgrading {
-            return Some("正在切换到当前版本的后台服务，Agent 会接着原来的对话重新启动…".into());
-        }
-        if !self.daemon_stale {
-            return None;
-        }
+        switch::banner(
+            self.census(cx),
+            self.daemon_upgrading,
+            self.daemon_stale,
+            self.update_banner_hidden,
+        )
+    }
+
+    fn census(&self, cx: &App) -> switch::Census {
         let (live, busy) = self.daemon_agents(cx);
-        // 收起只管 Agent 还在忙的这段时间，它们都停下来后提示重新出现，不然就找不到切换入口了
-        if self.update_banner_hidden && busy > 0 {
-            return None;
+        let shells = self
+            .tasks
+            .iter()
+            .filter(|view| {
+                view.terminal
+                    .as_ref()
+                    .is_some_and(|view| !view.read(cx).terminal().closed())
+            })
+            .count();
+        switch::Census {
+            live: live.len(),
+            busy,
+            shells,
         }
-        Some(if live.is_empty() {
-            "后台服务还是另一个版本的 Fay 启动的。现在没有 Agent 在运行，可以切换到当前版本。"
-                .into()
-        } else if busy == 0 {
-            "后台服务还是另一个版本的 Fay 启动的。现在所有 Agent 都停在输入框，可以切换到当前版本。"
-                .into()
-        } else {
-            format!(
-                "后台服务还是另一个版本的 Fay 启动的。还有 {busy} 个 Agent 正在工作或等你授权，等它们停下来后再点「切换到当前版本」，就不会打断这一轮。"
-            )
-        })
     }
 
     /// 后台服务里还活着的 Agent，以及其中正在干活或等授权的个数
@@ -307,39 +309,14 @@ impl Workspace {
         (live, busy)
     }
 
-    /// 打开窗口时如果 Agent 都停在输入框就直接切换：shell 在关窗口时已经结束，代价是退出前输入框里没发出的草稿会丢
     pub(crate) fn switch_daemon_on_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.daemon_stale && self.daemon_agents(cx).1 == 0 {
+        if switch::switch_on_open(self.census(cx), self.daemon_stale) {
             self.switch_daemon(window, cx);
         }
     }
 
-    /// 切换会带来的影响，一条一句；为空时切换不影响任何正在用的东西，不用确认
     pub(crate) fn switch_effects(&self, cx: &App) -> Vec<String> {
-        let (live, busy) = self.daemon_agents(cx);
-        let shells = self
-            .tasks
-            .iter()
-            .filter(|view| {
-                view.terminal
-                    .as_ref()
-                    .is_some_and(|view| !view.read(cx).terminal().closed())
-            })
-            .count();
-        let idle = live.len() - busy;
-        let mut effects = Vec::new();
-        if busy > 0 {
-            effects.push(format!("正在工作或等授权的 {busy} 个 Agent 会中断这一轮。"));
-        }
-        if idle > 0 {
-            effects.push(format!(
-                "停在输入框的 {idle} 个 Agent 会接着原来的对话重新启动，输入框里还没发出的文字会丢失。"
-            ));
-        }
-        if shells > 0 {
-            effects.push(format!("打开着的 {shells} 个终端会关闭。"));
-        }
-        effects
+        switch::effects(self.census(cx))
     }
 
     /// 提示条上的「切换到当前版本」：会打断这一轮或关掉终端时先说清楚再切
@@ -384,11 +361,8 @@ impl Workspace {
         };
         self.daemon_upgrading = true;
         let live = self.daemon_agents(cx).0;
-        // 和「退出并停止所有任务」一样：被打断的这一轮标成已中断，恢复后不会还显示「运行中」或「等待回答」
         for &ix in &live {
-            if self.tasks[ix].task.status().active() {
-                self.tasks[ix].task.transition(Status::Interrupted);
-            }
+            switch::interrupt(&mut self.tasks[ix].task);
         }
         let resume: Vec<String> = live
             .into_iter()
@@ -406,31 +380,21 @@ impl Workspace {
         let root = self.store.root().to_path_buf();
         let events = self.daemon_events.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = smol::unblock(move || -> anyhow::Result<_> {
-                for terminal in terminals {
-                    terminal.shutdown();
-                }
-                let retired = old.retire(&root);
-                // 旧服务退了就拉起当前版本；没退就重新接回它，窗口不会停在不接收事件的状态
+            let result = smol::unblock(move || {
                 let exe = std::env::current_exe()?;
-                let (client, stale) = Client::connect_or_spawn(&root, &exe, events)?;
-                client.own()?;
-                Ok((client, stale.is_some(), retired.err()))
+                switch::replace(old, terminals, &root, &exe, events)
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.daemon_upgrading = false;
                 match result {
-                    Ok((client, stale, refused)) => {
-                        this.daemon = Ok(client);
-                        this.daemon_stale = stale;
-                        this.update_banner_hidden = false;
-                        // 第一次没退出、重连时才退掉的情况，最后还是换成了当前版本，不用报错
-                        if let Some(error) = refused.filter(|_| stale) {
-                            this.error = Some(format!(
-                                "没能切换后台服务，已在原来的后台服务里恢复会话。{error:#}"
-                            ));
+                    Ok(replaced) => {
+                        if let Some(warning) = replaced.warning() {
+                            this.error = Some(warning);
                         }
+                        this.daemon_stale = replaced.stale;
+                        this.daemon = Ok(replaced.client);
+                        this.update_banner_hidden = false;
                         let selected = this.selected.clone();
                         for id in resume {
                             if let Some(ix) = this.tasks.iter().position(|v| v.task.id() == id) {
@@ -440,11 +404,10 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        this.daemon = Err(format!("无法连接后台服务，暂时不能运行 Agent：{error:#}"));
+                        this.daemon =
+                            Err(format!("无法连接后台服务，暂时不能运行 Agent：{error:#}"));
                         this.daemon_stale = false;
-                        this.error = Some(format!(
-                            "没能切换后台服务，也没能重新连上：{error:#}。退出 Fay 再打开，停掉的会话可以从会话列表里恢复。"
-                        ));
+                        this.error = Some(switch::failure(&error));
                     }
                 }
                 cx.notify();

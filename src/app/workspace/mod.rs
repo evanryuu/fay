@@ -24,7 +24,7 @@ use fay::{
     storage::store::Store,
     tracker::registry::Trackers,
     vcs::worktree,
-    workflow::{archive, create, events, import, persist::Persister},
+    workflow::{archive, create, events, import, persist::Persister, switch},
 };
 use gpui_kit::component::{
     button::*,
