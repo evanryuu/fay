@@ -24,6 +24,7 @@ use fay::{
     storage::store::Store,
     tracker::registry::Trackers,
     vcs::worktree,
+    workflow::{events, persist::Persister},
 };
 use gpui_kit::component::{
     button::*,
@@ -50,13 +51,6 @@ mod sidebar;
 mod sync;
 mod title_bar;
 mod voice;
-
-enum Persist {
-    Task(AgentTask),
-    Index(AgentTask),
-    Flush(mpsc::Sender<()>),
-    External(Vec<AgentTask>, i64, mpsc::Sender<bool>),
-}
 
 impl TaskView {
     /// 收起只隐藏面板，终端进程继续运行
@@ -140,7 +134,7 @@ impl DaemonLink {
 
 pub struct Workspace {
     store: Arc<Store>,
-    persist: mpsc::Sender<Persist>,
+    persist: Persister,
     daemon: Result<Client, String>,
     /// 换后台服务时新连接也要把通知送进同一个队列
     daemon_events: async_channel::Sender<Notice>,
@@ -279,37 +273,13 @@ impl Workspace {
         } = link;
         let daemon_events = events.clone();
         let receiver = received.clone();
-        let (persist, saves) = mpsc::channel();
-        let db = store.clone();
         let errors = events;
-        std::thread::spawn(move || {
-            for save in saves {
-                let result = match save {
-                    Persist::Task(task) => db.save(&task),
-                    Persist::Index(task) => {
-                        // A missing native transcript must not interfere with task persistence.
-                        // The search view reports indexing failures when the user refreshes it.
-                        let _ = search::index_task(&db, &task);
-                        Ok(())
-                    }
-                    Persist::Flush(done) => {
-                        let _ = done.send(());
-                        Ok(())
-                    }
-                    Persist::External(tasks, through, done) => {
-                        let result = db.save_external(&tasks, through);
-                        let _ = done.send(result.is_ok());
-                        result
-                    }
-                };
-                if let Err(error) = result {
-                    let _ = errors.send_blocking(Notice::Agent(Envelope {
-                        task_id: String::new(),
-                        run: 0,
-                        event: Event::Failed(format!("保存任务失败：{error}")),
-                    }));
-                }
-            }
+        let persist = Persister::spawn(store.clone(), move |error| {
+            let _ = errors.send_blocking(Notice::Agent(Envelope {
+                task_id: String::new(),
+                run: 0,
+                event: Event::Failed(error),
+            }));
         });
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(notice) = receiver.recv().await {
@@ -476,9 +446,7 @@ impl Workspace {
     }
 
     pub(crate) fn save_task(&self, ix: usize) {
-        let _ = self
-            .persist
-            .send(Persist::Task(self.tasks[ix].task.clone()));
+        self.persist.save(&self.tasks[ix].task);
     }
 
     pub(crate) fn add_view(

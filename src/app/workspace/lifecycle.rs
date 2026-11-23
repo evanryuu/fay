@@ -685,9 +685,7 @@ impl Workspace {
         for ix in 0..self.tasks.len() {
             self.save_task(ix);
         }
-        let (done, wait) = mpsc::channel();
-        let _ = self.persist.send(Persist::Flush(done));
-        let _ = wait.recv_timeout(std::time::Duration::from_secs(3));
+        self.persist.flush_within(std::time::Duration::from_secs(3));
         let Ok(client) = &self.daemon else {
             return;
         };
@@ -796,8 +794,7 @@ impl Workspace {
         let task = self.tasks[ix].task.clone();
         let peers: Vec<_> = self.tasks.iter().map(|v| v.task.clone()).collect();
         let store = self.store.clone();
-        let (done, wait) = mpsc::channel();
-        let _ = self.persist.send(Persist::Flush(done));
+        let wait = self.persist.flush();
         cx.dismiss_system_notification(&format!("fay-task-{id}"));
         cx.spawn_in(window, async move |this, cx| {
             let (result, final_task) = smol::unblock(move || {
