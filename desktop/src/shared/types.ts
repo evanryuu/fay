@@ -222,6 +222,8 @@ export interface FayApi {
   setAppearance(value: Appearance): Promise<void>;
   pickDirectory(title: string): Promise<string | null>;
   revealPath(path: string): void;
+  /** 用默认浏览器打开 http(s) 链接 */
+  openExternal(url: string): void;
   openShell(id: string): Promise<void>;
   files(id: string): Promise<string[]>;
   searchFiles(id: string, query: string): Promise<FileSearch>;

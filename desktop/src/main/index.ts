@@ -9,6 +9,8 @@ let fay: NativeFay | null = null;
 let released = false;
 /** 按会话通知的 tag 记下已弹出的通知，读过或归档时要收回 */
 const notices = new Map<string, Notification>();
+/** 没发出去的通知，窗口回到前台时再发一次；会话读过或归档后会被收回 */
+const unsent = new Map<string, Extract<FayEvent, { kind: 'notice' }>>();
 
 /** 开发时默认用独立数据目录，不碰正在用的 Fay；打包后和 GPUI 版共用默认目录 */
 function dataRoot(): string | null {
@@ -24,24 +26,33 @@ function command(value: Command) {
   send('fay:command', value);
 }
 
+function notify(event: Extract<FayEvent, { kind: 'notice' }>) {
+  notices.get(event.tag)?.close();
+  unsent.delete(event.tag);
+  const notice = new Notification({ title: event.title, body: event.body });
+  notice.on('click', () => {
+    window?.show();
+    window?.focus();
+    command({ kind: 'open', id: event.id });
+  });
+  notice.on('failed', (_e, reason) => {
+    unsent.set(event.tag, event);
+    send('fay:event', { kind: 'error', message: `无法发送系统通知：${reason}` });
+  });
+  notice.show();
+  notices.set(event.tag, notice);
+}
+
 function onEvent(json: string) {
   const event = JSON.parse(json) as FayEvent;
   if (event.kind === 'notice') {
-    notices.get(event.tag)?.close();
-    const notice = new Notification({ title: event.title, body: event.body });
-    notice.on('click', () => {
-      window?.show();
-      window?.focus();
-      command({ kind: 'open', id: event.id });
-    });
-    notice.on('failed', (_e, reason) => send('fay:event', { kind: 'error', message: `无法发送系统通知：${reason}` }));
-    notice.show();
-    notices.set(event.tag, notice);
+    notify(event);
     return;
   }
   if (event.kind === 'dismiss') {
     notices.get(event.tag)?.close();
     notices.delete(event.tag);
+    unsent.delete(event.tag);
   }
   send('fay:event', event);
 }
@@ -117,6 +128,10 @@ function registerIpc() {
     return result.canceled ? null : (result.filePaths[0] ?? null);
   });
   ipcMain.on('revealPath', (_e, path: string) => shell.showItemInFolder(path));
+  // 终端和页面里的链接都可能来自 CLI 输出，只放行网页链接
+  ipcMain.on('openExternal', (_e, url: string) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+  });
   handle('quitConfirmation', (stopAgents: boolean) => JSON.parse(controller().quitConfirmation(stopAgents)));
   ipcMain.on('finishQuit', (_e, stopAgents: boolean) => {
     release(stopAgents);
@@ -242,11 +257,19 @@ function createWindow() {
     },
   });
   window.once('ready-to-show', () => window?.show());
+  // 页面里的 target=_blank 链接交给默认浏览器，不在应用里开新窗口
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
   // 关窗口和 ⌘Q 走同一个确认流程，确认后由 finishQuit 真正退出
   window.on('close', (event) => {
     if (released) return;
     event.preventDefault();
     command({ kind: 'quit', stopAgents: false });
+  });
+  window.on('focus', () => {
+    for (const event of [...unsent.values()]) notify(event);
   });
   window.on('closed', () => (window = null));
   if (process.env.ELECTRON_RENDERER_URL) window.loadURL(process.env.ELECTRON_RENDERER_URL);

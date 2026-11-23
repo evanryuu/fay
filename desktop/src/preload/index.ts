@@ -55,6 +55,7 @@ const api: FayApi = {
   setAppearance: (value) => call('setAppearance', value),
   pickDirectory: (title) => call('pickDirectory', title),
   revealPath: (path) => ipcRenderer.send('revealPath', path),
+  openExternal: (url) => ipcRenderer.send('openExternal', url),
   openShell: (id) => call('openShell', id),
   files: (id) => call('files', id),
   searchFiles: (id, query) => call('searchFiles', id, query),
