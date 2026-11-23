@@ -38,6 +38,18 @@ export interface NativeFay {
   searchFiles(id: string, query: string): Promise<string>;
   openFile(id: string, relative: string): Promise<string>;
   saveFile(id: string, text: string): Promise<string>;
+  todos(): string;
+  openTodos(): void;
+  refreshTodos(): void;
+  setTrackerSite(typed: string): string | null;
+  setSlackWatch(enable: boolean): void;
+  finishSlackTodo(key: string): void;
+  startFromTodo(key: string): Promise<string>;
+  holdTodo(key: string): void;
+  releaseTodo(slack: boolean, all: boolean): void;
+  createWorkItem(id: string, title: string, description: string, template: string): Promise<string>;
+  linkWorkItem(id: string, url: string): Promise<string>;
+  unlinkWorkItem(id: string, key: string): void;
   quitConfirmation(stopAgents: boolean): string;
   appearance(): string;
   setAppearance(key: string): void;

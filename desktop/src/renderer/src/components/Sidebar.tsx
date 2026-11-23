@@ -44,6 +44,7 @@ interface Props {
   appearance: Appearance;
   setAppearance(value: Appearance): void;
   onOpenTodos(): void;
+  todoCount: number;
 }
 
 /** 按项目分组、组内按最近活动排序；选中的会话即使排在第五个之后也会露出来 */
@@ -117,7 +118,14 @@ export function Sidebar(props: Props) {
             </span>
           }
         />
-        <NavRow icon={<ListTodo />} label="待办" selected={page === 'todos'} onClick={props.onOpenTodos} />
+        <NavRow
+          icon={<ListTodo />}
+          label="待办"
+          ariaLabel={props.todoCount > 0 ? `待办 ${props.todoCount}` : '待办'}
+          selected={page === 'todos'}
+          onClick={props.onOpenTodos}
+          trailing={props.todoCount > 0 && <Hint>{props.todoCount}</Hint>}
+        />
       </div>
       <div className="mt-4 mb-1 flex h-5 items-center gap-2 px-4 text-xs font-medium text-muted-foreground">
         <span className="flex-1">{archivedView ? '已归档会话' : '会话'}</span>

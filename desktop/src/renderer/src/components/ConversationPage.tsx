@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { DropdownMenu } from 'radix-ui';
-import { Ellipsis, FolderClosed, GitBranch, PanelRight, SquareTerminal } from 'lucide-react';
+import { Ellipsis, FolderClosed, GitBranch, PanelRight, SquareTerminal, X } from 'lucide-react';
 import type { Conversation, Snapshot } from '@shared/types';
-import { useActions } from '../actions';
+import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
 import * as editors from '../editors';
 import * as terminals from '../terminals';
@@ -52,6 +52,44 @@ function Heading({ task, note, snapshot }: { task: Conversation; note?: string; 
         {!note && <GitBranch className="size-3.5 shrink-0" />}
         <span className="min-w-0 truncate">{note ?? task.branch}</span>
       </span>
+    </div>
+  );
+}
+
+/** 标题栏右侧：关联的工作项和它的 Slack 来源；没有关联时不占位置 */
+function LinkedItems({ task }: { task: Conversation }) {
+  const actions = useActions();
+  const todos = useTodosState();
+  const creating = todos?.creatingItem === task.id;
+  const links = todos?.links[task.id] ?? [];
+  if (links.length === 0 && !creating) return null;
+  const external = 'text-info underline-offset-2 hover:underline';
+  return (
+    <div className="flex max-w-[576px] min-w-0 items-center justify-end gap-4 overflow-hidden text-xs">
+      {creating && <span className="text-muted-foreground">正在 Meegle 建单…</span>}
+      {links.map((link) => (
+        <span key={link.key} className="flex min-w-0 items-center gap-1.5">
+          <span className="shrink-0 text-muted-foreground">{todos?.trackerLabels[link.item.tracker] ?? link.item.tracker}</span>
+          {link.url ? (
+            <a href={link.url} target="_blank" rel="noreferrer" className={`min-w-0 truncate ${external}`}>
+              {link.title}
+            </a>
+          ) : (
+            <span className="min-w-0 truncate">{link.title}</span>
+          )}
+          {link.slack_url && (
+            <>
+              <span className="shrink-0 text-muted-foreground">· 来自</span>
+              <a href={link.slack_url} target="_blank" rel="noreferrer" className={`shrink-0 ${external}`}>
+                Slack 讨论
+              </a>
+            </>
+          )}
+          <IconButton size="xs" label={`取消关联「${link.title}」`} tip="取消关联" onClick={() => actions.unlinkWorkItem(task.id, link.key)}>
+            <X className="size-3.5" />
+          </IconButton>
+        </span>
+      ))}
     </div>
   );
 }
@@ -245,6 +283,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
             {task.statusLabel}
           </span>
         )}
+        <LinkedItems task={task} />
         <div className="flex shrink-0 items-center gap-0.5">
           <IconButton
             label={panels.code ? '收起文件与编辑器' : '打开文件与编辑器'}

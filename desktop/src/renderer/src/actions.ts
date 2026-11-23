@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { Closure, Conversation } from '@shared/types';
+import type { Closure, Conversation, Todos } from '@shared/types';
 
 /** 界面各处共用的操作，由 App 实现 */
 export interface Actions {
@@ -23,6 +23,15 @@ export interface Actions {
   discardFile(id: string): void;
   toggleCode(id: string): void;
   toggleTerminal(id: string): void;
+  requestCreateWorkItem(id: string): void;
+  requestLinkWorkItem(id: string): void;
+  unlinkWorkItem(id: string, key: string): void;
+}
+
+export const TodosContext = createContext<Todos | null>(null);
+
+export function useTodosState(): Todos | null {
+  return useContext(TodosContext);
 }
 
 export const ActionsContext = createContext<Actions | null>(null);
