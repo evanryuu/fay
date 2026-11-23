@@ -53,7 +53,7 @@ npm test           # fay-node integration test on a temporary data directory
 npm run package    # desktop/dist/mac-arm64/Fay Preview.app, ad-hoc signed
 ```
 
-The preview is named Fay Preview (`com.local.fay.preview`) so it does not replace an installed fay. A packaged preview uses the default data directory, the same one as fay; open only one of the two windows at a time, because one window owns the background service. Voice input needs the packaged app, because macOS only grants microphone and speech recognition to an app whose Info.plist describes them.
+The preview is named Fay Preview (`com.local.fay.preview`) so it does not replace an installed fay. A packaged preview uses the default data directory and, when `/Applications/fay.app` exists, its `fay` binary, so both apps run the same background service build; open only one of the two windows at a time, because one window owns the background service. Voice input needs the packaged app, because macOS only grants microphone and speech recognition to an app whose Info.plist describes them.
 
 ## New conversations
 
