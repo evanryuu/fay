@@ -3,9 +3,10 @@ import type { AgentKind, Appearance, Closure, Command, Conversation, Draft } fro
 import { ActionsContext, type Actions } from './actions';
 import { fay } from './api';
 import { useDarkMode, useMinuteClock, useSnapshot } from './store';
+import * as editors from './editors';
 import * as terminals from './terminals';
 import { Banner } from './components/Banner';
-import { ConversationPage } from './components/ConversationPage';
+import { ConversationPage, type Panels } from './components/ConversationPage';
 import { useDialogs } from './components/dialogs';
 import { Inbox } from './components/Inbox';
 import { NewConversation } from './components/NewConversation';
@@ -17,6 +18,8 @@ import { Welcome } from './components/Welcome';
 
 /** 侧栏宽度，标题栏左段和侧栏共用这一个值才能对齐 */
 const SIDEBAR_WIDTH = 264;
+
+const CLOSED: Panels = { code: false, terminal: false };
 
 export function App() {
   const { snapshot, error, setError } = useSnapshot();
@@ -39,14 +42,19 @@ export function App() {
     agent: 'Claude',
     executable: '',
   });
+  const [panels, setPanels] = useState<Record<string, Panels>>({});
+  const [dirty, setDirty] = useState<Set<string>>(new Set());
+  const [saving, setSaving] = useState<Set<string>>(new Set());
+  const [fileFocus, setFileFocus] = useState(0);
+  const loadingFiles = useRef(new Set<string>());
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [formFocus, setFormFocus] = useState(0);
   const setDraft = useCallback((update: Partial<Draft>) => setDraftState((current) => ({ ...current, ...update })), []);
 
   const tasks = snapshot?.tasks;
   const find = useCallback((id: string | null) => tasks?.find((task) => task.id === id), [tasks]);
-  const latest = useRef({ snapshot, selected, page, draft, projectFilter });
-  latest.current = { snapshot, selected, page, draft, projectFilter };
+  const latest = useRef({ snapshot, selected, page, draft, projectFilter, panels, saving });
+  latest.current = { snapshot, selected, page, draft, projectFilter, panels, saving };
 
   useEffect(() => {
     fay.appearance().then(setAppearanceState).catch(() => {});
@@ -65,8 +73,28 @@ export function App() {
   }, [dark]);
 
   useEffect(() => {
-    if (tasks) terminals.forget(new Set(tasks.filter((task) => task.attached).map((task) => task.id)));
+    if (!tasks) return;
+    const keep = new Set<string>();
+    for (const task of tasks) {
+      if (task.attached) keep.add(task.id);
+      if (task.shell) keep.add(`${task.id}#shell`);
+    }
+    terminals.forget(keep);
+    editors.forget(new Set(tasks.filter((task) => !task.archived).map((task) => task.id)));
   }, [tasks]);
+
+  useEffect(
+    () =>
+      editors.onDirtyChange((id, value) =>
+        setDirty((current) => {
+          const next = new Set(current);
+          if (value) next.add(id);
+          else next.delete(id);
+          return next;
+        }),
+      ),
+    [],
+  );
 
   const actions = useMemo<Actions>(() => {
     const showError = (message: string) => setError(message);
@@ -129,6 +157,10 @@ export function App() {
       },
       openInbox: () => setPage('inbox'),
       requestArchive: async (task: Conversation, closure: Closure) => {
+        if (editors.file(task.id).dirty || loadingFiles.current.has(task.id) || latest.current.saving.has(task.id)) {
+          showError('请先保存或放弃当前编辑，并等待文件操作完成后再归档。');
+          return;
+        }
         const ask = await fay.archiveConfirmation(task.id, closure);
         if (ask && !(await dialogs.confirm(ask))) return;
         try {
@@ -163,6 +195,83 @@ export function App() {
         if (ok) fay.resume(id);
       },
       showError,
+      openFile: async (id, relative, line) => {
+        const current = editors.file(id);
+        if (line && current.relative === relative) {
+          editors.jump(id, line);
+          return;
+        }
+        if (current.dirty) {
+          showError('当前文件有未保存的编辑。请先保存，或点击“放弃编辑”。');
+          return;
+        }
+        const task = lookup(id);
+        if (!task || task.archiving || task.archived || loadingFiles.current.has(id) || latest.current.saving.has(id)) return;
+        loadingFiles.current.add(id);
+        try {
+          editors.load(id, relative, await fay.openFile(id, relative), line);
+          setPanels((all) => ({ ...all }));
+        } catch (failure) {
+          showError((failure as Error).message);
+        } finally {
+          loadingFiles.current.delete(id);
+        }
+      },
+      saveFile: async (id) => {
+        const task = lookup(id);
+        if (!task || task.archiving || task.archived || latest.current.saving.has(id) || !editors.file(id).relative) return;
+        const text = editors.value(id);
+        setSaving((current) => new Set(current).add(id));
+        try {
+          editors.saved(id, await fay.saveFile(id, text));
+          setError(null);
+        } catch (failure) {
+          showError((failure as Error).message);
+        } finally {
+          setSaving((current) => {
+            const next = new Set(current);
+            next.delete(id);
+            return next;
+          });
+        }
+      },
+      discardFile: async (id) => {
+        const ok = await dialogs.confirm({
+          title: '放弃未保存的编辑？',
+          message: '磁盘上的文件会保留，编辑器将重新读取该文件。',
+          confirm: '放弃编辑',
+          cancel: '继续编辑',
+        });
+        const relative = editors.file(id).relative;
+        if (!ok || !relative) return;
+        try {
+          editors.load(id, relative, await fay.openFile(id, relative));
+        } catch (failure) {
+          showError((failure as Error).message);
+        }
+      },
+      toggleCode: (id) =>
+        setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), code: !all[id]?.code } })),
+      toggleTerminal: async (id) => {
+        const task = lookup(id);
+        if (!task) return;
+        const shown = latest.current.panels[id]?.terminal;
+        if (task.shell && shown) {
+          setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), terminal: false } }));
+          terminals.focus(id);
+          return;
+        }
+        if (task.archiving || task.archived) return;
+        if (!task.shell) {
+          try {
+            await fay.openShell(id);
+          } catch (failure) {
+            showError((failure as Error).message);
+            return;
+          }
+        }
+        setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), terminal: true } }));
+      },
     };
   }, [dialogs, setError, setDraft]);
 
@@ -225,7 +334,7 @@ export function App() {
         return;
       }
       // 没有未保存的编辑时直接退出，Agent 在后台继续运行
-      if (stopAgents && !(await dialogs.confirm(await fay.quitConfirmation(true)))) return;
+      if ((stopAgents || editors.anyDirty()) && !(await dialogs.confirm(await fay.quitConfirmation(stopAgents)))) return;
       fay.finishQuit(stopAgents);
     },
     [dialogs, setError],
@@ -260,6 +369,19 @@ export function App() {
             if (id) actions.openConversation(id);
             break;
           }
+          case 'save': {
+            const { selected, page } = latest.current;
+            if (page === 'conversation' && selected) actions.saveFile(selected);
+            break;
+          }
+          case 'searchFiles': {
+            const { selected, page } = latest.current;
+            const task = latest.current.snapshot?.tasks.find((item) => item.id === selected);
+            if (page !== 'conversation' || !task || task.archived || task.archiving || task.external) break;
+            setPanels((all) => ({ ...all, [task.id]: { ...(all[task.id] ?? CLOSED), code: true } }));
+            setFileFocus((value) => value + 1);
+            break;
+          }
           case 'appearance':
             setAppearance(command.value);
             break;
@@ -277,7 +399,20 @@ export function App() {
   const task = find(selected);
   const shownError = error ?? snapshot.daemonError;
   let content;
-  if (page === 'conversation') content = task ? <ConversationPage key={task.id} task={task} snapshot={snapshot} /> : <Welcome />;
+  if (page === 'conversation')
+    content = task ? (
+      <ConversationPage
+        key={task.id}
+        task={task}
+        snapshot={snapshot}
+        panels={panels[task.id] ?? CLOSED}
+        dirty={dirty.has(task.id)}
+        saving={saving.has(task.id)}
+        focusFileSearch={fileFocus}
+      />
+    ) : (
+      <Welcome />
+    );
   else if (page === 'new')
     content = (
       <NewConversation

@@ -33,6 +33,11 @@ export interface NativeFay {
   importHistory(): Promise<string | null>;
   refreshSearchIndex(): Promise<number | null>;
   quit(stopAgents: boolean): void;
+  openShell(id: string): void;
+  files(id: string): Promise<string>;
+  searchFiles(id: string, query: string): Promise<string>;
+  openFile(id: string, relative: string): Promise<string>;
+  saveFile(id: string, text: string): Promise<string>;
   quitConfirmation(stopAgents: boolean): string;
   appearance(): string;
   setAppearance(key: string): void;

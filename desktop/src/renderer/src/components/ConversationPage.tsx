@@ -1,13 +1,22 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { DropdownMenu } from 'radix-ui';
-import { Ellipsis, FolderClosed, GitBranch, SquareTerminal } from 'lucide-react';
+import { Ellipsis, FolderClosed, GitBranch, PanelRight, SquareTerminal } from 'lucide-react';
 import type { Conversation, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
+import * as editors from '../editors';
 import * as terminals from '../terminals';
 import { ConversationDropdownItems } from './ConversationMenu';
+import { FilesPanel } from './FilesPanel';
+import { Split } from './Split';
 import { RowIndicator } from './status';
-import { Button, Tip, menuContent } from './ui';
+import { Button, IconButton, Tip, menuContent } from './ui';
+
+/** 每个会话自己的面板开关，切换会话后保持原样 */
+export interface Panels {
+  code: boolean;
+  terminal: boolean;
+}
 
 /** 会话类页面共用的单行头部：左边标题和来源，右边操作；高度固定，切换会话时不跳 */
 function PageHeader({ heading, children }: { heading: ReactNode; children?: ReactNode }) {
@@ -96,13 +105,41 @@ function Transcript({ task, label }: { task: Conversation; label: string }) {
   );
 }
 
-function TerminalPane({ task }: { task: Conversation }) {
+function TerminalPane({ terminalKey, run, label }: { terminalKey: string; run: number | null; label: string }) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!host.current) return;
-    return terminals.show(task.id, task.run, host.current);
-  }, [task.id, task.run]);
-  return <div ref={host} className="min-h-0 flex-1 overflow-hidden py-2 pl-4" aria-label="Agent 终端" />;
+    return terminals.show(terminalKey, run, host.current);
+  }, [terminalKey, run]);
+  return <div ref={host} className="min-h-0 flex-1 overflow-hidden py-2 pl-4" aria-label={label} />;
+}
+
+function EditorPane({ task, dirty, saving }: { task: Conversation; dirty: boolean; saving: boolean }) {
+  const actions = useActions();
+  const host = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!host.current) return;
+    return editors.show(task.id, host.current);
+  }, [task.id]);
+  const relative = editors.file(task.id).relative;
+  const name = relative ? relative.split('/').pop() : '编辑器';
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-3">
+        <span className="min-w-0 flex-1 truncate text-[13px]" title={relative ?? undefined}>
+          {name}
+          {dirty && ' · 未保存'}
+        </span>
+        <Button size="xs" disabled={!dirty || saving} onClick={() => actions.discardFile(task.id)}>
+          放弃编辑
+        </Button>
+        <Button size="xs" variant="outline" disabled={!dirty || saving} onClick={() => actions.saveFile(task.id)}>
+          {saving ? '保存中…' : '保存 ⌘S'}
+        </Button>
+      </div>
+      <div ref={host} className="min-h-0 flex-1" />
+    </div>
+  );
 }
 
 function Stopped({ task }: { task: Conversation }) {
@@ -122,7 +159,17 @@ function Stopped({ task }: { task: Conversation }) {
   );
 }
 
-export function ConversationPage({ task, snapshot }: { task: Conversation; snapshot: Snapshot }) {
+interface PageProps {
+  task: Conversation;
+  snapshot: Snapshot;
+  panels: Panels;
+  dirty: boolean;
+  saving: boolean;
+  /** 每次 ⌘⇧F 变化，让文件面板把焦点放进搜索框 */
+  focusFileSearch: number;
+}
+
+export function ConversationPage({ task, snapshot, panels, dirty, saving, focusFileSearch }: PageProps) {
   const actions = useActions();
   const busy = task.archiving || snapshot.tasks.some((item) => item.archiving);
 
@@ -168,6 +215,27 @@ export function ConversationPage({ task, snapshot }: { task: Conversation; snaps
   }
 
   const active = task.status === 'Running' || task.status === 'Waiting';
+  const shellShown = panels.terminal && task.shell;
+  const conversation = (
+    <div className="flex h-full min-h-0 flex-col">
+      {task.attached && <TerminalPane terminalKey={task.id} run={task.run} label="Agent 终端" />}
+      {!task.running && <Stopped task={task} />}
+    </div>
+  );
+  const code = (
+    <Split key="code-panes" name="code-panes" direction="row" fixed="first" size={176} min={120} label="调整文件列表宽度">
+      <FilesPanel id={task.id} focusSearch={focusFileSearch} />
+      <EditorPane task={task} dirty={dirty} saving={saving} />
+    </Split>
+  );
+  const main = panels.code ? (
+    <Split key="conversation-code" name="conversation-code" direction="row" size={560} min={240} label="调整文件与编辑器宽度">
+      {conversation}
+      {code}
+    </Split>
+  ) : (
+    conversation
+  );
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader heading={<Heading task={task} snapshot={snapshot} />}>
@@ -177,11 +245,38 @@ export function ConversationPage({ task, snapshot }: { task: Conversation; snaps
             {task.statusLabel}
           </span>
         )}
-        <MoreMenu task={task} busy={busy} />
+        <div className="flex shrink-0 items-center gap-0.5">
+          <IconButton
+            label={panels.code ? '收起文件与编辑器' : '打开文件与编辑器'}
+            tip="文件与编辑器"
+            selected={panels.code}
+            aria-pressed={panels.code}
+            onClick={() => actions.toggleCode(task.id)}
+          >
+            <PanelRight className="size-4" />
+          </IconButton>
+          <IconButton
+            label={shellShown ? '收起终端' : '打开终端'}
+            tip={shellShown ? '收起终端，里面的进程继续运行' : '在工作目录打开终端'}
+            selected={shellShown}
+            aria-pressed={shellShown}
+            disabled={!shellShown && (task.archiving || task.archived)}
+            onClick={() => actions.toggleTerminal(task.id)}
+          >
+            <SquareTerminal className="size-4" />
+          </IconButton>
+          <MoreMenu task={task} busy={busy} />
+        </div>
       </PageHeader>
-      <div className="flex min-h-0 flex-1 flex-col">
-        {task.attached && <TerminalPane task={task} />}
-        {!task.running && <Stopped task={task} />}
+      <div className="min-h-0 flex-1">
+        {shellShown ? (
+          <Split key="workspace-terminal" name="workspace-terminal" direction="column" size={272} min={96} label="调整终端高度">
+            {main}
+            <TerminalPane terminalKey={`${task.id}#shell`} run={task.shellRun} label="工作目录终端" />
+          </Split>
+        ) : (
+          main
+        )}
       </div>
     </div>
   );

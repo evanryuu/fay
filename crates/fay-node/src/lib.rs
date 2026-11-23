@@ -1,6 +1,7 @@
 //! Electron 窗口的会话控制器：持有数据库、写库线程、后台服务连接和全部会话，规则都来自 fay::workflow
 use fay::{
     agent::{self, Envelope, Event},
+    document::Document,
     daemon::{Client, Kind, Notice, RemoteTerminal, TerminalInfo},
     session::{
         history,
@@ -11,6 +12,7 @@ use fay::{
     },
     storage::{self, store::Store},
     terminal::TerminalPalette,
+    vcs::worktree,
     workflow::{self, archive, create, events, import, notice, persist::Persister, quit, switch},
 };
 use napi::{
@@ -33,6 +35,8 @@ use std::{
 /// 界面重新接上终端时能重放的输出上限
 const OUTPUT_KEEP: usize = 2 << 20;
 
+/// 订阅后台服务原始输出后留在本地的一段，界面重开时从这里重放
+type Kept = Arc<Mutex<VecDeque<u8>>>;
 type Emit = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
 type EmitOutput = ThreadsafeFunction<(String, Vec<u8>), ErrorStrategy::Fatal>;
 
@@ -48,7 +52,14 @@ struct View {
     run: Option<u64>,
     archiving: bool,
     /// 订阅后台服务原始输出之后留下的一段，界面重开时从这里重放
-    output: Option<Arc<Mutex<VecDeque<u8>>>>,
+    output: Option<Kept>,
+    /// 在工作目录打开的终端，收起后进程继续运行
+    shell: Option<Arc<RemoteTerminal>>,
+    shell_output: Option<Kept>,
+    /// 第几次打开工作目录终端；重新打开后界面要换一个新的 xterm
+    shell_run: u32,
+    /// 编辑器里打开的文件，保存时用它确认磁盘上的内容没被别人改过
+    document: Option<Document>,
 }
 
 impl View {
@@ -59,11 +70,34 @@ impl View {
             run: None,
             archiving: false,
             output: None,
+            shell: None,
+            shell_output: None,
+            shell_run: 0,
+            document: None,
         }
     }
 
     fn running(&self) -> bool {
         self.terminal.as_ref().is_some_and(|terminal| !terminal.closed())
+    }
+
+    fn shell_open(&self) -> bool {
+        self.shell.as_ref().is_some_and(|terminal| !terminal.closed())
+    }
+
+    /// 这个会话的全部终端，停止、归档和换后台服务时一起结束
+    fn take_terminals(&mut self) -> impl Iterator<Item = Arc<RemoteTerminal>> {
+        self.output = None;
+        self.shell_output = None;
+        self.terminal.take().into_iter().chain(self.shell.take())
+    }
+
+    fn pane(&mut self, shell: bool) -> (Option<Arc<RemoteTerminal>>, &mut Option<Kept>) {
+        if shell {
+            (self.shell.clone(), &mut self.shell_output)
+        } else {
+            (self.terminal.clone(), &mut self.output)
+        }
     }
 }
 
@@ -104,7 +138,7 @@ impl State {
         switch::Census {
             live,
             busy,
-            shells: 0,
+            shells: self.views.iter().filter(|view| view.shell_open()).count(),
         }
     }
 
@@ -155,9 +189,18 @@ fn dto(view: &View) -> Value {
         "preview": task.external_preview(),
         "running": view.running(),
         "attached": view.terminal.is_some(),
+        "shell": view.shell_open(),
+        "shellRun": view.shell_run,
         "run": view.run,
         "archiving": view.archiving,
     })
+}
+
+fn pane_key(key: &str) -> (&str, bool) {
+    match key.strip_suffix("#shell") {
+        Some(id) => (id, true),
+        None => (key, false),
+    }
 }
 
 fn draft(
@@ -467,9 +510,8 @@ impl Fay {
                         switch::interrupt(&mut view.task);
                         resume.push(view.task.id().to_owned());
                     }
-                    terminals.extend(view.terminal.take());
+                    terminals.extend(view.take_terminals());
                     view.run = None;
-                    view.output = None;
                 }
                 release(&mut state);
                 prepared = Some(Prepared {
@@ -589,6 +631,12 @@ impl Fay {
         Ok(())
     }
 
+    fn worktree(&self, id: &str) -> napi::Result<PathBuf> {
+        let state = self.lock();
+        let ix = state.index(id).ok_or_else(|| error("会话已经不存在"))?;
+        Ok(state.views[ix].task.worktree().to_path_buf())
+    }
+
     fn handle_clone(&self) -> Fay {
         Fay {
             state: self.state.clone(),
@@ -674,7 +722,8 @@ impl Fay {
             return Err(error("请等待会话同步或创建完成后再归档。"));
         }
         state.views[ix].archiving = true;
-        let terminals: Vec<_> = state.views[ix].terminal.iter().cloned().collect();
+        let view = &state.views[ix];
+        let terminals: Vec<_> = view.terminal.iter().chain(&view.shell).cloned().collect();
         let job = ArchiveJob {
             fay: self.handle_clone(),
             id: id.clone(),
@@ -706,24 +755,27 @@ impl Fay {
         Ok(())
     }
 
-    /// 接上一个会话的终端：返回重放内容，之后的输出从 on_output 推过来
+    /// 接上终端：`key` 是会话 ID，或会话 ID 加 `#shell` 表示工作目录终端；返回重放内容，之后的输出带着同一个 key 从 on_output 推过来
     #[napi]
-    pub fn attach(&self, id: String) -> napi::Result<Option<Buffer>> {
+    pub fn attach(&self, key: String) -> napi::Result<Option<Buffer>> {
+        let (id, shell) = pane_key(&key);
         let mut state = self.lock();
-        let Some(ix) = state.index(&id) else {
+        let Some(ix) = state.index(id) else {
             return Ok(None);
         };
-        let Some(terminal) = state.views[ix].terminal.clone() else {
+        let (terminal, output) = state.views[ix].pane(shell);
+        let Some(terminal) = terminal else {
             return Ok(None);
         };
-        if let Some(kept) = &state.views[ix].output {
+        if let Some(kept) = output {
             return Ok(Some(kept.lock().unwrap().iter().copied().collect::<Vec<_>>().into()));
         }
         let (replay, receiver) = terminal.subscribe_output().map_err(error)?;
         let kept = Arc::new(Mutex::new(VecDeque::from(replay.clone())));
-        state.views[ix].output = Some(kept.clone());
-        let emit = self.emit_output.clone();
-        let task_id = id.clone();
+        *output = Some(kept.clone());
+        let emit_output = self.emit_output.clone();
+        let emit = self.emit.clone();
+        let state_ref = self.state.clone();
         thread::spawn(move || {
             while let Ok(bytes) = receiver.recv_blocking() {
                 {
@@ -732,23 +784,26 @@ impl Fay {
                     let excess = kept.len().saturating_sub(OUTPUT_KEEP);
                     kept.drain(..excess);
                 }
-                emit.call((task_id.clone(), bytes), ThreadsafeFunctionCallMode::NonBlocking);
+                emit_output.call((key.clone(), bytes), ThreadsafeFunctionCallMode::NonBlocking);
             }
+            // 后台服务在终端进程退出时断开订阅；工作目录终端没有 Agent 事件，要靠这里刷新界面
+            Fay::send(&emit, state_ref.lock().unwrap().snapshot());
         });
         Ok(Some(replay.into()))
     }
 
     #[napi]
-    pub fn write(&self, id: String, data: Buffer) -> napi::Result<()> {
+    pub fn write(&self, key: String, data: Buffer) -> napi::Result<()> {
+        let (id, shell) = pane_key(&key);
         let mut state = self.lock();
-        let Some(ix) = state.index(&id) else {
+        let Some(ix) = state.index(id) else {
             return Ok(());
         };
-        let Some(terminal) = state.views[ix].terminal.clone() else {
+        let Some(terminal) = state.views[ix].pane(shell).0 else {
             return Ok(());
         };
         // 回车直接交给 CLI；这里只更新侧栏的最近活动
-        if data.contains(&b'\r') {
+        if !shell && !state.views[ix].archiving && data.contains(&b'\r') {
             state.views[ix].task.record_input();
             let task = state.views[ix].task.clone();
             state.persist.save(&task);
@@ -758,15 +813,101 @@ impl Fay {
     }
 
     #[napi]
-    pub fn resize(&self, id: String, cols: u32, rows: u32) -> napi::Result<()> {
+    pub fn resize(&self, key: String, cols: u32, rows: u32) -> napi::Result<()> {
+        let (id, shell) = pane_key(&key);
         let terminal = {
-            let state = self.lock();
-            state.index(&id).and_then(|ix| state.views[ix].terminal.clone())
+            let mut state = self.lock();
+            state.index(id).and_then(|ix| state.views[ix].pane(shell).0)
         };
         if let Some(terminal) = terminal {
             terminal.resize(rows as u16, cols as u16).map_err(error)?;
         }
         Ok(())
+    }
+
+    /// 在会话的工作目录打开终端；已经开着就什么也不做
+    #[napi]
+    pub fn open_shell(&self, id: String) -> napi::Result<()> {
+        let mut state = self.lock();
+        let Some(ix) = state.index(&id) else {
+            return Ok(());
+        };
+        let view = &state.views[ix];
+        if view.shell_open() || view.archiving || view.task.is_archived() || state.upgrading {
+            return Ok(());
+        }
+        let client = state.daemon.clone().map_err(error)?;
+        let terminal = client
+            .shell(&id, state.views[ix].task.worktree(), state.palette)
+            .map_err(error)?;
+        state.views[ix].shell = Some(terminal);
+        state.views[ix].shell_output = None;
+        state.views[ix].shell_run += 1;
+        self.changed(&state);
+        Ok(())
+    }
+
+    /// worktree 里的文件，相对路径，包括还没提交的新文件
+    #[napi]
+    pub fn files(&self, id: String) -> napi::Result<AsyncTask<Blocking>> {
+        let root = self.worktree(&id)?;
+        Ok(Blocking::spawn(move || {
+            let files = worktree::files(&root)?;
+            Ok(json!(files.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>()).to_string())
+        }))
+    }
+
+    /// 按文件名和内容搜索，返回 {names, lines: [{path, line, text}], truncated}
+    #[napi]
+    pub fn search_files(&self, id: String, query: String) -> napi::Result<AsyncTask<Blocking>> {
+        let root = self.worktree(&id)?;
+        Ok(Blocking::spawn(move || {
+            let found = worktree::search(&root, query.trim())?;
+            Ok(json!({
+                "names": found.names.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
+                "lines": found.lines.iter().map(|hit| json!({"path": hit.path.to_string_lossy(), "line": hit.line, "text": hit.text})).collect::<Vec<_>>(),
+                "truncated": found.truncated,
+            })
+            .to_string())
+        }))
+    }
+
+    /// 打开文件交给编辑器，返回文件内容；同一个会话只记住最后打开的那个
+    #[napi]
+    pub fn open_file(&self, id: String, relative: String) -> napi::Result<AsyncTask<Blocking>> {
+        let root = self.worktree(&id)?;
+        let state = self.state.clone();
+        Ok(Blocking::spawn(move || {
+            let document = Document::open(&root, std::path::Path::new(&relative))?;
+            let text = document.text().to_owned();
+            let mut state = state.lock().unwrap();
+            if let Some(ix) = state.index(&id) {
+                state.views[ix].document = Some(document);
+            }
+            Ok(text)
+        }))
+    }
+
+    /// 保存编辑器里的内容；磁盘上的文件在打开后被改过时拒绝覆盖
+    #[napi]
+    pub fn save_file(&self, id: String, text: String) -> napi::Result<AsyncTask<Blocking>> {
+        let mut document = {
+            let state = self.lock();
+            let ix = state.index(&id).ok_or_else(|| error("会话已经不存在"))?;
+            if state.views[ix].archiving || state.views[ix].task.is_archived() {
+                return Err(error("会话正在归档或已归档，不能保存文件。"));
+            }
+            state.views[ix].document.clone().ok_or_else(|| error("没有打开的文件"))?
+        };
+        let state = self.state.clone();
+        Ok(Blocking::spawn(move || {
+            document.save(&text)?;
+            let mut state = state.lock().unwrap();
+            if let Some(ix) = state.index(&id) {
+                state.views[ix].document = Some(document);
+            }
+            Ok(text)
+        }))
     }
 
     /// 已归档和外部会话显示的正文
@@ -917,8 +1058,9 @@ impl Fay {
             return Ok(());
         }
         let mut terminals = vec![];
-        if stop_agents {
-            for view in &mut state.views {
+        for view in &mut state.views {
+            terminals.extend(view.shell.take());
+            if stop_agents {
                 quit::stop(&mut view.task);
                 terminals.extend(view.terminal.take());
             }
@@ -1069,9 +1211,9 @@ impl NapiTask for ArchiveJob {
         state.views[ix].task = task;
         let outcome = match result {
             Ok(closed) => {
-                state.views[ix].terminal = None;
+                drop(state.views[ix].take_terminals());
                 state.views[ix].run = None;
-                state.views[ix].output = None;
+                state.views[ix].document = None;
                 state.history = Some(closed.status().into());
                 if let Some(warning) = &closed.warning {
                     self.fay.report(warning);
@@ -1202,6 +1344,38 @@ impl NapiTask for SwitchJob {
         }
         fay.changed(&state);
         Ok(())
+    }
+}
+
+/// 放到 Rust 线程里跑、以 Promise 返回字符串的阻塞操作
+pub struct Blocking {
+    run: Option<Box<dyn FnOnce() -> anyhow::Result<String> + Send>>,
+    result: Option<anyhow::Result<String>>,
+}
+
+impl Blocking {
+    fn spawn(run: impl FnOnce() -> anyhow::Result<String> + Send + 'static) -> AsyncTask<Self> {
+        AsyncTask::new(Self {
+            run: Some(Box::new(run)),
+            result: None,
+        })
+    }
+}
+
+impl NapiTask for Blocking {
+    type Output = ();
+    type JsValue = String;
+
+    fn compute(&mut self) -> napi::Result<()> {
+        self.result = self.run.take().map(|run| run());
+        Ok(())
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> napi::Result<String> {
+        self.result
+            .take()
+            .unwrap_or_else(|| Ok(String::new()))
+            .map_err(|failure| error(format!("{failure:#}")))
     }
 }
 
