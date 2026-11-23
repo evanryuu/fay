@@ -16,6 +16,7 @@ import { TabBar } from './components/TabBar';
 import { TodosPage, todoCount } from './components/TodosPage';
 import { Button } from './components/ui';
 import { Welcome } from './components/Welcome';
+import { VoiceBar, VoiceButton, useVoice } from './voice';
 
 /** 侧栏宽度，标题栏左段和侧栏共用这一个值才能对齐 */
 const SIDEBAR_WIDTH = 264;
@@ -25,6 +26,7 @@ const CLOSED: Panels = { code: false, terminal: false };
 export function App() {
   const { snapshot, error, setError } = useSnapshot();
   const todos = useTodos();
+  const voice = useVoice(setError);
   const [createRequirement, setCreateRequirement] = useState(false);
   const dialogs = useDialogs();
   const now = useMinuteClock();
@@ -508,6 +510,9 @@ export function App() {
             setFileFocus((value) => value + 1);
             break;
           }
+          case 'voice':
+            voice.pressed('menu');
+            break;
           case 'externalSync':
             actions.externalSettings();
             break;
@@ -519,7 +524,7 @@ export function App() {
             break;
         }
       }),
-    [actions, setAppearance, requestQuit],
+    [actions, setAppearance, requestQuit, voice],
   );
 
   if (!snapshot) return <div className="h-full bg-sidebar" />;
@@ -591,11 +596,13 @@ export function App() {
   return (
     <ActionsContext.Provider value={actions}>
       <TodosContext.Provider value={todos}>
-      <div className="flex h-full flex-col bg-sidebar text-foreground">
+      <div className="relative flex h-full flex-col bg-sidebar text-foreground">
+        <VoiceBar listening={voice.listening} />
         <div className="drag flex h-10 shrink-0 items-stretch">
           <div style={{ width: SIDEBAR_WIDTH }} className="shrink-0" />
           <div className="flex min-w-0 flex-1 items-center gap-2 pr-2 pl-1">
             <TabBar snapshot={snapshot} selected={selected} covering={covering} />
+            <VoiceButton listening={voice.listening !== null} pressed={voice.pressed} released={voice.released} />
           </div>
         </div>
         <div className="flex min-h-0 flex-1">

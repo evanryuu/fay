@@ -157,7 +157,8 @@ export type FayEvent =
   | { kind: 'notice'; id: string; tag: string; title: string; body: string }
   | { kind: 'dismiss'; tag: string }
   | { kind: 'error'; message: string }
-  | ({ kind: 'todos' } & Todos);
+  | ({ kind: 'todos' } & Todos)
+  | { kind: 'voice'; id: number; partial?: string; final?: string; failed?: string };
 
 /** 主进程转给界面的命令：菜单、快捷键和系统通知点击 */
 export type Command =
@@ -171,6 +172,7 @@ export type Command =
   | { kind: 'save' }
   | { kind: 'searchFiles' }
   | { kind: 'externalSync' }
+  | { kind: 'voice' }
   | { kind: 'appearance'; value: Appearance }
   /** ⌘Q、关窗口和「退出并停止所有任务」：界面先确认，再调 finishQuit */
   | { kind: 'quit'; stopAgents: boolean };
@@ -226,6 +228,11 @@ export interface FayApi {
   /** 返回文件内容；保存时控制器用打开时的内容确认磁盘上的文件没被改过 */
   openFile(id: string, relative: string): Promise<string>;
   saveFile(id: string, text: string): Promise<string>;
+  /** 没有权限或不是从打包后的应用启动时抛出原因 */
+  voiceAuthorize(): Promise<void>;
+  voiceStart(id: number): Promise<void>;
+  voiceFinish(): void;
+  voiceCancel(): void;
   /** 正在切换时返回 null */
   externalConfirmation(): Promise<Confirmation | null>;
   /** 返回新的状态说明 */

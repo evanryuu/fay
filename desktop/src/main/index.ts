@@ -34,6 +34,7 @@ function onEvent(json: string) {
       window?.focus();
       command({ kind: 'open', id: event.id });
     });
+    notice.on('failed', (_e, reason) => send('fay:event', { kind: 'error', message: `无法发送系统通知：${reason}` }));
     notice.show();
     notices.set(event.tag, notice);
     return;
@@ -114,6 +115,12 @@ function registerIpc() {
   handle('searchFiles', async (id: string, query: string) => JSON.parse(await controller().searchFiles(id, query)));
   handle('openFile', (id: string, relative: string) => controller().openFile(id, relative));
   handle('saveFile', (id: string, text: string) => controller().saveFile(id, text));
+  handle('voiceAuthorize', async () => {
+    await controller().voiceAuthorize();
+  });
+  handle('voiceStart', (id: number) => controller().voiceStart(id));
+  ipcMain.on('voiceFinish', () => fay?.voiceFinish());
+  ipcMain.on('voiceCancel', () => fay?.voiceCancel());
   handle('externalConfirmation', () => {
     const json = controller().externalConfirmation();
     return json ? JSON.parse(json) : null;
@@ -156,6 +163,8 @@ function menu() {
         item('搜索会话…', 'CmdOrCtrl+K', { kind: 'search' }),
         item('在文件中搜索…', 'CmdOrCtrl+Shift+F', { kind: 'searchFiles' }),
         item('外部 Claude Code 同步…', undefined, { kind: 'externalSync' }),
+        // ⌘⇧Space 由界面自己处理：要分清按住和松开，菜单快捷键只有按下
+        item('语音输入（⌘⇧Space）', undefined, { kind: 'voice' }),
         item('关闭会话标签', 'CmdOrCtrl+W', { kind: 'closeTab' }),
         item('重新打开关闭的会话标签', 'CmdOrCtrl+Shift+T', { kind: 'reopenTab' }),
         item('下一个会话标签', 'Ctrl+Tab', { kind: 'nextTab' }),
