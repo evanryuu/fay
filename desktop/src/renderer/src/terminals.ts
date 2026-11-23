@@ -1,6 +1,7 @@
 import { Terminal, type ILink } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { fay } from './api';
 import { hex } from './colors';
@@ -165,6 +166,9 @@ for (const name of ['mousemove', 'mousedown', 'keydown', 'keyup'] as const) {
 }
 window.addEventListener('blur', () => setOption(false));
 
+/** 链接里成对的括号算链接的一部分（维基百科 Foo_(bar) 这种），末尾的标点和单个右括号不算；在 xterm 自带规则的基础上加了括号 */
+const URL_PATTERN = /(https?|HTTPS?):[/]{2}(?:[^\s"'!*(){}|\\^<>`]|\([^\s"'(){}<>`]*\))*(?:\([^\s"'(){}<>`]*\)|[^\s"':,.!?{}|\\^~\[\]`()<>])/;
+
 /** 按住 Option 点击才打开链接，普通点击留给选中文字 */
 function openWithOption(event: MouseEvent, url: string) {
   if (event.altKey) fay.openExternal(url);
@@ -172,6 +176,8 @@ function openWithOption(event: MouseEvent, url: string) {
 
 /** 终端自己处理的按键：返回要执行的动作，null 表示交给 xterm 处理 */
 function action(term: Terminal, id: string, event: KeyboardEvent): (() => void) | null {
+  // 输入法还在选字时，回车、退格、方向键都是给输入法的
+  if (event.isComposing || event.keyCode === 229) return null;
   const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
   if (event.metaKey && !event.ctrlKey && !event.altKey) {
     if (event.key === 'a') return () => term.selectAll();
@@ -245,10 +251,15 @@ function create(id: string, run: number | null): Entry {
     macOptionClickForcesSelection: true,
     // 右键打开终端菜单，不顺手选中一个词
     rightClickSelectsWord: false,
+    // 和后台服务用的 alacritty 一样，双击 src/a.rs:12 只选中路径
+    wordSeparator: ',│`|:"\' ()[]{}<>\t',
     theme: theme(),
     linkHandler: { activate: openWithOption },
   });
   silenceQueries(term);
+  // 表情按 Unicode 11 的宽度表算 2 格，和后台服务的 alacritty、Claude Code 的排版对齐；Unicode 12 以后新增的表情仍按 1 格
+  term.loadAddon(new Unicode11Addon());
+  term.unicode.activeVersion = '11';
   const fit = new FitAddon();
   term.loadAddon(fit);
   // 链接一直识别，打开要按住 Option；下划线和手形指针只在按住 Option 时出现
@@ -262,7 +273,7 @@ function create(id: string, run: number | null): Entry {
           callback(links);
         }),
     });
-  term.loadAddon(new WebLinksAddon(openWithOption));
+  term.loadAddon(new WebLinksAddon(openWithOption, { urlRegex: URL_PATTERN }));
   keys(term, id);
   term.onData((data) => fay.write(id, data));
   term.onBinary((data) => fay.write(id, data, true));
@@ -273,7 +284,13 @@ function create(id: string, run: number | null): Entry {
     'paste',
     (event) => {
       const data = event.clipboardData;
-      if (!data || data.types.includes('text/plain')) return;
+      if (!data) return;
+      if (data.types.includes('text/plain')) {
+        event.preventDefault();
+        event.stopPropagation();
+        pasteText(term, data.getData('text/plain'));
+        return;
+      }
       if ([...data.items].some((item) => item.type.startsWith('image/'))) {
         event.preventDefault();
         event.stopPropagation();
@@ -282,6 +299,20 @@ function create(id: string, run: number | null): Entry {
     },
     true,
   );
+  // 拖进来的文件按 macOS 终端的写法粘贴路径：空格和 shell 特殊字符加反斜杠，中文等文字原样保留
+  host.addEventListener('dragover', (event) => {
+    if (!event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  });
+  host.addEventListener('drop', (event) => {
+    const files = [...(event.dataTransfer?.files ?? [])];
+    if (!files.length) return;
+    event.preventDefault();
+    const paths = files.map((file) => fay.pathForFile(file)).filter(Boolean);
+    if (paths.length) pasteText(term, paths.map((path) => path.replace(/([^\p{L}\p{N}\p{M}_@%+=:,./-])/gu, '\\$1')).join(' ') + ' ');
+    term.focus();
+  });
   const entry: Entry = { run, term, fit, host, opened: false, webgl: null, pending: [], size: null, mouse: false };
   trackMouse(term, entry);
   forwardWheel(term, entry, id);
@@ -391,13 +422,18 @@ export function screenText(key: string): string {
   return lines.join('\n');
 }
 
+/** 去掉粘贴内容里的 ESC：文字里夹着括号粘贴的结束标记时，后面的内容会被 CLI 当成按键执行 */
+function pasteText(term: Terminal, text: string) {
+  term.paste(text.replace(/\x1b/g, ''));
+}
+
 /** 和 ⌘V 一样：有文字就按粘贴发送（CLI 开着括号粘贴模式时会自动包上），只有图片时发 Ctrl-V */
 export async function paste(key: string) {
   const term = entries.get(key)?.term;
   if (!term) return;
   const text = await navigator.clipboard.readText().catch(() => '');
   if (text) {
-    term.paste(text);
+    pasteText(term, text);
     return;
   }
   const items = await navigator.clipboard.read().catch(() => []);

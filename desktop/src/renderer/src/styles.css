@@ -162,6 +162,13 @@ body {
   background: var(--selection);
 }
 
+/* 输入法还没上屏的拼音：用终端自己的颜色加下划线，不用 xterm 默认的黑底白字 */
+.xterm .composition-view {
+  background: var(--background);
+  color: var(--foreground);
+  text-decoration: underline;
+}
+
 .page-enter {
   animation: page-enter 150ms ease-out;
 }

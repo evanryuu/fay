@@ -273,6 +273,8 @@ export interface FayApi {
   revealPath(path: string): void;
   /** 用默认浏览器打开 http(s) 链接 */
   openExternal(url: string): void;
+  /** 拖进窗口的文件在磁盘上的完整路径；不是本地文件时返回空字符串 */
+  pathForFile(file: File): string;
   openShell(id: string): Promise<void>;
   files(id: string): Promise<string[]>;
   searchFiles(id: string, query: string): Promise<FileSearch>;

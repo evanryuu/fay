@@ -306,6 +306,10 @@ function createWindow(appearance: string) {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
+  // 文件拖到终端以外的地方时 Chromium 默认会打开这个文件，把整个界面换掉；同一个地址的重新加载照常放行
+  window.webContents.on('will-navigate', (event) => {
+    if (event.url !== window?.webContents.getURL()) event.preventDefault();
+  });
   // 关窗口和 ⌘Q 走同一个确认流程，确认后由 finishQuit 真正退出
   window.on('close', (event) => {
     if (released) return;
