@@ -9,11 +9,6 @@ import './styles.css';
 const saved = new URLSearchParams(location.search).get('appearance');
 const dark = saved === 'dark' || (saved === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
 document.documentElement.classList.toggle('dark', dark);
-// 窗口不在前台时暂停转圈动画，省 CPU
-const active = () => document.documentElement.classList.toggle('inactive', !document.hasFocus());
-window.addEventListener('focus', active);
-window.addEventListener('blur', active);
-active();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

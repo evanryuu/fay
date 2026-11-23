@@ -162,10 +162,6 @@ body {
   background: var(--selection);
 }
 
-.inactive .animate-spin {
-  animation-play-state: paused;
-}
-
 .page-enter {
   animation: page-enter 150ms ease-out;
 }
