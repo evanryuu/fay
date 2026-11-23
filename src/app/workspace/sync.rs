@@ -4,35 +4,18 @@ impl Workspace {
     pub(crate) fn start_external_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let initial = smol::unblock(move || {
-                let enabled = external::enabled_on_launch(store.root());
-                let setup = if enabled {
-                    std::env::current_exe()
-                        .map_err(anyhow::Error::from)
-                        .and_then(|exe| {
-                            external::configure(store.root(), &external::claude_home(), &exe, true)
-                        })
-                } else {
-                    Ok(())
-                };
-                (Monitor::new(store).map(Arc::new), enabled, setup)
+            let started = smol::unblock(move || {
+                let exe = std::env::current_exe().unwrap_or_default();
+                workflow::external::start(store, &exe)
             })
             .await;
-            let (monitor, enabled, setup) = initial;
             let _ = this.update_in(cx, |this, _, cx| {
                 this.external_changing = false;
-                this.external_enabled = enabled && setup.is_ok();
-                this.external_status = match setup {
-                    Ok(()) if enabled => "已开启，外部会话会自动进入待处理。".into(),
-                    Ok(()) => "已停用外部会话同步。".into(),
-                    Err(error) => format!("外部 Claude Code 同步未启用：{error}"),
-                };
-                if let Err(error) = &monitor {
-                    this.external_status = error.to_string();
-                }
+                this.external_enabled = started.enabled;
+                this.external_status = started.status;
                 cx.notify();
             });
-            let Ok(monitor) = monitor else {
+            let Some(monitor) = started.monitor else {
                 return;
             };
             loop {
@@ -70,7 +53,7 @@ impl Workspace {
                     Err(error) => {
                         if this
                             .update_in(cx, |this, _, cx| {
-                                this.external_status = format!("外部会话暂时无法同步：{error}");
+                                this.external_status = workflow::external::sync_failed(&error);
                                 cx.notify();
                             })
                             .is_err()
@@ -96,10 +79,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<mpsc::Receiver<bool>> {
         // Archive's final snapshot owns its task until it finishes. Leave the queue intact.
-        if self.history_importing
-            || self.tasks.iter().any(|v| v.archiving)
-            || (!self.external_enabled && !events.is_empty())
-        {
+        if workflow::external::holds(
+            self.history_importing,
+            self.tasks.iter().any(|v| v.archiving),
+            self.external_enabled,
+            !events.is_empty(),
+        ) {
             return None;
         }
         let mut changed = std::collections::BTreeSet::new();
@@ -166,24 +151,16 @@ impl Workspace {
             return;
         }
         let enabled = !self.external_enabled;
-        let body = format!(
-            "{}\n\n{}\n\nFay 只同步状态，不会自动批准工具操作。停用时会保留其他应用的 hooks。",
-            self.external_status,
-            external::claude_home().join("settings.json").display()
-        );
+        let ask = workflow::external::confirmation(&self.external_status, self.external_enabled);
         let owner = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let owner = owner.clone();
             dialog
                 .confirm()
-                .title("外部 Claude Code 同步")
-                .child(body.clone())
-                .ok_text(if enabled {
-                    "启用同步"
-                } else {
-                    "停用同步"
-                })
-                .cancel_text("取消")
+                .title(ask.title)
+                .child(ask.message.clone())
+                .ok_text(ask.confirm)
+                .cancel_text(ask.cancel)
                 .on_ok(move |_, window, cx| {
                     let _ = owner.update(cx, |this, cx| {
                         this.set_external_enabled(enabled, window, cx)
@@ -206,26 +183,18 @@ impl Workspace {
         let root = self.store.root().to_path_buf();
         cx.spawn_in(window, async move |this, cx| {
             let result = smol::unblock(move || {
-                std::env::current_exe()
-                    .map_err(anyhow::Error::from)
-                    .and_then(|exe| {
-                        external::configure(&root, &external::claude_home(), &exe, enabled)
-                    })
+                let exe = std::env::current_exe().unwrap_or_default();
+                workflow::external::set_enabled(&root, &exe, enabled)
             })
             .await;
             let _ = this.update_in(cx, |this, _, cx| {
                 this.external_changing = false;
                 match result {
-                    Ok(()) => {
+                    Ok(status) => {
                         this.external_enabled = enabled;
-                        this.external_status = if enabled {
-                            "已开启，外部会话会自动进入待处理。"
-                        } else {
-                            "已停用外部会话同步。"
-                        }
-                        .into();
+                        this.external_status = status;
                     }
-                    Err(error) => this.error = Some(format!("无法更改外部会话同步：{error}")),
+                    Err(error) => this.error = Some(error),
                 }
                 cx.notify();
             });

@@ -2,6 +2,7 @@
 pub mod archive;
 pub mod create;
 pub mod events;
+pub mod external;
 pub mod import;
 pub mod notice;
 pub mod persist;
