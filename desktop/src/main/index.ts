@@ -1,8 +1,29 @@
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { BrowserWindow, Menu, Notification, app, dialog, ipcMain, nativeTheme, shell } from 'electron';
 import type { Command, Draft, FayEvent } from '../shared/types';
 import { fayExecutable, loadNative, type NativeFay } from './native';
+
+/** fay 命令行的各种模式：hook、MCP、后台服务和编排子命令；参数格式见 src/app/main.rs */
+const CLI_MODES = new Set(['--external-claude-event', '--agent-event', '--prompt-hint', '--daemon', '--mcp', 'spawn', 'send', 'wait', 'read', 'ls']);
+
+// 应用的可执行文件也叫 fay，旧会话的 hook 和 MCP 配置里写的就是它的路径：带着命令行参数被调用时交给包里的 fay，不开窗口
+if (app.isPackaged && CLI_MODES.has(process.argv[1] ?? '')) {
+  app.dock?.hide();
+  const result = spawnSync(fayExecutable(), process.argv.slice(1), { stdio: 'inherit' });
+  process.exit(result.status ?? 1);
+}
+
+// Chromium 的缓存默认放在以应用名命名的目录，和 Fay 的数据目录同名，必须分开
+app.setPath('userData', join(app.getPath('appData'), app.isPackaged ? 'fay-electron' : 'fay-electron-dev'));
+
+// 同一时间只有一个窗口占有后台服务；再打开一次时回到已有的窗口
+if (!app.requestSingleInstanceLock()) app.exit(0);
+app.on('second-instance', () => {
+  window?.show();
+  window?.focus();
+});
 
 let window: BrowserWindow | null = null;
 let fay: NativeFay | null = null;
@@ -12,7 +33,7 @@ const notices = new Map<string, Notification>();
 /** 没发出去的通知，窗口回到前台时再发一次；会话读过或归档后会被收回 */
 const unsent = new Map<string, Extract<FayEvent, { kind: 'notice' }>>();
 
-/** 开发时默认用独立数据目录，不碰正在用的 Fay；打包后和 GPUI 版共用默认目录 */
+/** 开发时默认用独立数据目录，不碰正在用的 Fay；打包后用默认目录 */
 function dataRoot(): string | null {
   if (process.env.FAY_DATA) return process.env.FAY_DATA;
   return app.isPackaged ? null : join(homedir(), 'Library/Application Support/fay-electron-dev');
@@ -42,6 +63,7 @@ function notify(event: Extract<FayEvent, { kind: 'notice' }>) {
       message: `无法发送系统通知：${reason}。请在系统设置 → 通知中允许 Fay 通知；返回 Fay 后会重试未读任务的通知`,
     });
   });
+  notice.on('show', () => send('fay:event', { kind: 'notificationShown' }));
   notice.show();
   notices.set(event.tag, notice);
 }

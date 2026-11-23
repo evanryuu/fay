@@ -57,7 +57,7 @@ function Highlighted({ text, query }: { text: string; query: string }) {
 
 const row = 'flex h-7 w-full min-w-0 items-center gap-1 rounded px-2 text-left text-[13px] outline-none hover:bg-secondary-hover focus-visible:ring-2 focus-visible:ring-ring';
 
-export function FilesPanel({ id, focusSearch, status }: { id: string; focusSearch: number; status: string }) {
+export function FilesPanel({ id, focusSearch, status, running }: { id: string; focusSearch: number; status: string; running: boolean }) {
   const actions = useActions();
   const [files, setFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
@@ -77,12 +77,14 @@ export function FilesPanel({ id, focusSearch, status }: { id: string; focusSearc
       .finally(() => setLoading(false));
   };
   useEffect(refresh, [id]);
-  // Agent 跑完一轮可能改了文件，和 GPUI 版一样重新读一遍文件树
-  const previous = useRef(status);
+  // 和 GPUI 版一样在一轮完成、失败或 CLI 退出时重新读文件树：Agent 可能改了文件
+  const previous = useRef({ status, running });
   useEffect(() => {
-    if (previous.current === 'Running' && status !== 'Running') refresh();
-    previous.current = status;
-  }, [status]);
+    const before = previous.current;
+    const ended = (status !== before.status && (status === 'Completed' || status === 'Failed')) || (before.running && !running);
+    if (ended) refresh();
+    previous.current = { status, running };
+  }, [status, running]);
 
   useEffect(() => {
     if (focusSearch === 0) return;

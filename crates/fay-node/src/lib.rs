@@ -599,7 +599,15 @@ impl Fay {
         for (slot, color) in colors.iter_mut().zip(ansi) {
             *slot = color;
         }
-        self.lock().palette = TerminalPalette::new(foreground, background, colors);
+        let palette = TerminalPalette::new(foreground, background, colors);
+        let mut state = self.lock();
+        state.palette = palette;
+        // 正在运行和接回来的 CLI 查询终端颜色时也要拿到新颜色
+        for view in &state.views {
+            for terminal in view.terminal.iter().chain(&view.shell) {
+                terminal.set_palette(palette);
+            }
+        }
     }
 
     #[napi]
