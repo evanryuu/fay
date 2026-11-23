@@ -303,6 +303,10 @@ enum Request {
     Frame {
         terminal: u64,
     },
+    /// 回复重放用的原始输出（base64），之后这个连接持续收到 Output 推送
+    Subscribe {
+        terminal: u64,
+    },
     Text {
         terminal: u64,
     },
@@ -348,6 +352,11 @@ enum Incoming {
     },
     Changed(u64),
     Closed(u64),
+    /// 订阅过的终端新产生的原始输出，base64
+    Output {
+        id: u64,
+        data: String,
+    },
     Agent(Envelope),
     Spawned {
         task: Box<Task>,

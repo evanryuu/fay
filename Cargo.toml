@@ -29,6 +29,7 @@ portable-pty = "0.9"
 alacritty_terminal = "0.25"
 libc = "0.2"
 async-channel = "2"
+base64 = "0.22"
 smol = { version = "2", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 gpui-kit = { version = "=0.7.3", features = ["tree-sitter-rust", "tree-sitter-typescript", "tree-sitter-toml", "tree-sitter-markdown"], optional = true }

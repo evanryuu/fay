@@ -1622,6 +1622,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "block2 0.6.2",
  "chrono",
  "gpui-kit",
