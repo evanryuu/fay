@@ -695,28 +695,17 @@ impl Workspace {
         if self.tasks[ix].task.is_archived() || self.tasks.iter().any(|v| v.archiving) {
             return;
         }
-        if closure == Closure::Completed && !self.tasks[ix].task.imported() {
+        if let Some(ask) = archive::confirmation(&self.tasks[ix].task, closure) {
             let id = self.tasks[ix].task.id().to_owned();
-            let title = self.tasks[ix].task.title().to_owned();
-            let path = self.tasks[ix].task.worktree().display().to_string();
-            let message = if self.tasks[ix].task.uses_existing_directory() {
-                format!(
-                    "{title}\n\nFay 会停止这个会话的终端，并归档会话。原目录、文件和 Git 分支都会保留：\n{path}"
-                )
-            } else {
-                format!(
-                    "{title}\n\nFay 会停止这个会话的终端，并清理其独占 worktree：\n{path}\n\n对话记录和 Git 分支会保留。共享目录不会删除；未提交或被忽略的文件会阻止清理。"
-                )
-            };
             let owner = cx.entity().downgrade();
             window.open_alert_dialog(cx, move |dialog, _, _| {
                 let owner = owner.clone();
                 let id = id.clone();
                 dialog
                     .confirm()
-                    .title("完成并归档会话？")
-                    .child(message.clone())
-                    .ok_text("完成并归档")
+                    .title(ask.title)
+                    .child(ask.message.clone())
+                    .ok_text(ask.confirm)
                     .cancel_text("取消")
                     .on_ok(move |_, window, cx| {
                         let _ = owner.update(cx, |this, cx| {
@@ -768,57 +757,7 @@ impl Workspace {
         cx.dismiss_system_notification(&format!("fay-task-{id}"));
         cx.spawn_in(window, async move |this, cx| {
             let (result, final_task) = smol::unblock(move || {
-                let mut task = task;
-                let result = (|| -> anyhow::Result<(bool, Option<String>)> {
-                    // Flush old saves and reject late process events while the conversation closes.
-                    wait.recv_timeout(std::time::Duration::from_secs(5))?;
-                    for terminal in terminals {
-                        terminal.shutdown();
-                        anyhow::ensure!(
-                            terminal.exit_success().is_some(),
-                            "终端尚未停止，worktree 已保留。"
-                        );
-                    }
-                    search::capture_session(store.root(), &mut task)?;
-                    // A missing native file must not erase previously indexed messages.
-                    let _ = search::index_task(&store, &task);
-                    task.archive(closure);
-                    // Persist first: a crash during cleanup must never reopen a removed directory.
-                    if let Err(error) = store.save(&task) {
-                        task.unarchive();
-                        return Err(error);
-                    }
-                    let removed = if closure == Closure::Completed {
-                        match worktree::remove_for_completion(
-                            &task,
-                            &peers,
-                            &worktree::default_root(),
-                            &store.root().join("worktrees"),
-                        ) {
-                            Ok(removed) => removed,
-                            Err(error) => {
-                                if std::fs::symlink_metadata(task.worktree()).is_err_and(|error| {
-                                    error.kind() == std::io::ErrorKind::NotFound
-                                }) {
-                                    return Ok((
-                                        true,
-                                        Some(format!(
-                                            "会话已归档，目录已移除，但 Git 清理报告错误：{error}"
-                                        )),
-                                    ));
-                                }
-                                task.unarchive();
-                                task.transition(Status::Interrupted);
-                                store.save(&task)?;
-                                return Err(error);
-                            }
-                        }
-                    } else {
-                        false
-                    };
-                    Ok((removed, None))
-                })();
-                (result, task)
+                archive::close(task, closure, terminals, &peers, &store, wait)
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -826,22 +765,15 @@ impl Workspace {
                     this.tasks[ix].archiving = false;
                     this.tasks[ix].task = final_task;
                     match result {
-                        Ok((removed, warning)) => {
-                            this.error = warning;
+                        Ok(closed) => {
+                            this.error = closed.warning.clone();
                             this.tasks[ix].terminal_run = None;
                             this.tasks[ix].agent_terminal = None;
                             this.tasks[ix].terminal = None;
                             this.tasks[ix].document = None;
                             this.tasks[ix].show_code = false;
                             this.tasks[ix].archive_preview = None;
-                            this.history_status = Some(
-                                if removed {
-                                    "会话已完成并归档，worktree 已删除，Git 分支已保留。"
-                                } else {
-                                    "会话已归档，原目录已保留。"
-                                }
-                                .into(),
-                            );
+                            this.history_status = Some(closed.status().into());
                             if this.selected.as_deref() == Some(id.as_str()) {
                                 this.archived = true;
                                 this.inbox = false;

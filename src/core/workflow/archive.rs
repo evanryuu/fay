@@ -1,0 +1,166 @@
+//! 归档和「完成并归档」：停终端、保存正文、先存归档状态再清理 worktree
+use crate::{
+    daemon::RemoteTerminal,
+    session::{
+        search,
+        task::{Closure, Status, Task},
+    },
+    storage::store::Store,
+    vcs::worktree,
+};
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+/// 需要先让人确认时的标题、说明和确认按钮
+pub struct Confirmation {
+    pub title: &'static str,
+    pub message: String,
+    pub confirm: &'static str,
+}
+
+/// 只有「完成并归档」一个 Fay 建的会话会动目录，所以只有它需要确认
+pub fn confirmation(task: &Task, closure: Closure) -> Option<Confirmation> {
+    if closure != Closure::Completed || task.imported() {
+        return None;
+    }
+    let title = task.title();
+    let path = task.worktree().display();
+    let message = if task.uses_existing_directory() {
+        format!(
+            "{title}\n\nFay 会停止这个会话的终端，并归档会话。原目录、文件和 Git 分支都会保留：\n{path}"
+        )
+    } else {
+        format!(
+            "{title}\n\nFay 会停止这个会话的终端，并清理其独占 worktree：\n{path}\n\n对话记录和 Git 分支会保留。共享目录不会删除；未提交或被忽略的文件会阻止清理。"
+        )
+    };
+    Some(Confirmation {
+        title: "完成并归档会话？",
+        message,
+        confirm: "完成并归档",
+    })
+}
+
+pub struct Closed {
+    /// worktree 目录已经删掉
+    pub removed: bool,
+    /// 归档成功但清理有问题时给人看的说明
+    pub warning: Option<String>,
+}
+
+impl Closed {
+    pub fn status(&self) -> &'static str {
+        if self.removed {
+            "会话已完成并归档，worktree 已删除，Git 分支已保留。"
+        } else {
+            "会话已归档，原目录已保留。"
+        }
+    }
+}
+
+/// 会阻塞。`flushed` 是写库线程的刷盘回执：等旧的保存写完，关闭期间迟到的进程事件不会再改状态。
+/// 返回值里的 Task 总是最终状态，失败时也要拿它替换窗口里的那份。
+pub fn close(
+    mut task: Task,
+    closure: Closure,
+    terminals: Vec<Arc<RemoteTerminal>>,
+    peers: &[Task],
+    store: &Store,
+    flushed: mpsc::Receiver<()>,
+) -> (anyhow::Result<Closed>, Task) {
+    let result = (|| -> anyhow::Result<Closed> {
+        flushed.recv_timeout(Duration::from_secs(5))?;
+        for terminal in terminals {
+            terminal.shutdown();
+            anyhow::ensure!(
+                terminal.exit_success().is_some(),
+                "终端尚未停止，worktree 已保留。"
+            );
+        }
+        search::capture_session(store.root(), &mut task)?;
+        // 本机 CLI 的会话文件没了也不能抹掉之前已经索引的对话
+        let _ = search::index_task(store, &task);
+        task.archive(closure);
+        // 先存归档状态：清理到一半崩溃也不会重新打开已经删掉的目录
+        if let Err(error) = store.save(&task) {
+            task.unarchive();
+            return Err(error);
+        }
+        if closure != Closure::Completed {
+            return Ok(Closed {
+                removed: false,
+                warning: None,
+            });
+        }
+        match worktree::remove_for_completion(
+            &task,
+            peers,
+            &worktree::default_root(),
+            &store.root().join("worktrees"),
+        ) {
+            Ok(removed) => Ok(Closed {
+                removed,
+                warning: None,
+            }),
+            Err(error)
+                if std::fs::symlink_metadata(task.worktree())
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(Closed {
+                    removed: true,
+                    warning: Some(format!(
+                        "会话已归档，目录已移除，但 Git 清理报告错误：{error}"
+                    )),
+                })
+            }
+            Err(error) => {
+                task.unarchive();
+                task.transition(Status::Interrupted);
+                store.save(&task)?;
+                Err(error)
+            }
+        }
+    })();
+    (result, task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::task::AgentKind;
+
+    fn task() -> Task {
+        Task::new(
+            "侧边对话".into(),
+            "任务".into(),
+            "/repo".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        )
+    }
+
+    #[test]
+    fn only_completing_a_fay_conversation_asks_before_touching_its_directory() {
+        let task = task();
+        assert!(confirmation(&task, Closure::Archived).is_none());
+        let ask = confirmation(&task, Closure::Completed).unwrap();
+        assert_eq!(ask.confirm, "完成并归档");
+        assert!(ask.message.contains("清理其独占 worktree"));
+    }
+
+    #[test]
+    fn archiving_keeps_the_directory_and_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let (done, flushed) = mpsc::channel();
+        done.send(()).unwrap();
+        let (result, task) = close(task(), Closure::Archived, vec![], &[], &store, flushed);
+        let closed = result.unwrap();
+        assert!(!closed.removed);
+        assert_eq!(closed.status(), "会话已归档，原目录已保留。");
+        assert!(task.is_archived());
+        assert!(store.task(task.id()).unwrap().unwrap().is_archived());
+    }
+}
