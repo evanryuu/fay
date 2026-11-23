@@ -59,6 +59,8 @@ function forwardWheel(term: Terminal, entry: Entry, key: string) {
 }
 
 const entries = new Map<string, Entry>();
+/** 每个终端最后一次抢焦点用的标记；同一次显示里因为布局变化重新挂载时不再抢 */
+const focusedTokens = new Map<string, string>();
 
 fay.onOutput((id, data) => {
   const entry = entries.get(id);
@@ -144,6 +146,13 @@ const OPTION_EDIT: Record<string, string> = {
   Backspace: '\x1b\x7f',
 };
 
+/** 鼠标移动和按键时记下 Option 有没有按着，链接只在按着时出现 */
+let optionHeld = false;
+for (const name of ['mousemove', 'mousedown', 'keydown', 'keyup'] as const) {
+  window.addEventListener(name, (event) => (optionHeld = event.altKey), true);
+}
+window.addEventListener('blur', () => (optionHeld = false));
+
 /** 按住 Option 点击才打开链接，普通点击留给选中文字 */
 function openWithOption(event: MouseEvent, url: string) {
   if (event.altKey) fay.openExternal(url);
@@ -188,6 +197,9 @@ function create(id: string, run: number | null): Entry {
     allowProposedApi: true,
     // Option 留给按词编辑和点击链接：Option 加字母发 ESC 前缀，和 GPUI 版一样
     macOptionIsMeta: true,
+    // Option 点击只打开链接，不能顺手发方向键挪光标；Option 拖动是普通选中，不是按列选中
+    altClickMovesCursor: false,
+    macOptionClickForcesSelection: true,
     // 右键打开终端菜单，不顺手选中一个词
     rightClickSelectsWord: false,
     theme: theme(),
@@ -196,6 +208,10 @@ function create(id: string, run: number | null): Entry {
   silenceQueries(term);
   const fit = new FitAddon();
   term.loadAddon(fit);
+  // 和 GPUI 版一样只在按住 Option 时把文字当成链接：不按 Option 时不下划线、不变手形
+  const register = term.registerLinkProvider.bind(term);
+  term.registerLinkProvider = (provider) =>
+    register({ provideLinks: (line, callback) => (optionHeld ? provider.provideLinks(line, callback) : callback(undefined)) });
   term.loadAddon(new WebLinksAddon(openWithOption));
   keys(term, id);
   term.onData((data) => fay.write(id, data));
@@ -242,7 +258,8 @@ function dispose(id: string) {
 }
 
 /** 把会话的终端放进容器；同一轮终端复用原来的 xterm，换了一轮就重新建 */
-export function show(id: string, run: number | null, container: HTMLElement): () => void {
+/** `focusToken` 和上次不同时把焦点给这个终端；传 null 表示不抢焦点 */
+export function show(id: string, run: number | null, container: HTMLElement, focusToken: string | null): () => void {
   let entry = entries.get(id);
   if (entry && entry.run !== run) {
     dispose(id);
@@ -281,9 +298,11 @@ export function show(id: string, run: number | null, container: HTMLElement): ()
   };
   const observer = new ResizeObserver(fit);
   observer.observe(container);
+  const focus = focusToken !== null && focusedTokens.get(id) !== focusToken;
+  if (focus) focusedTokens.set(id, focusToken);
   requestAnimationFrame(() => {
     fit();
-    current.term.focus();
+    if (focus) current.term.focus();
   });
   return () => {
     observer.disconnect();

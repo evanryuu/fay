@@ -12,6 +12,8 @@ export function useSnapshot() {
     const stop = fay.onEvent((event) => {
       if (event.kind === 'snapshot') setSnapshot(event);
       else if (event.kind === 'error') setError(event.message);
+      else if (event.kind === 'notificationShown')
+        setError((current) => (current?.startsWith('无法发送系统通知：') ? null : current));
     });
     return () => {
       live = false;

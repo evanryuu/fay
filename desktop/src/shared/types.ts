@@ -166,7 +166,9 @@ export type FayEvent =
   | ({ kind: 'todos' } & Todos)
   | { kind: 'voice'; id: number; partial?: string; final?: string; failed?: string }
   /** 终端写入失败的原因显示在那个终端下面；message 为 null 时已经恢复 */
-  | { kind: 'terminalError'; key: string; message: string | null };
+  | { kind: 'terminalError'; key: string; message: string | null }
+  /** 一条系统通知发出去了，之前「无法发送系统通知」的提示可以收起 */
+  | { kind: 'notificationShown' };
 
 /** 主进程转给界面的命令：菜单、快捷键和系统通知点击 */
 export type Command =

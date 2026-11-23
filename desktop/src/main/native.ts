@@ -1,9 +1,5 @@
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { app } from 'electron';
-
-/** 试用期和 GPUI 版共用同一个 fay：后台服务认可执行文件的版本，两个应用用不同的二进制就会来回切换后台服务 */
-const INSTALLED_FAY = '/Applications/fay.app/Contents/MacOS/fay';
 
 /** fay_node.node 导出的控制器；方法名是 napi-rs 把 snake_case 转成的 camelCase */
 export interface NativeFay {
@@ -89,7 +85,5 @@ export function loadNative(): NativeModule {
 
 /** 后台服务和 hook 用的 fay 可执行文件；FAY_EXE 可以指向别的构建 */
 export function fayExecutable(): string {
-  if (process.env.FAY_EXE) return process.env.FAY_EXE;
-  if (app.isPackaged && existsSync(INSTALLED_FAY)) return INSTALLED_FAY;
-  return join(nativeDir(), 'fay');
+  return process.env.FAY_EXE || join(nativeDir(), 'fay');
 }

@@ -31,6 +31,18 @@ export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: nu
       .catch((failure: Error) => setError(failure.message));
   }, []);
 
+  // 和 GPUI 版一样：搜索页开着时，有会话跑完一轮就重新读一遍对话正文
+  const finished = snapshot.tasks
+    .filter((task) => task.status === 'Completed' || task.status === 'Failed' || !task.running)
+    .map((task) => `${task.id}:${task.status}:${task.running}`)
+    .join('|');
+  const firstFinished = useRef(finished);
+  useEffect(() => {
+    if (finished === firstFinished.current) return;
+    firstFinished.current = finished;
+    fay.refreshSearchIndex().catch(() => {});
+  }, [finished]);
+
   // 会话列表变了（归档、更新正文完成、新会话）也要重新查一遍
   useEffect(() => {
     const current = ++revision.current;

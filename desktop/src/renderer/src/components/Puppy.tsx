@@ -10,13 +10,16 @@ const SEEDS = 3;
 const MOTION_MS = 620;
 const BOIL_MS = 140;
 
+/** 线条动效开关在这次打开窗口期间一直有效，离开欢迎页再回来不复位 */
+let lineBoilSetting = true;
+
 const reduceMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /** 欢迎页的小狗：悬停时播放动作，移开时倒放；动画帧只在动的时候请求 */
 export function Puppy() {
   const [frame, setFrame] = useState(0);
   const [seed, setSeed] = useState(0);
-  const [lineBoil, setLineBoil] = useState(true);
+  const [lineBoil, setLineBoil] = useState(lineBoilSetting);
   const motion = useRef({ start: 0, target: 0, startedAt: 0, hoveredAt: null as number | null });
   const raf = useRef(0);
   const lineBoilRef = useRef(lineBoil);
@@ -77,6 +80,7 @@ export function Puppy() {
             className={menuItem}
             checked={lineBoil}
             onCheckedChange={(checked) => {
+              lineBoilSetting = checked;
               setLineBoil(checked);
               lineBoilRef.current = checked;
               if (motion.current.hoveredAt !== null) motion.current.hoveredAt = performance.now();

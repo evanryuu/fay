@@ -59,6 +59,8 @@ export function App() {
   const [dirty, setDirty] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState<Set<string>>(new Set());
   const [fileFocus, setFileFocus] = useState(0);
+  /** 从按钮打开工作目录终端时给它一个新标记，它就拿到焦点 */
+  const [shellFocus, setShellFocus] = useState<Record<string, string>>({});
   const loadingFiles = useRef(new Set<string>());
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [formFocus, setFormFocus] = useState(0);
@@ -232,6 +234,8 @@ export function App() {
         if (ask && !(await dialogs.confirm(ask))) return;
         try {
           await fay.archive(task.id, closure);
+          // 归档后代码面板和终端都收起，取消归档时从会话本身开始
+          setPanels((all) => ({ ...all, [task.id]: CLOSED }));
           if (latest.current.selected === task.id) setArchivedView(true);
         } catch (failure) {
           showError((failure as Error).message);
@@ -341,6 +345,7 @@ export function App() {
             return;
           }
         }
+        setShellFocus((all) => ({ ...all, [id]: Math.random().toString(36) }));
         setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), terminal: true } }));
       },
     };
@@ -570,6 +575,7 @@ export function App() {
         dirty={dirty.has(task.id)}
         saving={saving.has(task.id)}
         focusFileSearch={fileFocus}
+        shellFocus={shellFocus[task.id] ?? null}
       />
     ) : (
       <Welcome />

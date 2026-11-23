@@ -144,7 +144,8 @@ function Transcript({ task, label }: { task: Conversation; label: string }) {
 }
 
 /** 终端的右键菜单，和 GPUI 版一样：复制粘贴、全选、复制屏幕内容、中断 */
-function TerminalPane({ terminalKey, run, label, alive }: { terminalKey: string; run: number | null; label: string; alive: boolean }) {
+function TerminalPane(props: { terminalKey: string; run: number | null; label: string; alive: boolean; focusToken: string | null }) {
+  const { terminalKey, run, label, alive, focusToken } = props;
   const host = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState({ copy: false, paste: false });
   const [failure, setFailure] = useState<string | null>(null);
@@ -157,8 +158,8 @@ function TerminalPane({ terminalKey, run, label, alive }: { terminalKey: string;
   );
   useEffect(() => {
     if (!host.current) return;
-    return terminals.show(terminalKey, run, host.current);
-  }, [terminalKey, run]);
+    return terminals.show(terminalKey, run, host.current, focusToken);
+  }, [terminalKey, run, focusToken]);
   const refocus = () => terminals.focus(terminalKey);
   return (
     <ContextMenu.Root
@@ -207,24 +208,24 @@ function TerminalPane({ terminalKey, run, label, alive }: { terminalKey: string;
 }
 
 /** 工作目录终端：标题栏说明进程有没有退出，带中断、复制全部和收起；进程退出后保留最后的画面 */
-function ShellPane({ task }: { task: Conversation }) {
+function ShellPane({ task, focusToken }: { task: Conversation; focusToken: string | null }) {
   const actions = useActions();
   const key = `${task.id}#shell`;
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-8 shrink-0 items-center gap-1 border-b border-border pr-1 pl-4 text-xs text-muted-foreground">
         <span className="flex-1">{task.shell ? '终端' : '终端 · 已退出'}</span>
-        <IconButton size="xs" label="中断（Ctrl-C）" disabled={!task.shell} onClick={() => fay.write(key, '\x03')}>
+        <IconButton size="xs" label="中断，发送 Ctrl-C" tip="中断（Ctrl-C）" disabled={!task.shell} onClick={() => fay.write(key, '\x03')}>
           <OctagonX className="size-3.5" />
         </IconButton>
-        <IconButton size="xs" label="复制屏幕内容" onClick={() => navigator.clipboard.writeText(terminals.screenText(key))}>
+        <IconButton size="xs" label="复制终端全部输出" onClick={() => navigator.clipboard.writeText(terminals.screenText(key))}>
           <Copy className="size-3.5" />
         </IconButton>
         <IconButton size="xs" label="收起终端" tip="收起终端，里面的进程继续运行" onClick={() => actions.hideTerminal(task.id)}>
           <ChevronDown className="size-3.5" />
         </IconButton>
       </div>
-      <TerminalPane terminalKey={key} run={task.shellRun} label="工作目录终端" alive={task.shell} />
+      <TerminalPane terminalKey={key} run={task.shellRun} label="工作目录终端" alive={task.shell} focusToken={focusToken} />
     </div>
   );
 }
@@ -282,9 +283,13 @@ interface PageProps {
   saving: boolean;
   /** 每次 ⌘⇧F 变化，让文件面板把焦点放进搜索框 */
   focusFileSearch: number;
+  /** 刚从按钮打开工作目录终端时的标记，这时焦点给工作目录终端 */
+  shellFocus: string | null;
 }
 
-export function ConversationPage({ task, snapshot, panels, dirty, saving, focusFileSearch }: PageProps) {
+export function ConversationPage({ task, snapshot, panels, dirty, saving, focusFileSearch, shellFocus }: PageProps) {
+  // 每次进入这个会话页都是一次新的显示：Agent 终端拿到焦点，之后布局变化重新挂载时不再抢
+  const [visit] = useState(() => Math.random().toString(36));
   const actions = useActions();
   const busy = task.archiving || snapshot.tasks.some((item) => item.archiving);
 
@@ -333,7 +338,9 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
   const shellShown = panels.terminal && task.shellAttached;
   const conversation = (
     <div className="flex h-full min-h-0 flex-col">
-      {task.attached && <TerminalPane terminalKey={task.id} run={task.run} label="Agent 终端" alive={task.running} />}
+      {task.attached && (
+        <TerminalPane terminalKey={task.id} run={task.run} label="Agent 终端" alive={task.running} focusToken={`${visit}:${task.run}`} />
+      )}
       {!task.attached && task.launchBlocked && (
         <div className="min-h-0 flex-1 px-5 py-4">
           <Transcript task={task} label="历史会话缓存正文" />
@@ -344,7 +351,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
   );
   const code = (
     <Split key="code-panes" name="code-panes" direction="row" fixed="first" size={176} min={120} label="调整文件列表宽度">
-      <FilesPanel id={task.id} focusSearch={focusFileSearch} status={task.status} />
+      <FilesPanel id={task.id} focusSearch={focusFileSearch} status={task.status} running={task.running} />
       <EditorPane task={task} dirty={dirty} saving={saving} />
     </Split>
   );
@@ -393,7 +400,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
         {shellShown ? (
           <Split key="workspace-terminal" name="workspace-terminal" direction="column" size={272} min={96} label="调整终端高度">
             {main}
-            <ShellPane task={task} />
+            <ShellPane task={task} focusToken={shellFocus} />
           </Split>
         ) : (
           main
