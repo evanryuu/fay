@@ -5,7 +5,7 @@ import { BrowserWindow, Menu, Notification, app, dialog, ipcMain, nativeTheme, s
 import type { Command, Draft, FayEvent } from '../shared/types';
 import { fayExecutable, loadNative, type NativeFay } from './native';
 
-/** fay 命令行的各种模式：hook、MCP、后台服务和编排子命令；参数格式见 src/app/main.rs */
+/** fay 命令行的各种模式：hook、MCP、后台服务和编排子命令；参数格式见 src/app/main.rs 和 src/core/daemon/cli.rs */
 const CLI_MODES = new Set(['--external-claude-event', '--agent-event', '--prompt-hint', '--daemon', '--mcp', 'spawn', 'send', 'wait', 'read', 'ls']);
 
 // 应用的可执行文件也叫 fay，旧会话的 hook 和 MCP 配置里写的就是它的路径：带着命令行参数被调用时交给包里的 fay，不开窗口

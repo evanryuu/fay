@@ -1,4 +1,4 @@
-// 编译 fay-node 和不带 GPUI 的 fay，放到 desktop/native 下给开发模式用
+// 编译 fay-node 和 fay 命令行，放到 desktop/native 下给开发模式用
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';

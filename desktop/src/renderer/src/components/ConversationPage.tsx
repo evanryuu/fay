@@ -143,7 +143,7 @@ function Transcript({ task, label }: { task: Conversation; label: string }) {
   );
 }
 
-/** 终端的右键菜单，和 GPUI 版一样：复制粘贴、全选、复制屏幕内容、中断 */
+/** 终端的右键菜单：复制粘贴、全选、复制屏幕内容、中断 */
 function TerminalPane(props: { terminalKey: string; run: number | null; label: string; alive: boolean; focusToken: string | null }) {
   const { terminalKey, run, label, alive, focusToken } = props;
   const host = useRef<HTMLDivElement>(null);

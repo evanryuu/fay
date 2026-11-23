@@ -22,7 +22,7 @@ const listeners = new Set<(id: string, dirty: boolean) => void>();
 const language = new Compartment();
 const editable = new Compartment();
 
-/** 和 GPUI 版一样只给这几种文件上色，其余按纯文本显示 */
+/** 只给这几种文件上色，其余按纯文本显示 */
 function languageFor(relative: string): Extension {
   const extension = relative.split('.').pop() ?? '';
   if (extension === 'rs') return rust();

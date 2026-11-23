@@ -1,4 +1,4 @@
-// 和 src/app/components/status.rs 的时间文案一致
+// 侧栏、待处理和搜索页的时间文案，行为由 desktop/test/time.test.ts 锁住
 
 export function localTime(atMs: number): string {
   if (atMs <= 0) return '时间未知';

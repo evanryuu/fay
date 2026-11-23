@@ -77,7 +77,7 @@ export function FilesPanel({ id, focusSearch, status, running }: { id: string; f
       .finally(() => setLoading(false));
   };
   useEffect(refresh, [id]);
-  // 和 GPUI 版一样在一轮完成、失败或 CLI 退出时重新读文件树：Agent 可能改了文件
+  // 一轮完成、失败或 CLI 退出时重新读文件树：Agent 可能改了文件
   const previous = useRef({ status, running });
   useEffect(() => {
     const before = previous.current;

@@ -3,7 +3,7 @@ import { ContextMenu } from 'radix-ui';
 import atlas from '../../../../../assets/brand/fay-welcome-atlas.png';
 import { menuContent, menuItem } from './ui';
 
-// 和 src/app/components/brand.rs 一致：图集横向是动作的 21 帧，纵向是 3 种手绘线条抖动
+// 图集横向是动作的 21 帧，纵向是 3 种手绘线条抖动；生成方法见 assets/brand/README.md
 const SIZE = 180;
 const FRAMES = 21;
 const SEEDS = 3;

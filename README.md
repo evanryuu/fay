@@ -1,12 +1,12 @@
 # fay
 
-A native macOS Rust workspace that embeds the original Claude Code, Codex and pi terminal interfaces in persistent PTYs. It does not implement their chat APIs.
+A macOS workspace that embeds the original Claude Code, Codex and pi terminal interfaces in persistent PTYs. It does not implement their chat APIs. The core, background service and command line are Rust (`src/core`, `src/app/main.rs`); the window is an Electron app (`desktop/`) that talks to the core through a native Node module (`crates/fay-node`).
 
 - Click the + beside a project to start an interactive CLI immediately in that project directory, without creating a worktree. Ask the Agent to create a worktree when needed. Form-based tasks can still create a managed worktree; imported conversations resume in their original directory.
 - Press Command-N (or “新会话” in the sidebar), describe the task, and start. Conversation names come from the first task line; optional names, starting refs and CLI paths live behind the settings button in the task box.
 - Automatically imports local Claude Code and Codex conversations, including desktop and archived Codex history; the sidebar groups conversations by project.
 - A hand-drawn puppy brand, a native macOS icon, and a reversible hover illustration on the welcome page; its line motion can be disabled from the context menu.
-- A quiet, Codex-like layout: a full-height sidebar with conversations grouped by project, a one-line conversation header, and the terminal filling the rest. Light and dark themes share one set of neutral colors (`src/app/theme.json`); macOS Reduce Motion is respected.
+- A quiet, Codex-like layout: a full-height sidebar with conversations grouped by project, a one-line conversation header, and the terminal filling the rest. Light and dark themes share one set of neutral colors (`desktop/src/renderer/src/styles.css`); macOS Reduce Motion is respected.
 - Tasks keep running while another task is selected or the window is minimized.
 - Pending and unread are independent. Opening a conversation clears unread status, while closing its tab or resuming its CLI keeps it pending. Mark handled to remove it from the inbox without archiving; add it back from the conversation header.
 - The pending inbox is a compact list: title, project, status, last update and the latest assistant reply; the working directory, worktree and pending age are in the row tooltip. Unread items appear first; missing replies display “暂无回复”.
@@ -15,45 +15,33 @@ A native macOS Rust workspace that embeds the original Claude Code, Codex and pi
 - Global conversation search (Command-K) opens with the 20 most recently active conversations, including archived history, showing titles, projects and update times. Keywords search all task names, descriptions and saved user/assistant messages; clearing the query returns to recent history. Listing results does not launch a CLI.
 - Archive any conversation while keeping its searchable history. Mark complete to remove a clean, exclusive Fay-created worktree and archive the conversation. Imported sessions and sessions started in existing directories only archive; their directories are preserved.
 - Optional file tree, syntax-highlighted text editor, and independent worktree shell; both terminal panes have comfortable content padding.
-- Visible terminals build screen snapshots off the UI thread and coalesce output changes. Hidden terminals retain their processes without polling or rebuilding screen rows.
+- Terminals render with xterm.js from the background service's raw output; reopening the window replays the recent output. Terminal queries are answered once, by the background service.
 - SQLite task metadata; native CLI session resume after application restart.
 - Slack watching: messages that mention you and direct messages become todos on the 待办 page in real time, received by the background service through `slackctl listen`; an agent that posts to Slack can wait for the reply and receive it as its next message.
 - Push-to-talk voice input: hold ⌘⇧Space (or the title-bar microphone) and speak Chinese; the text is recognized on this Mac and typed into the terminal or field that had focus, without pressing Enter.
 
 ## Build
 
-Install a current stable Rust toolchain, Python 3 (for terminal tests), and Xcode Command Line Tools, then:
-
-```sh
-ALLOW_HEAVY=1 cargo build --locked
-cargo run --locked
-```
-
-Set `FAY_DATA` to change the data directory. The default is `~/Library/Application Support/fay`. New worktrees go to `~/fay/worktrees/<repository>/<name>-<4 hex digits>` on branch `fay/<name>-<4 hex digits>`, where the name comes from ASCII words in the conversation title (`task` when there are none); set `FAY_WORKTREES` to change that directory. The selected repository needs an existing commit. New worktrees start from the selected commit and do not copy uncommitted changes.
-
-```sh
-ALLOW_HEAVY=1 cargo test --locked --no-default-features
-ALLOW_HEAVY=1 cargo clippy --locked --all-targets -- -D warnings
-```
-
-The integration tests use a local interactive terminal fixture, not a real model. They cover native terminal launch, direct permission input, completion without process replacement, Unicode input, and shutdown.
-
-GitHub Actions runs formatting, these tests, Clippy and a desktop build on macOS. Local app packaging uses `sh scripts/package-macos.sh`; the output is an optimized release build with an ad-hoc signature in `outputs/`, not a notarized distribution. Generated applications, archives, toolchains and task data are excluded from Git.
-
-## Electron preview
-
-The desktop interface is moving from GPUI to Electron (plan: `docs/electron-migration.md`). The Rust core and background service stay; `crates/fay-node` is a native Node module that exposes the conversation controller to `desktop/`, a React, Tailwind and xterm.js app. Both windows call the same rules in `src/core/workflow`.
+Install a current stable Rust toolchain, Node.js 22, Python 3 (for terminal tests), and Xcode Command Line Tools, then:
 
 ```sh
 cd desktop
 npm ci
-npm run native     # builds fay-node and a fay binary without GPUI into desktop/native
+npm run native     # builds fay-node and the fay command line into desktop/native
 npm run dev        # data goes to ~/Library/Application Support/fay-electron-dev unless FAY_DATA is set
-npm test           # fay-node integration test on a temporary data directory
-npm run package    # desktop/dist/mac-arm64/Fay Preview.app, ad-hoc signed
 ```
 
-The preview is named Fay Preview (`com.local.fay.preview`) so it does not replace an installed fay. A packaged preview uses the default data directory and, when `/Applications/fay.app` exists, its `fay` binary, so both apps run the same background service build; open only one of the two windows at a time, because one window owns the background service. Voice input needs the packaged app, because macOS only grants microphone and speech recognition to an app whose Info.plist describes them.
+Set `FAY_DATA` to change the data directory. The packaged app uses `~/Library/Application Support/fay`. New worktrees go to `~/fay/worktrees/<repository>/<name>-<4 hex digits>` on branch `fay/<name>-<4 hex digits>`, where the name comes from ASCII words in the conversation title (`task` when there are none); set `FAY_WORKTREES` to change that directory. The selected repository needs an existing commit. New worktrees start from the selected commit and do not copy uncommitted changes.
+
+```sh
+ALLOW_HEAVY=1 cargo test --locked
+ALLOW_HEAVY=1 cargo clippy --locked --workspace --all-targets -- -D warnings
+cd desktop && npm run typecheck && npm test
+```
+
+The integration tests use a local interactive terminal fixture, not a real model. They cover native terminal launch, direct permission input, completion without process replacement, Unicode input, raw output replay, and shutdown; `npm test` drives the native controller on a temporary data directory.
+
+GitHub Actions runs formatting, these tests, Clippy and the desktop build on macOS. Local app packaging uses `sh scripts/package-macos.sh`; the output is `outputs/fay.app`, an optimized build with an ad-hoc signature, not a notarized distribution. Only one window runs at a time, because one window owns the background service. Generated applications, archives, toolchains and task data are excluded from Git.
 
 ## New conversations
 
@@ -95,11 +83,11 @@ When an agent in Fay posts a message to Slack with slackctl and needs an answer,
 
 Hold ⌘⇧Space for longer than 0.3 seconds and speak; releasing the keys ends recording. A shorter press toggles listening until the next press. The title-bar microphone behaves the same with the mouse, and Escape cancels. A bar at the bottom of the window shows the partial transcript. The final text is typed into the terminal or text field that had focus when listening started; Enter is never pressed for you.
 
-Recognition uses macOS speech recognition for Simplified Chinese and is required to run on this Mac, so audio is never sent to Apple; when on-device recognition is unavailable, Fay shows an error instead of falling back to a server. Microphone and speech recognition permissions are requested on first use only, and only from the packaged `fay.app`, whose `Info.plist` carries the required usage descriptions; `cargo run` reports that voice input needs the packaged app. Ad-hoc signed rebuilds can make macOS ask for these permissions again.
+Recognition uses macOS speech recognition for Simplified Chinese and is required to run on this Mac, so audio is never sent to Apple; when on-device recognition is unavailable, Fay shows an error instead of falling back to a server. Microphone and speech recognition permissions are requested on first use only, and only from the packaged `fay.app`, whose `Info.plist` carries the required usage descriptions; `npm run dev` reports that voice input needs the packaged app. Ad-hoc signed rebuilds can make macOS ask for these permissions again.
 
 ## Notifications and search
 
-Launch the packaged `fay.app` from a permanent directory, such as Applications; `cargo run` is not an application bundle, and macOS can reject notifications from temporary app locations. Fay registers its current bundle path and waits for authorization before submitting completion or permission-wait notifications with a default sound. Authorization and submission failures appear in the app. After allowing notifications in macOS System Settings, return to Fay to retry unread notices. History metadata updates do not cancel these retries, and notices from previous phases are discarded. Banner visibility follows the system notification, Focus, and screen-sharing settings. Each conversation has one notification, replaced by its next completed turn or authorization request and dismissed when opened; opening it only clears unread state, not pending work.
+Launch the packaged `fay.app` from a permanent directory, such as Applications; the development build is not your app bundle, and macOS can reject notifications from temporary app locations. Completion and permission-wait notifications use the system default sound. Authorization and submission failures appear in the app. After allowing notifications in macOS System Settings, return to Fay to retry unread notices. History metadata updates do not cancel these retries, and notices from previous phases are discarded. Banner visibility follows the system notification, Focus, and screen-sharing settings. Each conversation has one notification, replaced by its next completed turn or authorization request and dismissed when opened; opening it only clears unread state, not pending work.
 
 Use “搜索” in the sidebar or Command-K to search across all conversations. Search is case-insensitive; multiple whitespace-separated terms must all match. Click a result or press Enter to open the first result, and use Escape to return from the search input. Unarchived historical sessions use the CLI's native resume command. Archived results open saved text without launching a CLI. Results include a matching excerpt and are limited to 100 conversations.
 
@@ -125,7 +113,7 @@ Hooks never approve or deny tools and return no output. Events are queued locall
 
 Only sessions that load this Claude configuration can be observed. Cloud sessions, another computer/user/configuration home, or managed policies that block hooks are outside this scope. Existing Claude processes normally reload hook changes; if a running session does not report events, restart it. There is no retrospective completion detection for turns that finished before hooks were installed. External Codex/pi status monitoring is not included; their saved conversations and Fay-owned processes continue to work as before. See the [Claude hook documentation](https://code.claude.com/docs/en/hooks-guide).
 
-Agent and shell terminals use the active app theme for their background, default text, cursor, selection and base ANSI palette. The same palette answers OSC 4/10/11 color queries and is passed before the CLI starts; theme changes update existing terminals without restarting the process. Explicit RGB colors and the extended xterm palette remain terminal content. The terminal keeps Alacritty's grid and selection engine. Drag to select text, double-click to select a word, or triple-click to select a logical line (including soft wraps). Shift-click extends the current selection, and Command-A selects the active buffer including available scrollback. Command-C copies only the selection; with no selection, the clipboard is unchanged. The context menu provides Copy, Paste, Select All, 复制屏幕内容 (the visible screen) and 中断 (Ctrl-C). Selection, ANSI and cursor backgrounds follow terminal cell coordinates rather than glyph advances, keeping mixed-width text backgrounds continuous. Option-click opens HTTP(S) URLs, including OSC 8 hyperlinks and URLs spanning soft-wrapped lines, in the default browser. Ordinary clicks select text without opening a link. Command-V pastes into the CLI. Shift-Enter sends the terminal multiline key sequence. Trackpad scrolling accumulates pixel movement into terminal rows. Wheel events scroll local history, use the CLI's mouse protocol when enabled, or send cursor keys when alternate-screen scrolling is enabled. Shift bypasses CLI wheel reporting to browse available local history. Clicks and drags stay local for text selection. An IDE language server is not implemented. IME input uses GPUI's native text input handler; full input-method acceptance remains a manual check.
+Agent and shell terminals use the active app theme for their background, default text, cursor, selection and base ANSI palette. The same palette answers OSC 4/10/11 color queries and is passed before the CLI starts; theme changes update existing terminals without restarting the process. Explicit RGB colors and the extended xterm palette remain terminal content. The background service keeps Alacritty's grid for terminal queries and wheel reports; the window draws with xterm.js. Drag to select text, double-click to select a word, or triple-click to select a logical line (including soft wraps). Shift-click extends the current selection, and Command-A selects the active buffer including available scrollback. Command-C copies only the selection; with no selection, the clipboard is unchanged. The context menu provides Copy, Paste, Select All, 复制屏幕内容 (the visible screen) and 中断 (Ctrl-C). Selection, ANSI and cursor backgrounds follow terminal cell coordinates rather than glyph advances, keeping mixed-width text backgrounds continuous. Option-click opens HTTP(S) URLs, including OSC 8 hyperlinks and URLs spanning soft-wrapped lines, in the default browser. Ordinary clicks select text without opening a link. Command-V pastes into the CLI. Shift-Enter sends the terminal multiline key sequence. Trackpad scrolling accumulates pixel movement into terminal rows. Wheel events scroll local history, use the CLI's mouse protocol when enabled, or send cursor keys when alternate-screen scrolling is enabled. Shift bypasses CLI wheel reporting to browse available local history. Clicks and drags stay local for text selection. An IDE language server is not implemented. IME input uses the browser's input method support in xterm.js.
 
 ## Archive and completion
 
@@ -135,4 +123,4 @@ Checking “完成” stops both terminals and archives the conversation. Only a
 
 Archived sessions remain archived after native-history synchronization and restart. Late events from their stopped terminal cannot restore pending status or restart a CLI. If the native transcript is missing, Fay keeps its last saved local index; a conversation with no saved body shows its task description.
 
-Brand vector sources and rendering instructions are in `assets/brand/README.md`. Generated assets are embedded in the application; `scripts/package-macos.sh` includes the macOS ICNS resource.
+Brand vector sources and rendering instructions are in `assets/brand/README.md`. The welcome illustration is bundled into the window; `desktop/electron-builder.yml` uses the macOS ICNS resource in `packaging/macos`.

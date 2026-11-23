@@ -1,16 +1,16 @@
 {
   "name": "fay-desktop",
-  "productName": "Fay Preview",
+  "productName": "fay",
   "version": "0.1.0",
   "private": true,
-  "description": "Fay 的 Electron 桌面界面",
+  "description": "Fay 的桌面界面",
   "main": "out/main/index.js",
   "scripts": {
     "native": "node scripts/native.mjs",
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/*.test.mjs test/*.test.ts",
     "package": "node scripts/package.mjs"
   },
   "devDependencies": {

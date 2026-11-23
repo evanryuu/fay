@@ -1,7 +1,7 @@
 @import 'tailwindcss';
 @import '@xterm/xterm/css/xterm.css';
 
-/* 颜色取自 src/app/theme.json，两个版本并行期间保持一致 */
+/* 浅色和深色共用一套中性色；终端调色板也从这里取 */
 :root {
   --background: #ffffff;
   --foreground: #1d1d1f;
@@ -77,7 +77,7 @@
   --ansi-blue: #4b8ff8;
   --ansi-magenta: #c77dde;
   --ansi-cyan: #3fbfcf;
-  /* 深色时亮色用更浅的一档，和 GPUI 版终端调色板的 *_light 一致 */
+  /* 深色时亮色用更浅的一档，在深底上看得清 */
   --ansi-bright-red: #ff8a8d;
   --ansi-bright-green: #7ad69d;
   --ansi-bright-yellow: #f7c46c;

@@ -114,6 +114,9 @@ GPUI 每一帧重建整个窗口的绘制清单，成本随屏幕上的图元数
 
 electron-builder 打包，bundle id 沿用 `com.local.fay`；CI 加 Node 构建和 `fay-node` 测试；确认功能对齐后删除 `src/app` 的 GPUI 代码和 gpui-kit 依赖。
 
+已完成（2026-11-23）：用户试用后确认可以切换。先按三轮功能对照补齐和 GPUI 版的差异（终端按键、鼠标和滚轮、右键菜单、Option 点击链接、焦点、工作目录终端、通知重发、欢迎页插画等），再删除 `src/app` 下的 GPUI 界面和 gpui-kit、smol、chrono、rust-embed、objc2-user-notifications 依赖。`src/app/main.rs` 只剩命令行；`scripts/package-macos.sh` 打包 Electron 版 `fay.app`（`com.local.fay`），包里的 `fay` 负责后台服务和命令行。应用本身的可执行文件也叫 `fay`：旧会话的 hook 和 MCP 配置里写的就是这个路径，带着命令行参数被调用时，主进程把参数转交给包里的 `fay`，不开窗口。Chromium 的缓存放在 `~/Library/Application Support/fay-electron`，不和 Fay 的数据目录混在一起。
+
+
 ## 改动范围
 
 - 可以改：`desktop/`、`crates/fay-node/`、`spike/`、`Cargo.toml`、`src/app/main.rs`（只做按 feature 拆分）、`src/app/workspace/` 里包含会话流程规则的文件（只把规则换成调用核心模块）、`src/core/workflow/`、`src/core/terminal/mod.rs`（加原始字节输出）、`src/core/daemon/{mod,server,client}.rs`（只新增请求）、`scripts/`、`.github/workflows/ci.yml`、README。
