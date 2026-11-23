@@ -357,6 +357,8 @@ enum Incoming {
         id: u64,
         data: String,
     },
+    /// 订阅的原始输出已经全部发完（终端进程退出了），排在最后一条 Output 之后
+    OutputEnd(u64),
     Agent(Envelope),
     Spawned {
         task: Box<Task>,

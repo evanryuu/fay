@@ -418,12 +418,16 @@ impl Daemon {
                 thread::spawn(move || {
                     for bytes in output {
                         let Some(connection) = connection.upgrade() else {
-                            break;
+                            return;
                         };
                         let data = STANDARD.encode(bytes);
                         if !connection.send(&Incoming::Output { id: terminal, data }) {
-                            break;
+                            return;
                         }
+                    }
+                    // 和输出走同一个线程，所以一定排在最后一条输出之后；「终端已关闭」由另一个线程发，可能先到
+                    if let Some(connection) = connection.upgrade() {
+                        connection.send(&Incoming::OutputEnd(terminal));
                     }
                 });
                 json!(STANDARD.encode(replay))
