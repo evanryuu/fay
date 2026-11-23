@@ -373,6 +373,9 @@ function SettingsMenu(props: { snapshot: Snapshot; appearance: Appearance; setAp
           >
             {importing ? '正在同步本机会话…' : '同步本机会话'}
           </DropdownMenu.Item>
+          <DropdownMenu.Item className={menuItem} disabled={props.snapshot.external.changing} onSelect={actions.externalSettings}>
+            {props.snapshot.external.label}
+          </DropdownMenu.Item>
           <DropdownMenu.Separator className={menuSeparator} />
           <DropdownMenu.Label className={menuLabel}>外观</DropdownMenu.Label>
           <DropdownMenu.RadioGroup

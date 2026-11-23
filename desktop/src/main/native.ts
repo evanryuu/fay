@@ -38,6 +38,8 @@ export interface NativeFay {
   searchFiles(id: string, query: string): Promise<string>;
   openFile(id: string, relative: string): Promise<string>;
   saveFile(id: string, text: string): Promise<string>;
+  externalConfirmation(): string | null;
+  toggleExternal(): Promise<string>;
   todos(): string;
   openTodos(): void;
   refreshTodos(): void;

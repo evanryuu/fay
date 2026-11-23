@@ -51,6 +51,7 @@ export interface Snapshot {
   creating: boolean;
   daemonError: string | null;
   agents: { kind: AgentKind; label: string }[];
+  external: { enabled: boolean; changing: boolean; status: string; label: string };
 }
 
 export interface Confirmation {
@@ -169,6 +170,7 @@ export type Command =
   | { kind: 'previousTab' }
   | { kind: 'save' }
   | { kind: 'searchFiles' }
+  | { kind: 'externalSync' }
   | { kind: 'appearance'; value: Appearance }
   /** ⌘Q、关窗口和「退出并停止所有任务」：界面先确认，再调 finishQuit */
   | { kind: 'quit'; stopAgents: boolean };
@@ -224,6 +226,10 @@ export interface FayApi {
   /** 返回文件内容；保存时控制器用打开时的内容确认磁盘上的文件没被改过 */
   openFile(id: string, relative: string): Promise<string>;
   saveFile(id: string, text: string): Promise<string>;
+  /** 正在切换时返回 null */
+  externalConfirmation(): Promise<Confirmation | null>;
+  /** 返回新的状态说明 */
+  toggleExternal(): Promise<string>;
   todos(): Promise<Todos>;
   openTodos(): void;
   refreshTodos(): void;

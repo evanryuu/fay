@@ -1,6 +1,7 @@
 //! Electron 窗口的会话控制器：持有数据库、写库线程、后台服务连接和全部会话，规则都来自 fay::workflow
 use fay::{
     agent::{self, Envelope, Event},
+    integrations::external::ClaudeEvent,
     daemon::{Client, Kind, Notice, RemoteTerminal, TerminalInfo},
     document::Document,
     session::{
@@ -127,6 +128,10 @@ struct State {
     creating: usize,
     tabs: ConversationTabs,
     todo: todos::TodoState,
+    external_enabled: bool,
+    /// 正在装或拆外部 Claude Code 的 hook
+    external_changing: bool,
+    external_status: String,
     history: Option<String>,
 }
 
@@ -164,6 +169,12 @@ impl State {
             "indexing": self.indexing,
             "creating": self.creating > 0,
             "daemonError": self.daemon.as_ref().err(),
+            "external": {
+                "enabled": self.external_enabled,
+                "changing": self.external_changing,
+                "status": self.external_status,
+                "label": workflow::external::menu_label(self.external_changing, self.external_enabled),
+            },
             "agents": AgentKind::ALL.map(|kind| json!({"kind": format!("{kind:?}"), "label": kind.label()})),
         })
     }
@@ -487,6 +498,9 @@ impl Fay {
             creating: 0,
             tabs: ConversationTabs::default(),
             todo: todos::TodoState::new(trackers),
+            external_enabled: false,
+            external_changing: true,
+            external_status: "正在连接外部 Claude Code…".into(),
             history: None,
         };
         reattach(&mut state, terminals);
@@ -499,6 +513,7 @@ impl Fay {
             emit,
             emit_output,
         };
+        fay.watch_external();
         let state = fay.state.clone();
         let emit = fay.emit.clone();
         thread::spawn(move || {
@@ -670,6 +685,55 @@ impl Fay {
         let state = self.lock();
         let ix = state.index(id).ok_or_else(|| error("会话已经不存在"))?;
         Ok(state.views[ix].task.worktree().to_path_buf())
+    }
+
+    /// 收外部 Claude Code 的事件：每 500 毫秒读一次队列，写库完成后再读下一批
+    fn watch_external(&self) {
+        let fay = self.handle_clone();
+        thread::spawn(move || {
+            let (store, exe) = {
+                let state = fay.lock();
+                (state.store.clone(), state.exe.clone())
+            };
+            let started = workflow::external::start(store, &exe);
+            {
+                let mut state = fay.lock();
+                state.external_changing = false;
+                state.external_enabled = started.enabled;
+                state.external_status = started.status;
+                fay.changed(&state);
+            }
+            let Some(monitor) = started.monitor else {
+                return;
+            };
+            loop {
+                if fay.lock().released {
+                    return;
+                }
+                match monitor.pending() {
+                    Ok((through, events)) if through != 0 => {
+                        let events = events
+                            .into_iter()
+                            .map(|event| {
+                                let task = event.conversation();
+                                (event, task)
+                            })
+                            .collect();
+                        let written = receive_external(&mut fay.lock(), &fay.emit, through, events);
+                        if let Some(written) = written {
+                            let _ = written.recv_timeout(Duration::from_secs(5));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(failure) => {
+                        let mut state = fay.lock();
+                        state.external_status = workflow::external::sync_failed(&failure);
+                        fay.changed(&state);
+                    }
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
     }
 
     fn handle_clone(&self) -> Fay {
@@ -1060,6 +1124,40 @@ impl Fay {
             .unwrap_or(directory)
     }
 
+    /// 设置里「外部 Claude Code」的确认文案；正在切换时返回 null
+    #[napi]
+    pub fn external_confirmation(&self) -> Option<String> {
+        let state = self.lock();
+        (!state.external_changing)
+            .then(|| confirmation_json(workflow::external::confirmation(&state.external_status, state.external_enabled)))
+    }
+
+    /// 切到另一种状态：装上或拆掉 Claude Code 设置里的 hook
+    #[napi]
+    pub fn toggle_external(&self) -> napi::Result<AsyncTask<Blocking>> {
+        let mut state = self.lock();
+        if state.external_changing {
+            return Err(error("正在切换外部 Claude Code 同步，稍后再试。"));
+        }
+        state.external_changing = true;
+        self.changed(&state);
+        let enabled = !state.external_enabled;
+        let (root, exe) = (state.store.root().to_path_buf(), state.exe.clone());
+        drop(state);
+        let fay = self.handle_clone();
+        Ok(Blocking::spawn(move || {
+            let result = workflow::external::set_enabled(&root, &exe, enabled);
+            let mut state = fay.lock();
+            state.external_changing = false;
+            if let Ok(status) = &result {
+                state.external_enabled = enabled;
+                state.external_status = status.clone();
+            }
+            fay.changed(&state);
+            result.map_err(anyhow::Error::msg)
+        }))
+    }
+
     /// 退出前的确认文案；`stop_agents` 时是「停止所有任务并退出」
     #[napi]
     pub fn quit_confirmation(&self, stop_agents: bool) -> String {
@@ -1166,6 +1264,50 @@ fn settle(state: &mut State, notice: Notice) {
         shown.map(|view| &mut view.task),
         known,
     );
+}
+
+/// 外部会话的一批事件落到会话上；返回写库回执，要先放着时返回 None
+fn receive_external(
+    state: &mut State,
+    emit: &Emit,
+    through: i64,
+    batch: Vec<(ClaudeEvent, Conversation)>,
+) -> Option<std::sync::mpsc::Receiver<bool>> {
+    let archiving = state.views.iter().any(|view| view.archiving);
+    if workflow::external::holds(state.importing, archiving, state.external_enabled, !batch.is_empty()) {
+        return None;
+    }
+    let mut changed = BTreeSet::new();
+    for (event, source) in batch {
+        let ix = match state.views.iter().position(|view| event.matches(&view.task)) {
+            Some(ix) => ix,
+            None => {
+                state.views.push(View::new(source.clone()));
+                state.views.len() - 1
+            }
+        };
+        let running = state.views[ix].running();
+        let Some(outcome) = events::apply_external_event(&mut state.views[ix].task, &event, &source, running) else {
+            continue;
+        };
+        changed.insert(ix);
+        if outcome.retry_only {
+            continue;
+        }
+        if let Some(ticket) = outcome.notice {
+            Fay::send(
+                emit,
+                json!({"kind": "notice", "id": ticket.id, "tag": ticket.tag(), "title": ticket.title(), "body": ticket.body()}),
+            );
+        }
+    }
+    let tasks: Vec<_> = changed.iter().map(|ix| state.views[*ix].task.clone()).collect();
+    let written = state.persist.external(tasks.clone(), through);
+    for task in &tasks {
+        state.persist.index(task);
+    }
+    Fay::send(emit, state.snapshot());
+    Some(written)
 }
 
 fn reattach(state: &mut State, terminals: Vec<TerminalInfo>) {
