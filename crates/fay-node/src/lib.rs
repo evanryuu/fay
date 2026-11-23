@@ -25,6 +25,7 @@ use napi::{
 };
 use napi_derive::napi;
 
+mod board;
 mod todos;
 mod voice;
 use serde_json::{Value, json};
@@ -382,6 +383,8 @@ impl Fay {
         if matches!(envelope.event, Event::LinksChanged) {
             state.todo.index = fay::workflow::todos::link_index(&state.store);
             Self::send(emit, state.todo.json(&state.store));
+            // 关联、需求记忆或会话之间的消息变了，面板也要重读
+            Self::send(emit, board::board_json(&state.store));
             return;
         }
         let Some(ix) = state.views.iter().position(|view| {

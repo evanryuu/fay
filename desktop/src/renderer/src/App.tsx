@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentKind, Appearance, Closure, Command, Conversation, Draft, NoticeText } from '@shared/types';
 import { ActionsContext, TodosContext, type Actions } from './actions';
 import { fay } from './api';
-import { useDarkMode, useMinuteClock, useSnapshot, useTodos } from './store';
+import { useBoard, useDarkMode, useMinuteClock, useSnapshot, useTodos } from './store';
 import * as editors from './editors';
 import * as terminals from './terminals';
 import { Banner } from './components/Banner';
@@ -14,6 +14,7 @@ import { Search } from './components/Search';
 import { Sidebar, type Page } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { TodosPage, todoCount } from './components/TodosPage';
+import { BoardPage } from './board/BoardPage';
 import { Button } from './components/ui';
 import { Welcome } from './components/Welcome';
 import { VoiceBar, VoiceButton, useVoice } from './voice';
@@ -31,6 +32,7 @@ const initialAppearance: Appearance = (() => {
 export function App() {
   const { snapshot, error, setError } = useSnapshot();
   const todos = useTodos();
+  const board = useBoard();
   const voice = useVoice(setError);
   const [createRequirement, setCreateRequirement] = useState(false);
   const dialogs = useDialogs();
@@ -619,6 +621,7 @@ export function App() {
         onFinishSlack={todoActions.finishSlack}
       />
     );
+  else if (page === 'board' && board) content = <BoardPage snapshot={snapshot} board={board} todos={todos} now={now} />;
   else if (page === 'inbox') content = <Inbox snapshot={snapshot} now={now} />;
   else if (page === 'search')
     content = (
@@ -672,6 +675,7 @@ export function App() {
                 fay.openTodos();
               }}
               todoCount={todoCount(todos)}
+              onOpenBoard={() => setPage('board')}
             />
           </div>
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-xl border-t border-l border-border bg-background">

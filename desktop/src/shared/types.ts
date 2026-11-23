@@ -137,6 +137,42 @@ export interface Todos {
   setup: string;
 }
 
+/** 需求面板上的一个需求，字段和 crates/fay-node/src/board.rs 的 board_json() 对应 */
+export interface BoardRequirement {
+  key: string;
+  /** 本地主题；否则是 Meegle 单 */
+  local: boolean;
+  source: string;
+  title: string;
+  url: string | null;
+  /** 用户写的底稿 */
+  brief: string;
+  notes: { at_ms: number; task_id: string; text: string }[];
+  revision: number;
+  createdMs: number;
+  /** 交给 Agent 的记忆全文 */
+  text: string;
+}
+
+/** 两个会话之间的来往，a、b 不分方向 */
+export interface BoardChannel {
+  a: string;
+  b: string;
+  count: number;
+  last: string;
+  last_from: string;
+  last_ms: number;
+}
+
+export interface Board {
+  requirements: BoardRequirement[];
+  /** 会话 ID → 所属需求的编号；不属于任何需求的会话不在里面 */
+  assignments: Record<string, string>;
+  /** 会话之前待过的需求 */
+  history: Record<string, string[]>;
+  channels: BoardChannel[];
+}
+
 /** 弹窗里给人看的一条结果 */
 export interface NoticeText {
   title: string;
@@ -164,6 +200,7 @@ export type FayEvent =
   | { kind: 'dismiss'; tag: string }
   | { kind: 'error'; message: string }
   | ({ kind: 'todos' } & Todos)
+  | ({ kind: 'board' } & Board)
   | { kind: 'voice'; id: number; partial?: string; final?: string; failed?: string }
   /** 终端写入失败的原因显示在那个终端下面；message 为 null 时已经恢复 */
   | { kind: 'terminalError'; key: string; message: string | null }
@@ -251,6 +288,15 @@ export interface FayApi {
   externalConfirmation(): Promise<Confirmation | null>;
   /** 返回新的状态说明 */
   toggleExternal(): Promise<string>;
+  board(): Promise<Board>;
+  /** 返回新主题的编号 */
+  createTopic(title: string, brief: string): Promise<string>;
+  editRequirement(key: string, title: string, brief: string): Promise<void>;
+  archiveTopic(key: string): Promise<void>;
+  /** key 为 null 是放回自由区 */
+  moveConversation(id: string, key: string | null): Promise<void>;
+  /** 粘贴 Meegle 工作项链接放上面板，返回它的编号 */
+  addTrackerRequirement(url: string): Promise<string>;
   todos(): Promise<Todos>;
   openTodos(): void;
   refreshTodos(): void;
