@@ -79,6 +79,7 @@ struct Shared {
     closed: AtomicBool,
     signal: async_channel::Sender<()>,
     changes: async_channel::Receiver<()>,
+    output: Mutex<Option<async_channel::Sender<Vec<u8>>>>,
 }
 
 impl Shared {
@@ -273,6 +274,7 @@ impl Client {
             closed: AtomicBool::new(false),
             signal,
             changes,
+            output: Mutex::new(None),
         });
         // 先登记再订阅，订阅回复之前到达的变化通知不会丢
         self.inner
@@ -320,6 +322,20 @@ fn read(reader: BufReader<UnixStream>, inner: Weak<Inner>, events: async_channel
                     shared.mark(matches!(message, Incoming::Closed(_)));
                 }
             }
+            Incoming::Output { id, data } => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let shared = inner
+                    .terminals
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .and_then(Weak::upgrade);
+                if let (Some(shared), Ok(bytes)) = (shared, STANDARD.decode(data))
+                    && let Some(output) = shared.output.lock().unwrap().as_ref()
+                {
+                    let _ = output.try_send(bytes);
+                }
+            }
             Incoming::Agent(envelope) => {
                 let _ = events.send_blocking(Notice::Agent(envelope));
             }
@@ -348,6 +364,7 @@ fn read(reader: BufReader<UnixStream>, inner: Weak<Inner>, events: async_channel
                 event: Event::Exited(true),
             }));
         }
+        shared.output.lock().unwrap().take();
         shared.mark(true);
     }
 }
@@ -404,6 +421,15 @@ pub struct RemoteTerminal {
 impl RemoteTerminal {
     fn send(&self, request: Request) -> Result<()> {
         self.client.call::<Value>(request).map(drop)
+    }
+    /// 原始输出：先返回重放内容，之后的输出按顺序从 channel 出来；给自己做终端模拟的窗口用
+    pub fn subscribe_output(&self) -> Result<(Vec<u8>, async_channel::Receiver<Vec<u8>>)> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let (sender, receiver) = async_channel::unbounded();
+        // 先登记再订阅：回复之前推过来的输出排在 channel 里，调用方先写重放再读 channel
+        *self.shared.output.lock().unwrap() = Some(sender);
+        let replay: String = self.client.call(Request::Subscribe { terminal: self.id })?;
+        Ok((STANDARD.decode(replay)?, receiver))
     }
     pub fn palette(&self) -> TerminalPalette {
         *self.palette.lock().unwrap()

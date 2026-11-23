@@ -156,3 +156,37 @@ fn a_second_window_cannot_take_over_events_and_stopping_twice_keeps_the_result()
     shell.shutdown();
     assert_eq!(shell.exit_success(), stopped);
 }
+
+#[test]
+fn a_window_that_emulates_its_own_terminal_gets_earlier_output_then_every_new_byte_in_order() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let served = data.clone();
+    std::thread::spawn(move || fay::daemon::serve(&served));
+    let (window, _) = connect(&data);
+    let shell = window.shell("task", root.path(), palette()).unwrap();
+    shell.write(b"echo before-subscribe\r").unwrap();
+    wait(|| {
+        shell
+            .screen()
+            .iter()
+            .any(|line| line.trim_end() == "before-subscribe")
+    });
+    let (replay, output) = shell.subscribe_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&replay).contains("before-subscribe"),
+        "the replay must contain output from before the window subscribed"
+    );
+    shell.write(b"echo after-subscribe; exit\r").unwrap();
+    let mut live = Vec::new();
+    wait(|| {
+        while let Ok(bytes) = output.try_recv() {
+            live.extend(bytes);
+        }
+        String::from_utf8_lossy(&live).contains("after-subscribe\r\n")
+    });
+    assert!(
+        !String::from_utf8_lossy(&live).contains("before-subscribe\r\n"),
+        "bytes already in the replay must not arrive twice"
+    );
+}

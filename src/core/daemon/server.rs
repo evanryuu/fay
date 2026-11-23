@@ -410,6 +410,24 @@ impl Daemon {
                 });
                 json!(entry.terminal.closed())
             }
+            Request::Subscribe { terminal } => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let (replay, output) = self.terminal(terminal)?.subscribe();
+                let connection = Arc::downgrade(connection);
+                // 回复发出之前就可能有输出推过去，客户端先登记接收再发请求，所以顺序不会乱
+                thread::spawn(move || {
+                    for bytes in output {
+                        let Some(connection) = connection.upgrade() else {
+                            break;
+                        };
+                        let data = STANDARD.encode(bytes);
+                        if !connection.send(&Incoming::Output { id: terminal, data }) {
+                            break;
+                        }
+                    }
+                });
+                json!(STANDARD.encode(replay))
+            }
             Request::Write { terminal, bytes } => {
                 self.note_input(terminal, Input::of(&bytes));
                 self.terminal(terminal)?.write(&bytes)?;

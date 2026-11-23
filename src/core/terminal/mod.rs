@@ -9,6 +9,7 @@ use alacritty_terminal::{
 use anyhow::{Context, Result};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     path::Path,
     sync::{
@@ -139,8 +140,65 @@ impl Dimensions for Size {
     }
 }
 
+/// 窗口重连时能重放的原始输出上限，超过就丢掉最早的部分
+const OUTPUT_RING: usize = 2 << 20;
+
+/// PTY 原始输出：留一段给重连的窗口重放，同时转发给订阅中的窗口
+#[derive(Default)]
+struct Output {
+    ring: VecDeque<u8>,
+    truncated: bool,
+    subscribers: Vec<mpsc::Sender<Vec<u8>>>,
+}
+
+impl Output {
+    fn push(&mut self, bytes: &[u8]) {
+        self.ring.extend(bytes);
+        let excess = self.ring.len().saturating_sub(OUTPUT_RING);
+        if excess > 0 {
+            self.ring.drain(..excess);
+            self.truncated = true;
+        }
+        self.subscribers
+            .retain(|subscriber| subscriber.send(bytes.to_vec()).is_ok());
+    }
+}
+
+/// 缓冲开头被丢掉时，丢掉的那段里打开的终端模式要先补上，否则重放会从错误的屏幕和按键模式开始
+fn mode_prefix(mode: TermMode) -> Vec<u8> {
+    let mut prefix = String::new();
+    for (flag, code) in [
+        (TermMode::ALT_SCREEN, "?1049"),
+        (TermMode::APP_CURSOR, "?1"),
+        (TermMode::ORIGIN, "?6"),
+        (TermMode::MOUSE_REPORT_CLICK, "?1000"),
+        (TermMode::MOUSE_DRAG, "?1002"),
+        (TermMode::MOUSE_MOTION, "?1003"),
+        (TermMode::FOCUS_IN_OUT, "?1004"),
+        (TermMode::UTF8_MOUSE, "?1005"),
+        (TermMode::SGR_MOUSE, "?1006"),
+        (TermMode::ALTERNATE_SCROLL, "?1007"),
+        (TermMode::BRACKETED_PASTE, "?2004"),
+    ] {
+        if mode.contains(flag) {
+            prefix.push_str(&format!("\x1b[{code}h"));
+        }
+    }
+    if !mode.contains(TermMode::SHOW_CURSOR) {
+        prefix.push_str("\x1b[?25l");
+    }
+    if !mode.contains(TermMode::LINE_WRAP) {
+        prefix.push_str("\x1b[?7l");
+    }
+    if mode.contains(TermMode::APP_KEYPAD) {
+        prefix.push_str("\x1b=");
+    }
+    prefix.into_bytes()
+}
+
 pub struct Terminal {
     term: Arc<Mutex<Term<Listener>>>,
+    output: Arc<Mutex<Output>>,
     writer: mpsc::Sender<Vec<u8>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -209,6 +267,8 @@ impl Terminal {
         });
         let (screen, changed, ended) = (term.clone(), dirty.clone(), closed.clone());
         let screen_signal = changed_signal.clone();
+        let output = Arc::new(Mutex::new(Output::default()));
+        let raw = output.clone();
         thread::spawn(move || {
             let mut parser: Processor = Processor::new();
             let mut buffer = [0u8; 8192];
@@ -216,6 +276,7 @@ impl Terminal {
                 match reader.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        raw.lock().unwrap().push(&buffer[..n]);
                         parser.advance(&mut *screen.lock().unwrap(), &buffer[..n]);
                         changed.store(true, Ordering::Release);
                         let _ = screen_signal.try_send(());
@@ -223,11 +284,13 @@ impl Terminal {
                 }
             }
             ended.store(true, Ordering::Release);
+            raw.lock().unwrap().subscribers.clear();
             changed.store(true, Ordering::Release);
             let _ = screen_signal.try_send(());
         });
         Ok(Self {
             term,
+            output,
             writer: tx,
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
@@ -242,6 +305,25 @@ impl Terminal {
     }
     pub fn palette(&self) -> TerminalPalette {
         *self.palette.lock().unwrap()
+    }
+    /// 重放用的原始输出加上之后的实时输出；两者在同一把锁下取得，中间不漏也不重
+    pub fn subscribe(&self) -> (Vec<u8>, mpsc::Receiver<Vec<u8>>) {
+        let mut output = self.output.lock().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let ring: Vec<u8> = output.ring.iter().copied().collect();
+        let replay = if output.truncated {
+            // 从第一个换行之后开始，避开被截断的转义序列和多字节字符
+            let start = ring.iter().position(|&b| b == b'\n').map_or(0, |at| at + 1);
+            let mut replay = mode_prefix(*self.term.lock().unwrap().mode());
+            replay.extend_from_slice(&ring[start..]);
+            replay
+        } else {
+            ring
+        };
+        if !self.closed() {
+            output.subscribers.push(sender);
+        }
+        (replay, receiver)
     }
     pub fn set_palette(&self, palette: TerminalPalette) {
         let mut current = self.palette.lock().unwrap();
@@ -683,6 +765,41 @@ impl Drop for Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_output_keeps_a_bounded_replay_and_forwards_new_bytes() {
+        let mut output = Output::default();
+        let (sender, receiver) = mpsc::channel();
+        output.subscribers.push(sender);
+        output.push(b"first line\r\n");
+        assert_eq!(receiver.try_recv().unwrap(), b"first line\r\n");
+        assert!(!output.truncated);
+        output.push(&vec![b'x'; OUTPUT_RING]);
+        assert!(output.truncated);
+        assert_eq!(output.ring.len(), OUTPUT_RING);
+        drop(receiver);
+        output.push(b"after the window left");
+        assert!(output.subscribers.is_empty());
+    }
+
+    #[test]
+    fn replay_after_truncation_reopens_modes_that_were_cut_off() {
+        let prefix = String::from_utf8(mode_prefix(
+            TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE | TermMode::LINE_WRAP,
+        ))
+        .unwrap();
+        assert!(prefix.contains("\x1b[?1049h"));
+        assert!(prefix.contains("\x1b[?2004h"));
+        assert!(prefix.contains("\x1b[?25l"), "a hidden cursor stays hidden");
+        assert!(
+            !prefix.contains("?7l"),
+            "line wrap is on, so nothing turns it off"
+        );
+        assert!(
+            mode_prefix(TermMode::SHOW_CURSOR | TermMode::LINE_WRAP).is_empty(),
+            "a terminal in its default modes needs no prefix"
+        );
+    }
 
     fn palette() -> TerminalPalette {
         TerminalPalette::new(0xe4e4e7, 0x18181b, [0x808080; 16])
