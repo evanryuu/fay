@@ -195,4 +195,8 @@ fn a_window_that_emulates_its_own_terminal_gets_earlier_output_then_every_new_by
         output.is_closed()
     });
     assert!(shell.closed());
+    // 终端已经退出后才订阅：照样拿到之前的输出，输出流马上结束
+    let (replay, late) = shell.subscribe_output().unwrap();
+    assert!(String::from_utf8_lossy(&replay).contains("after-subscribe"));
+    wait(|| late.is_closed());
 }

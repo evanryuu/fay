@@ -86,8 +86,6 @@ impl Shared {
     fn mark(&self, closed: bool) {
         if closed {
             self.closed.store(true, Ordering::Release);
-            // 终端关了，原始输出到此为止；订阅方的接收端随之结束，界面靠它知道终端已退出
-            self.output.lock().unwrap().take();
         }
         self.dirty.store(true, Ordering::Release);
         let _ = self.signal.try_send(());
@@ -336,6 +334,18 @@ fn read(reader: BufReader<UnixStream>, inner: Weak<Inner>, events: async_channel
                     && let Some(output) = shared.output.lock().unwrap().as_ref()
                 {
                     let _ = output.try_send(bytes);
+                }
+            }
+            // 原始输出全部到齐后才结束订阅方的接收端，界面靠它知道终端已退出
+            Incoming::OutputEnd(id) => {
+                if let Some(shared) = inner
+                    .terminals
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .and_then(Weak::upgrade)
+                {
+                    shared.output.lock().unwrap().take();
                 }
             }
             Incoming::Agent(envelope) => {
