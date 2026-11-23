@@ -1,18 +1,17 @@
+#[cfg(feature = "desktop")]
 mod actions;
+#[cfg(feature = "desktop")]
 mod appearance;
+#[cfg(feature = "desktop")]
 mod assets;
+#[cfg(feature = "desktop")]
 mod components;
+#[cfg(feature = "desktop")]
 mod notifications;
+#[cfg(feature = "desktop")]
 mod voice;
+#[cfg(feature = "desktop")]
 mod workspace;
-
-use actions::*;
-use assets::FayAssets;
-
-use fay::storage::store::Store;
-use gpui_kit::component::TitleBar;
-use gpui_kit::*;
-use std::{path::PathBuf, sync::Arc};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -90,6 +89,21 @@ fn main() -> anyhow::Result<()> {
         anyhow::ensure!(args.len() >= 4, "用法：fay --mcp <数据目录> <会话 ID>");
         return fay::mcp::serve(std::path::Path::new(&args[2]), args[3].clone());
     }
+    #[cfg(feature = "desktop")]
+    return desktop();
+    #[cfg(not(feature = "desktop"))]
+    anyhow::bail!("这个 fay 没有带桌面界面，只能用命令行模式")
+}
+
+#[cfg(feature = "desktop")]
+fn desktop() -> anyhow::Result<()> {
+    use crate::actions::*;
+    use crate::assets::FayAssets;
+    use fay::storage::store::Store;
+    use gpui_kit::component::TitleBar;
+    use gpui_kit::*;
+    use std::{path::PathBuf, sync::Arc};
+
     let data_root = std::env::var_os("FAY_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(fay::storage::default_root);

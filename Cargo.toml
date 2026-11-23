@@ -18,7 +18,6 @@ path = "src/core/lib.rs"
 [[bin]]
 name = "fay"
 path = "src/app/main.rs"
-required-features = ["desktop"]
 
 [dependencies]
 anyhow = "1"
