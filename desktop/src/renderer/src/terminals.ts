@@ -190,9 +190,40 @@ function action(term: Terminal, id: string, event: KeyboardEvent): (() => void) 
   return null;
 }
 
+/** 会打出字符的物理键；输入法处理回车、退格、方向键时也报 229，那些仍交给 xterm */
+const CHARACTER_KEY = /^(Key|Digit|Numpad\d|Space|Backquote|Minus|Equal|Bracket|Backslash|Semicolon|Quote|Comma|Period|Slash|Intl)/;
+
+/** 不带 Command、Control、Option 的打字键、死键，以及输入法正在处理、还没进入组合的字符键（keyCode 229） */
+function typing(event: KeyboardEvent): boolean {
+  if (event.type === 'keyup' || event.metaKey || event.ctrlKey || event.altKey) return false;
+  if (event.key.length === 1 || event.key === 'Dead') return true;
+  return event.keyCode === 229 && !event.isComposing && CHARACTER_KEY.test(event.code);
+}
+
+/** 打字键只放行到文本框，文字统一在 input 事件里发：中文输入法的全角标点在按键之后才上屏，xterm 自己处理会发成英文标点或者丢掉（xterm.js #4486） */
+function typeThroughInput(term: Terminal, area: HTMLTextAreaElement) {
+  let held = false;
+  let settling = false;
+  area.addEventListener('keydown', () => (held = true), true);
+  area.addEventListener('keyup', () => (held = false), true);
+  // 组合结束后 xterm 用一个 0 毫秒定时器读文本框里组合出的字和紧跟着打的字；这个定时器排在它后面，期间文字全交给 xterm
+  area.addEventListener('compositionend', () => {
+    settling = true;
+    setTimeout(() => (settling = false), 0);
+  });
+  area.addEventListener('input', (event) => {
+    const input = event as InputEvent;
+    // 没有按键按着时 xterm 自己会发这段文字，组合输入由 xterm 在组合结束时发
+    if (!held || settling || input.inputType !== 'insertText' || !input.data || input.isComposing) return;
+    term.input(input.data);
+    area.value = '';
+  });
+}
+
 /** 接管的按键在 keydown 时执行，同一个按键的 keypress 和 keyup 也要拦下，否则 xterm 会再发一次回车 */
 function keys(term: Terminal, id: string) {
   term.attachCustomKeyEventHandler((event) => {
+    if (typing(event)) return false;
     const run = action(term, id, event);
     if (!run) return true;
     if (event.type === 'keydown') run();
@@ -293,6 +324,7 @@ export function show(id: string, run: number | null, container: HTMLElement, foc
   if (!current.opened) {
     current.term.open(current.host);
     current.opened = true;
+    typeThroughInput(current.term, current.term.textarea!);
   }
   if (!current.webgl) {
     try {
