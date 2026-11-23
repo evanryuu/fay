@@ -1,5 +1,5 @@
 use super::*;
-use crate::voice::{self, Heard};
+use fay::voice::{self, Heard};
 use std::time::{Duration, Instant};
 
 /// 按住超过这么久才算「按住说话」，松开就结束；更短的一按算切换，再按一次才结束

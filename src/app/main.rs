@@ -9,8 +9,6 @@ mod components;
 #[cfg(feature = "desktop")]
 mod notifications;
 #[cfg(feature = "desktop")]
-mod voice;
-#[cfg(feature = "desktop")]
 mod workspace;
 
 fn main() -> anyhow::Result<()> {
