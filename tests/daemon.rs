@@ -189,4 +189,10 @@ fn a_window_that_emulates_its_own_terminal_gets_earlier_output_then_every_new_by
         !String::from_utf8_lossy(&live).contains("before-subscribe\r\n"),
         "bytes already in the replay must not arrive twice"
     );
+    // 终端退出后输出流要结束，窗口靠它知道终端已经关了
+    wait(|| {
+        while output.try_recv().is_ok() {}
+        output.is_closed()
+    });
+    assert!(shell.closed());
 }
