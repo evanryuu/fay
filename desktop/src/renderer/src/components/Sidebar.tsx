@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
+  Droplets,
   Inbox,
   ListTodo,
   Plus,
@@ -23,7 +24,7 @@ import { Button, Hint, IconButton, Tip, cx, menuContent, menuItem, menuLabel, me
 /** 每个项目默认只列最近的几个会话，其余的点「显示其余」再展开 */
 const RECENT_PER_PROJECT = 5;
 
-export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos';
+export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos' | 'board';
 export type Appearance = 'system' | 'light' | 'dark';
 
 type Row =
@@ -45,6 +46,7 @@ interface Props {
   setAppearance(value: Appearance): void;
   onOpenTodos(): void;
   todoCount: number;
+  onOpenBoard(): void;
 }
 
 /** 按项目分组、组内按最近活动排序；选中的会话即使排在第五个之后也会露出来 */
@@ -126,6 +128,7 @@ export function Sidebar(props: Props) {
           onClick={props.onOpenTodos}
           trailing={props.todoCount > 0 && <Hint>{props.todoCount}</Hint>}
         />
+        <NavRow icon={<Droplets />} label="需求" selected={page === 'board'} onClick={props.onOpenBoard} />
       </div>
       <div className="mt-4 mb-1 flex h-5 items-center gap-2 px-4 text-xs font-medium text-muted-foreground">
         <span className="flex-1">{archivedView ? '已归档会话' : '会话'}</span>

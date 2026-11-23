@@ -189,6 +189,12 @@ function registerIpc() {
     return json ? JSON.parse(json) : null;
   });
   handle('toggleExternal', () => controller().toggleExternal());
+  handle('board', () => JSON.parse(controller().board()));
+  handle('createTopic', (title: string, brief: string) => controller().createTopic(title, brief));
+  handle('editRequirement', (key: string, title: string, brief: string) => controller().editRequirement(key, title, brief));
+  handle('archiveTopic', (key: string) => controller().archiveTopic(key));
+  handle('moveConversation', (id: string, key: string | null) => controller().moveConversation(id, key));
+  handle('addTrackerRequirement', (url: string) => controller().addTrackerRequirement(url));
   handle('todos', () => JSON.parse(controller().todos()));
   ipcMain.on('openTodos', () => fay?.openTodos());
   ipcMain.on('refreshTodos', () => fay?.refreshTodos());

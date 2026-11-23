@@ -46,6 +46,12 @@ export interface NativeFay {
   voiceCancel(): void;
   externalConfirmation(): string | null;
   toggleExternal(): Promise<string>;
+  board(): string;
+  createTopic(title: string, brief: string): string;
+  editRequirement(key: string, title: string, brief: string): void;
+  archiveTopic(key: string): void;
+  moveConversation(id: string, key: string | null): void;
+  addTrackerRequirement(url: string): Promise<string>;
   todos(): string;
   openTodos(): void;
   refreshTodos(): void;

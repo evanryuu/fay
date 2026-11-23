@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { Snapshot, Todos } from '@shared/types';
+import type { Board, Snapshot, Todos } from '@shared/types';
 import { fay } from './api';
 
 /** 控制器推来的整份状态和最新一条错误 */
@@ -38,6 +38,23 @@ export function useTodos() {
     };
   }, []);
   return todos;
+}
+
+/** 需求面板的数据 */
+export function useBoard() {
+  const [board, setBoard] = useState<Board | null>(null);
+  useEffect(() => {
+    let live = true;
+    fay.board().then((value) => live && setBoard((current) => current ?? value));
+    const stop = fay.onEvent((event) => {
+      if (event.kind === 'board') setBoard(event);
+    });
+    return () => {
+      live = false;
+      stop();
+    };
+  }, []);
+  return board;
 }
 
 /** 列表里的「5分钟」只在重画时更新，每分钟重画一次 */
