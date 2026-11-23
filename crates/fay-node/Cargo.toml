@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 anyhow = "1"
 async-channel = "2"
-fay = { path = "../..", default-features = false }
+fay = { path = "../..", default-features = false, features = ["voice"] }
 napi = { version = "2", default-features = false, features = ["napi8"] }
 napi-derive = "2"
 serde = "1"

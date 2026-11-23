@@ -26,6 +26,7 @@ use napi::{
 use napi_derive::napi;
 
 mod todos;
+mod voice;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, VecDeque},
