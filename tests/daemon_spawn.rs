@@ -89,6 +89,11 @@ fn a_conversation_spawns_waits_for_and_answers_a_child_agent() {
     );
     assert!(task.worktree().starts_with(root.join("worktrees")));
     assert_eq!(terminal.kind, Kind::Agent);
+    // 需求面板靠这条记录在父子会话之间画连线
+    let channels = store.channels().unwrap();
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0].last_from, parent.id());
+    assert_eq!(channels[0].last, "write the tests");
 
     let waited = lead
         .wait(std::slice::from_ref(&child.task_id), Duration::from_secs(8))
@@ -99,7 +104,9 @@ fn a_conversation_spawns_waits_for_and_answers_a_child_agent() {
         "the fixture asks for permission"
     );
     // 授权菜单会把发过去的回车当成「同意」，所以只能由用户在 Fay 里回答
-    let refused = lead.send(&child.task_id, "yes").unwrap_err();
+    let refused = lead
+        .send(&child.task_id, "yes", Some(parent.id()))
+        .unwrap_err();
     assert!(refused.to_string().contains("等授权"), "{refused}");
     window.attach(&terminal).unwrap().write(b"yes\r").unwrap();
     wait(|| {

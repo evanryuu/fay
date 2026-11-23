@@ -11,7 +11,7 @@ use crate::{
         search,
         task::{AgentKind, Status, Task},
     },
-    storage::store::Store,
+    storage::store::{MessageKind, Store},
     terminal::{Terminal, TerminalPalette},
     vcs::worktree,
 };
@@ -164,6 +164,25 @@ pub fn serve(root: &Path) -> Result<()> {
 }
 
 impl Daemon {
+    /// 需求面板里会话之间的连线；记不下来不影响消息本身，窗口靠 LinksChanged 重读面板
+    fn record_message(&self, from: &str, to: &str, kind: MessageKind, text: &str) {
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        let preview: String = line.chars().take(200).collect();
+        if let Err(error) = self.store.record_message(from, to, kind, &preview) {
+            eprintln!("无法记录会话之间的消息：{error}");
+            return;
+        }
+        self.dispatch(Envelope {
+            task_id: to.to_owned(),
+            run: 0,
+            event: Event::LinksChanged,
+        });
+    }
+
     /// 持有状态锁再转发或写库：窗口 Release 的回复一定排在之前转发给它的事件后面
     fn dispatch(&self, envelope: Envelope) {
         let mut state = self.state.lock().unwrap();
@@ -561,7 +580,7 @@ impl Daemon {
                 title,
                 in_place,
             } => json!(self.spawn(&parent, &prompt, title.as_deref(), in_place)?),
-            Request::Send { task, text } => {
+            Request::Send { task, text, from } => {
                 ensure!(!text.trim().is_empty(), "要发给子任务的内容是空的");
                 let terminal = {
                     let mut state = self.state.lock().unwrap();
@@ -579,6 +598,9 @@ impl Daemon {
                 };
                 terminal.paste(&text)?;
                 terminal.write(b"\r")?;
+                if let Some(from) = from {
+                    self.record_message(&from, &task, MessageKind::Send, &text);
+                }
                 Value::Null
             }
             Request::Wait { tasks, timeout_ms } => {
@@ -665,6 +687,9 @@ impl Daemon {
                 terminal: info(id, &state.terminals[&id]),
             });
         }
+        // 记录时会再拿状态锁去通知窗口，先放掉
+        drop(state);
+        self.record_message(parent.id(), task.id(), MessageKind::Spawn, prompt);
         Ok(Progress {
             task_id: task.id().to_owned(),
             title: task.title().to_owned(),

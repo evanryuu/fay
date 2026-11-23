@@ -42,7 +42,8 @@ pub fn run(args: &[String]) -> Result<String> {
         }
         "send" => {
             let (task, words) = rest.split_first().context(USAGE)?;
-            client.send(task, &words.join(" "))?;
+            let from = current().ok();
+            client.send(task, &words.join(" "), from.as_deref())?;
             serde_json::json!({ "sent": task })
         }
         "wait" => {

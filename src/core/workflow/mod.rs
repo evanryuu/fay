@@ -1,5 +1,6 @@
 //! 会话流程：和桌面界面无关的规则，桌面界面通过 fay-node 调用
 pub mod archive;
+pub mod board;
 pub mod create;
 pub mod events;
 pub mod external;
