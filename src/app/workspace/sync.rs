@@ -347,27 +347,18 @@ impl Workspace {
         self.history_importing = true;
         let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = smol::unblock(move || -> anyhow::Result<_> {
-                let discovered = history::discover()?;
-                let added = store.import_conversations(discovered.sessions())?;
-                let mut tasks = store.load_snapshot()?;
-                history::resolve_locations(&mut tasks);
-                Ok((tasks, added, discovered.skipped()))
-            })
-            .await;
+            let result = smol::unblock(move || import::scan(&store)).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.history_importing = false;
                 match result {
-                    Ok((tasks, added, skipped)) => {
-                        let stored_ids: BTreeSet<_> = tasks.iter().map(|task| task.id()).collect();
+                    Ok(scan) => {
+                        let stored_ids = scan.stored_ids();
                         this.tasks.retain(|view| {
-                            stored_ids.contains(view.task.id())
-                                || !view.task.imported()
-                                || view.task.is_external()
-                                || view
-                                    .agent_terminal
-                                    .as_ref()
-                                    .is_some_and(|terminal| !terminal.read(cx).terminal().closed())
+                            let running = view
+                                .agent_terminal
+                                .as_ref()
+                                .is_some_and(|terminal| !terminal.read(cx).terminal().closed());
+                            import::keep(&view.task, &stored_ids, running)
                         });
                         this.tabs.sync(this.tasks.iter().map(|view| &view.task));
                         if this
@@ -379,31 +370,22 @@ impl Workspace {
                         }
                         let mut known: std::collections::BTreeSet<_> =
                             this.tasks.iter().map(|v| v.task.id().to_owned()).collect();
-                        for task in &tasks {
+                        for task in &scan.tasks {
                             if known.insert(task.id().to_owned()) {
                                 this.add_view(task.clone(), window, cx);
-                            } else if task.imported()
-                                && let Some(view) = this
-                                    .tasks
-                                    .iter_mut()
-                                    .find(|view| view.task.id() == task.id())
-                                && view
-                                    .agent_terminal
-                                    .as_ref()
-                                    .is_none_or(|terminal| terminal.read(cx).terminal().closed())
-                            {
-                                view.task.refresh_history_metadata(task);
-                                view.task.sync_history_activity(task);
                             } else if let Some(view) = this
                                 .tasks
                                 .iter_mut()
                                 .find(|view| view.task.id() == task.id())
                             {
-                                view.task.sync_history_activity(task);
+                                let running = view
+                                    .agent_terminal
+                                    .as_ref()
+                                    .is_some_and(|terminal| !terminal.read(cx).terminal().closed());
+                                import::merge(&mut view.task, task, running);
                             }
                         }
-                        let order: BTreeMap<_, _> =
-                            tasks.iter().enumerate().map(|(i, t)| (t.id(), i)).collect();
+                        let order = scan.order();
                         this.tasks
                             .sort_by_key(|v| order.get(v.task.id()).copied().unwrap_or(usize::MAX));
                         if !this.covering_page()
@@ -413,11 +395,7 @@ impl Workspace {
                                 .open(&task, this.tasks.iter().map(|view| &view.task));
                             this.project_filter = task.repository().map(PathBuf::from);
                         }
-                        this.history_status = Some(if skipped == 0 {
-                            format!("本机会话已同步 · 新增 {added} 个")
-                        } else {
-                            format!("新增 {added} 个会话 · {skipped} 条记录无法读取")
-                        });
+                        this.history_status = Some(scan.status());
                         this.refresh_search_index(window, cx);
                     }
                     Err(error) => this.history_status = Some(format!("导入失败：{error}")),
