@@ -1,5 +1,6 @@
 {
   "name": "fay-desktop",
+  "productName": "Fay Preview",
   "version": "0.1.0",
   "private": true,
   "description": "Fay 的 Electron 桌面界面",
@@ -9,9 +10,10 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "package": "node scripts/package.mjs"
   },
-  "dependencies": {
+  "devDependencies": {
     "@codemirror/lang-javascript": "^6.2.5",
     "@codemirror/lang-markdown": "^6.5.2",
     "@codemirror/lang-rust": "^6.0.2",
@@ -19,26 +21,26 @@
     "@codemirror/legacy-modes": "^6.5.5",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.43.15",
-    "@xterm/addon-fit": "^0.11.0",
-    "@xterm/addon-webgl": "^0.19.0",
-    "@xterm/xterm": "^6.0.0",
-    "codemirror": "^6.0.2",
-    "lucide-react": "^1.78.0",
-    "radix-ui": "^1.8.1",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
-  },
-  "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^22",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^6.3.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-webgl": "^0.19.0",
+    "@xterm/xterm": "^6.0.0",
+    "codemirror": "^6.0.2",
     "electron": "45.4.1",
+    "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
+    "lucide-react": "^1.78.0",
     "playwright-core": "^1",
+    "radix-ui": "^1.8.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9",
     "vite": "^8.3.8"
-  }
+  },
+  "author": "Evan Liu"
 }

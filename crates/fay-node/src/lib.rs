@@ -1,9 +1,9 @@
 //! Electron 窗口的会话控制器：持有数据库、写库线程、后台服务连接和全部会话，规则都来自 fay::workflow
 use fay::{
     agent::{self, Envelope, Event},
-    integrations::external::ClaudeEvent,
     daemon::{Client, Kind, Notice, RemoteTerminal, TerminalInfo},
     document::Document,
+    integrations::external::ClaudeEvent,
     session::{
         history,
         naming::directory_conversation,
@@ -1129,8 +1129,12 @@ impl Fay {
     #[napi]
     pub fn external_confirmation(&self) -> Option<String> {
         let state = self.lock();
-        (!state.external_changing)
-            .then(|| confirmation_json(workflow::external::confirmation(&state.external_status, state.external_enabled)))
+        (!state.external_changing).then(|| {
+            confirmation_json(workflow::external::confirmation(
+                &state.external_status,
+                state.external_enabled,
+            ))
+        })
     }
 
     /// 切到另一种状态：装上或拆掉 Claude Code 设置里的 hook
@@ -1275,12 +1279,21 @@ fn receive_external(
     batch: Vec<(ClaudeEvent, Conversation)>,
 ) -> Option<std::sync::mpsc::Receiver<bool>> {
     let archiving = state.views.iter().any(|view| view.archiving);
-    if workflow::external::holds(state.importing, archiving, state.external_enabled, !batch.is_empty()) {
+    if workflow::external::holds(
+        state.importing,
+        archiving,
+        state.external_enabled,
+        !batch.is_empty(),
+    ) {
         return None;
     }
     let mut changed = BTreeSet::new();
     for (event, source) in batch {
-        let ix = match state.views.iter().position(|view| event.matches(&view.task)) {
+        let ix = match state
+            .views
+            .iter()
+            .position(|view| event.matches(&view.task))
+        {
             Some(ix) => ix,
             None => {
                 state.views.push(View::new(source.clone()));
@@ -1288,7 +1301,9 @@ fn receive_external(
             }
         };
         let running = state.views[ix].running();
-        let Some(outcome) = events::apply_external_event(&mut state.views[ix].task, &event, &source, running) else {
+        let Some(outcome) =
+            events::apply_external_event(&mut state.views[ix].task, &event, &source, running)
+        else {
             continue;
         };
         changed.insert(ix);
@@ -1302,7 +1317,10 @@ fn receive_external(
             );
         }
     }
-    let tasks: Vec<_> = changed.iter().map(|ix| state.views[*ix].task.clone()).collect();
+    let tasks: Vec<_> = changed
+        .iter()
+        .map(|ix| state.views[*ix].task.clone())
+        .collect();
     let written = state.persist.external(tasks.clone(), through);
     for task in &tasks {
         state.persist.index(task);

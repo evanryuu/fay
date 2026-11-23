@@ -139,12 +139,21 @@ impl Fay {
     }
 
     /// 新会话建好后：Slack 来源算处理完，关联来源待办和任务描述里贴的工作项链接
-    pub(crate) fn link_new_conversation(&self, task_id: String, prompt: String, intent: LinkIntent) {
+    pub(crate) fn link_new_conversation(
+        &self,
+        task_id: String,
+        prompt: String,
+        intent: LinkIntent,
+    ) {
         let fay = self.handle_clone();
         thread::spawn(move || {
             let (store, trackers, known) = {
                 let state = fay.lock();
-                (state.store.clone(), state.todo.trackers.clone(), state.todo.items.clone())
+                (
+                    state.store.clone(),
+                    state.todo.trackers.clone(),
+                    state.todo.items.clone(),
+                )
             };
             todos::link_new_conversation(&store, &trackers, &known, &task_id, &prompt, intent);
             let index = todos::link_index(&store);
@@ -207,7 +216,8 @@ impl Fay {
         {
             let mut state = self.lock();
             if state.todo.fetched_ms.is_none() {
-                let (items, fetched) = todos::cached_todos(&state.store, &state.todo.trackers.kinds());
+                let (items, fetched) =
+                    todos::cached_todos(&state.store, &state.todo.trackers.kinds());
                 if fetched.is_some() {
                     state.todo.items = items;
                     state.todo.fetched_ms = fetched;
@@ -231,8 +241,8 @@ impl Fay {
     pub fn set_tracker_site(&self, typed: String) -> napi::Result<Option<String>> {
         let origin = todos::parse_site(&typed).map_err(|notice| error(notice_json(notice)))?;
         let mut state = self.lock();
-        let (trackers, notice) =
-            todos::save_site(&state.store, origin.as_deref()).map_err(|notice| error(notice_json(notice)))?;
+        let (trackers, notice) = todos::save_site(&state.store, origin.as_deref())
+            .map_err(|notice| error(notice_json(notice)))?;
         // 换了地址，旧地址下的待办不再可信
         state.todo.items.clear();
         state.todo.fetched_ms = None;
@@ -250,7 +260,8 @@ impl Fay {
     #[napi]
     pub fn set_slack_watch(&self, enable: bool) -> napi::Result<()> {
         let mut state = self.lock();
-        todos::set_slack_watch(&state.store, enable).map_err(|notice| error(notice_json(notice)))?;
+        todos::set_slack_watch(&state.store, enable)
+            .map_err(|notice| error(notice_json(notice)))?;
         let store = state.store.clone();
         state.todo.reload_slack(&store);
         self.todos_changed(&state);
@@ -260,10 +271,17 @@ impl Fay {
     #[napi]
     pub fn finish_slack_todo(&self, key: String) -> napi::Result<()> {
         let mut state = self.lock();
-        let Some(todo) = state.todo.slack.iter().find(|todo| todo.key == key).cloned() else {
+        let Some(todo) = state
+            .todo
+            .slack
+            .iter()
+            .find(|todo| todo.key == key)
+            .cloned()
+        else {
             return Ok(());
         };
-        todos::finish_slack_todo(&state.store, &todo).map_err(|notice| error(notice_json(notice)))?;
+        todos::finish_slack_todo(&state.store, &todo)
+            .map_err(|notice| error(notice_json(notice)))?;
         let store = state.store.clone();
         state.todo.reload_slack(&store);
         self.todos_changed(&state);
@@ -280,15 +298,29 @@ impl Fay {
         state.todo.starting = Some(key.clone());
         state.todo.start_error = None;
         self.todos_changed(&state);
-        let slack = key.strip_prefix("slack:").and_then(|slack_key| state.todo.slack.iter().find(|todo| todo.key == slack_key).cloned());
-        let item = state.todo.items.iter().find(|item| item.reference.key() == key).cloned();
+        let slack = key.strip_prefix("slack:").and_then(|slack_key| {
+            state
+                .todo
+                .slack
+                .iter()
+                .find(|todo| todo.key == slack_key)
+                .cloned()
+        });
+        let item = state
+            .todo
+            .items
+            .iter()
+            .find(|item| item.reference.key() == key)
+            .cloned();
         let trackers = state.todo.trackers.clone();
         drop(state);
         let fay = self.handle_clone();
         Ok(Blocking::spawn(move || {
             let result = match (&slack, &item) {
                 (Some(todo), _) => Ok(todos::start_from_slack(todo)),
-                (None, Some(item)) => todos::start_from_todo(&trackers, item).map(|brief| (brief, item.title.clone())),
+                (None, Some(item)) => {
+                    todos::start_from_todo(&trackers, item).map(|brief| (brief, item.title.clone()))
+                }
                 (None, None) => Err("这条待办已经不在列表里了。".to_owned()),
             };
             let mut state = fay.lock();
@@ -312,9 +344,19 @@ impl Fay {
     pub fn hold_todo(&self, key: String) {
         let mut state = self.lock();
         if let Some(slack_key) = key.strip_prefix("slack:") {
-            state.todo.pending_slack = state.todo.slack.iter().find(|todo| todo.key == slack_key).cloned();
+            state.todo.pending_slack = state
+                .todo
+                .slack
+                .iter()
+                .find(|todo| todo.key == slack_key)
+                .cloned();
         } else {
-            state.todo.pending = state.todo.items.iter().find(|item| item.reference.key() == key).cloned();
+            state.todo.pending = state
+                .todo
+                .items
+                .iter()
+                .find(|item| item.reference.key() == key)
+                .cloned();
         }
         self.todos_changed(&state);
     }
@@ -352,7 +394,8 @@ impl Fay {
         drop(state);
         let fay = self.handle_clone();
         Ok(Blocking::spawn(move || {
-            let notice = todos::create_work_item(&store, &trackers, &id, &title, &description, &template);
+            let notice =
+                todos::create_work_item(&store, &trackers, &id, &title, &description, &template);
             let index = todos::link_index(&store);
             let mut state = fay.lock();
             state.todo.creating_item = None;

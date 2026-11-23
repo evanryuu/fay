@@ -1,0 +1,20 @@
+# 试用版：换一个名字（package.json 的 productName）和 bundle id，不覆盖已经装好的 fay；切换时再改回 com.local.fay
+appId: com.local.fay.preview
+directories:
+  output: dist
+files:
+  - out/**
+  - package.json
+extraResources:
+  - from: native
+    to: native
+mac:
+  target: dir
+  icon: ../packaging/macos/fay.icns
+  category: public.app-category.developer-tools
+  minimumSystemVersion: '13.0'
+  # 签名在 scripts/package.mjs 里用和 GPUI 版一样的 ad-hoc 签名做
+  identity: null
+  extendInfo:
+    NSMicrophoneUsageDescription: 按住说话时录音，转成文字填进 Fay 的输入框。录音只在这台电脑上识别。
+    NSSpeechRecognitionUsageDescription: 把你说的话在这台电脑上识别成文字，填进 Fay 的输入框。

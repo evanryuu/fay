@@ -40,6 +40,21 @@ The integration tests use a local interactive terminal fixture, not a real model
 
 GitHub Actions runs formatting, these tests, Clippy and a desktop build on macOS. Local app packaging uses `sh scripts/package-macos.sh`; the output is an optimized release build with an ad-hoc signature in `outputs/`, not a notarized distribution. Generated applications, archives, toolchains and task data are excluded from Git.
 
+## Electron preview
+
+The desktop interface is moving from GPUI to Electron (plan: `docs/electron-migration.md`). The Rust core and background service stay; `crates/fay-node` is a native Node module that exposes the conversation controller to `desktop/`, a React, Tailwind and xterm.js app. Both windows call the same rules in `src/core/workflow`.
+
+```sh
+cd desktop
+npm ci
+npm run native     # builds fay-node and a fay binary without GPUI into desktop/native
+npm run dev        # data goes to ~/Library/Application Support/fay-electron-dev unless FAY_DATA is set
+npm test           # fay-node integration test on a temporary data directory
+npm run package    # desktop/dist/mac-arm64/Fay Preview.app, ad-hoc signed
+```
+
+The preview is named Fay Preview (`com.local.fay.preview`) so it does not replace an installed fay. A packaged preview uses the default data directory, the same one as fay; open only one of the two windows at a time, because one window owns the background service. Voice input needs the packaged app, because macOS only grants microphone and speech recognition to an app whose Info.plist describes them.
+
 ## New conversations
 
 Press Command-N or click “新会话” at the top of the sidebar. The task box opens with the project of the selected conversation; the folder button below the text changes it and the Agent button picks Claude Code, Codex or pi. Write the task and click “开始任务”. Right-click a project in the sidebar and choose “新会话（独立 worktree）…” to open the task box for that project. Changing the project preserves the current task draft.
