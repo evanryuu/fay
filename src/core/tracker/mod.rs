@@ -13,19 +13,23 @@ use serde_json::Value;
 #[serde(rename_all = "lowercase")]
 pub enum TrackerKind {
     Meegle,
+    /// 只存在本机的主题：需求面板里用户自己建的需求，没有对应的项目管理工具
+    Local,
 }
 
 impl TrackerKind {
-    pub const ALL: [Self; 1] = [Self::Meegle];
+    pub const ALL: [Self; 2] = [Self::Meegle, Self::Local];
     pub fn label(self) -> &'static str {
         match self {
             Self::Meegle => "Meegle",
+            Self::Local => "本地主题",
         }
     }
     /// Stable storage key; renaming a variant must not orphan saved links.
     pub fn key(self) -> &'static str {
         match self {
             Self::Meegle => "meegle",
+            Self::Local => "local",
         }
     }
     pub fn from_key(key: &str) -> Option<Self> {

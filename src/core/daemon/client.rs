@@ -224,11 +224,13 @@ impl Client {
         )
     }
 
-    pub fn send(&self, task: &str, text: &str) -> Result<()> {
+    /// `from` 是发消息的会话，用户在终端外手动调用时没有
+    pub fn send(&self, task: &str, text: &str, from: Option<&str>) -> Result<()> {
         self.inner
             .call::<Value>(Request::Send {
                 task: task.to_owned(),
                 text: text.to_owned(),
+                from: from.map(str::to_owned),
             })
             .map(drop)
     }

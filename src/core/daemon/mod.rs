@@ -324,6 +324,9 @@ enum Request {
     Send {
         task: String,
         text: String,
+        /// 发消息的会话；需求面板用它画会话之间的连线，旧调用方不传
+        #[serde(default)]
+        from: Option<String>,
     },
     /// 任意一个会话停下来（等授权、完成、失败、退出）或者超时就返回全部会话的情况
     Wait {

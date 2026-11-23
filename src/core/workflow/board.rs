@@ -1,0 +1,282 @@
+//! 需求面板的规则：会话放进需求、需求的记忆怎么交给 Agent、Agent 怎么补进展
+use crate::{
+    storage::store::{Memory, Note, Requirement, Store},
+    tracker::{ItemRef, TrackerKind, WorkItem, link::Link, link::LinkSource, registry::Trackers},
+};
+use anyhow::{Context, Result, bail};
+
+/// 底稿交给 Agent 时最多这么多字，多出来的截掉；细节让 Agent 按需去查
+const BRIEF_LIMIT: usize = 600;
+/// 每条进展最多这么多字
+pub const NOTE_LIMIT: usize = 120;
+/// 记忆里最近几条进展交给 Agent
+const NOTES_SHOWN: usize = 5;
+
+fn clip(text: &str, limit: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(limit).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// 交给 Agent 的需求记忆全文
+pub fn memory_text(memory: &Memory) -> String {
+    let source = match memory.item.tracker {
+        TrackerKind::Local => "本地主题".to_owned(),
+        kind => format!(
+            "{} {}",
+            kind.label(),
+            memory.url.as_deref().unwrap_or(&memory.item.id)
+        ),
+    };
+    let mut text = format!("fay 需求记忆：「{}」（{source}）\n", memory.title);
+    if !memory.brief.trim().is_empty() {
+        text.push_str(&clip(&memory.brief, BRIEF_LIMIT));
+        text.push('\n');
+    }
+    let notes: Vec<_> = memory.notes.iter().rev().take(NOTES_SHOWN).collect();
+    if !notes.is_empty() {
+        text.push_str("已定事项和进展（新的在前）：\n");
+        for note in notes {
+            text.push_str(&format!("- {}\n", note.text));
+        }
+    }
+    text.push_str("这段记忆同一需求下的会话共用。你定下了新的事项或有了进展时，用 mcp__fay__fay_requirement_note 记一句；");
+    if memory.item.tracker == TrackerKind::Local {
+        text.push_str("这是本地主题，没有项目管理工具里的单，不用写评论。");
+    } else {
+        text.push_str("需求详情用 mcp__fay__fay_work_item 查。");
+    }
+    text
+}
+
+/// 会阻塞。每轮对话前调用：会话属于某个需求，而且这一版记忆它还没拿到过时返回全文，并记下已经给过；其余时候返回 None，不占上下文
+pub fn memory_hint(store: &Store, task_id: &str) -> Option<String> {
+    let Requirement::Linked(link) = store.requirement(task_id).ok()? else {
+        return None;
+    };
+    let memory = store
+        .ensure_memory(&Memory::new(
+            link.item.clone(),
+            &link.title,
+            link.url.clone(),
+        ))
+        .ok()?;
+    let seen = store.seen_memory(task_id).ok()?;
+    if seen == Some((memory.item.key(), memory.revision)) {
+        return None;
+    }
+    store
+        .mark_memory_seen(task_id, &memory.item, memory.revision)
+        .ok()?;
+    Some(memory_text(&memory))
+}
+
+/// Agent 记一条进展；记下它的会话不用再收到这一版记忆
+pub fn add_note(store: &Store, task_id: &str, text: &str) -> Result<Memory> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("进展是空的");
+    }
+    let Requirement::Linked(link) = store.requirement(task_id)? else {
+        bail!("这个会话还不属于任何需求。请用户在 fay 的需求面板里把它放进一个需求。");
+    };
+    store.ensure_memory(&Memory::new(
+        link.item.clone(),
+        &link.title,
+        link.url.clone(),
+    ))?;
+    let memory = store.update_memory(&link.item, |memory| {
+        memory.notes.push(Note {
+            at_ms: crate::session::task::now_ms(),
+            task_id: task_id.to_owned(),
+            text: clip(text, NOTE_LIMIT),
+        })
+    })?;
+    store.mark_memory_seen(task_id, &memory.item, memory.revision)?;
+    Ok(memory)
+}
+
+/// 新建一个本地主题，返回它的记忆
+pub fn create_topic(store: &Store, title: &str, brief: &str) -> Result<Memory> {
+    let title = title.trim();
+    if title.is_empty() {
+        bail!("主题名称不能为空");
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let mut memory = Memory::new(
+        ItemRef::new(TrackerKind::Local, "topic", &id[..12]),
+        title,
+        None,
+    );
+    memory.brief = brief.trim().to_owned();
+    store.ensure_memory(&memory)
+}
+
+/// 用户在面板里改需求的名称或底稿
+pub fn edit_memory(store: &Store, item: &ItemRef, title: &str, brief: &str) -> Result<Memory> {
+    let title = title.trim();
+    if title.is_empty() {
+        bail!("需求名称不能为空");
+    }
+    store.update_memory(item, |memory| {
+        memory.title = title.to_owned();
+        memory.brief = brief.trim().to_owned();
+    })
+}
+
+/// 本地主题收起后不在面板上显示；里面的会话回到自由区
+pub fn archive_topic(store: &Store, item: &ItemRef) -> Result<()> {
+    if item.tracker != TrackerKind::Local {
+        bail!("Meegle 需求跟着会话显示，把会话移走后它会自己消失");
+    }
+    for (task_id, key) in store.assignments()? {
+        if key == item.key() {
+            store.move_conversation(&task_id, None)?;
+        }
+    }
+    store.update_memory(item, |memory| {
+        memory.archived_ms = Some(crate::session::task::now_ms())
+    })?;
+    Ok(())
+}
+
+/// 把会话放进一个需求；None 是放回自由区
+pub fn move_conversation(store: &Store, task_id: &str, target: Option<&ItemRef>) -> Result<()> {
+    let Some(item) = target else {
+        return store.move_conversation(task_id, None);
+    };
+    let memory = store.memory(item)?.context("这个需求已经不存在了")?;
+    let work_item = WorkItem {
+        reference: memory.item.clone(),
+        title: memory.title.clone(),
+        space_name: None,
+        kind: None,
+        stage: None,
+        due: None,
+        url: memory.url.clone(),
+    };
+    store.move_conversation(
+        task_id,
+        Some(&Link::new(task_id, &work_item, LinkSource::Manual)),
+    )
+}
+
+/// 会阻塞。把一张 Meegle 单放上面板：记下标题和链接，底稿用需求描述生成；已经在面板上的原样返回
+pub fn add_tracker_item(store: &Store, trackers: &Trackers, url: &str) -> Result<Memory> {
+    let detected = trackers.detect_refs(url);
+    if let Some((_, error)) = detected.failures.into_iter().next() {
+        return Err(error);
+    }
+    let reference = detected
+        .refs
+        .into_iter()
+        .next()
+        .with_context(|| format!("没有识别出工作项链接：{url}"))?;
+    if let Some(memory) = store.memory(&reference)? {
+        return Ok(memory);
+    }
+    let tracker = trackers
+        .get(reference.tracker)
+        .with_context(|| format!("没有可用的 {}", reference.tracker.label()))?;
+    let detail = tracker.item(&reference)?;
+    let mut memory = Memory::new(reference, &detail.item.title, detail.item.url.clone());
+    memory.brief = clip(&detail.description, BRIEF_LIMIT);
+    store.ensure_memory(&memory)
+}
+
+/// 会阻塞。Meegle 需求还没有底稿时用需求描述补上；读不到就保持空，不影响会话
+pub fn fill_brief(store: &Store, trackers: &Trackers, item: &ItemRef) {
+    let Ok(Some(memory)) = store.memory(item) else {
+        return;
+    };
+    if !memory.brief.is_empty() || item.tracker == TrackerKind::Local {
+        return;
+    }
+    let Some(detail) = trackers
+        .get(item.tracker)
+        .and_then(|tracker| tracker.item(item).ok())
+    else {
+        return;
+    };
+    let brief = clip(&detail.description, BRIEF_LIMIT);
+    if !brief.is_empty() {
+        let _ = store.update_memory(item, |memory| {
+            if memory.brief.is_empty() {
+                memory.brief = brief;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_conversation_gets_the_memory_once_per_revision_and_not_its_own_notes() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let topic = create_topic(&store, "交易下单页性能", "目标：首屏 1 秒内可交互").unwrap();
+        move_conversation(&store, "t1", Some(&topic.item)).unwrap();
+        move_conversation(&store, "t2", Some(&topic.item)).unwrap();
+        let first = memory_hint(&store, "t1").unwrap();
+        assert!(first.contains("交易下单页性能") && first.contains("首屏 1 秒内可交互"));
+        assert!(first.contains("不用写评论"));
+        assert_eq!(
+            memory_hint(&store, "t1"),
+            None,
+            "same revision is not repeated"
+        );
+        add_note(&store, "t1", "已定：只优化列表虚拟滚动").unwrap();
+        assert_eq!(
+            memory_hint(&store, "t1"),
+            None,
+            "the author already knows its own note"
+        );
+        assert!(
+            memory_hint(&store, "t2")
+                .unwrap()
+                .contains("只优化列表虚拟滚动")
+        );
+    }
+
+    #[test]
+    fn free_conversations_get_no_memory_and_cannot_add_notes() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        assert_eq!(memory_hint(&store, "t1"), None);
+        assert!(add_note(&store, "t1", "进展").is_err());
+    }
+
+    #[test]
+    fn archiving_a_topic_returns_its_conversations_to_the_free_area() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let topic = create_topic(&store, "主题", "").unwrap();
+        move_conversation(&store, "t1", Some(&topic.item)).unwrap();
+        archive_topic(&store, &topic.item).unwrap();
+        assert!(store.assignments().unwrap().is_empty());
+        assert!(
+            store
+                .memory(&topic.item)
+                .unwrap()
+                .unwrap()
+                .archived_ms
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn long_briefs_and_notes_are_clipped() {
+        let long = "字".repeat(BRIEF_LIMIT + 50);
+        let mut memory = Memory::new(ItemRef::new(TrackerKind::Local, "topic", "a"), "主题", None);
+        memory.brief = long;
+        let text = memory_text(&memory);
+        assert!(text.contains('…'));
+        assert!(text.chars().count() < BRIEF_LIMIT + 300);
+    }
+}
