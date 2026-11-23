@@ -17,6 +17,12 @@ export interface Actions {
   resume(id: string): void;
   resumeExternal(id: string): void;
   showError(message: string): void;
+  /** `line` 从 1 开始；目标就是当前打开的文件时只移动光标，不重新读盘 */
+  openFile(id: string, relative: string, line?: number): void;
+  saveFile(id: string): void;
+  discardFile(id: string): void;
+  toggleCode(id: string): void;
+  toggleTerminal(id: string): void;
 }
 
 export const ActionsContext = createContext<Actions | null>(null);

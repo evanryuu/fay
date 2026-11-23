@@ -55,6 +55,11 @@ const api: FayApi = {
   setAppearance: (value) => call('setAppearance', value),
   pickDirectory: (title) => call('pickDirectory', title),
   revealPath: (path) => ipcRenderer.send('revealPath', path),
+  openShell: (id) => call('openShell', id),
+  files: (id) => call('files', id),
+  searchFiles: (id, query) => call('searchFiles', id, query),
+  openFile: (id, relative) => call('openFile', id, relative),
+  saveFile: (id, text) => call('saveFile', id, text),
 };
 
 contextBridge.exposeInMainWorld('fay', api);

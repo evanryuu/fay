@@ -31,6 +31,10 @@ export interface Conversation {
   attached: boolean;
   /** 第几轮终端；重新启动 CLI 后变化，界面要换一个新的 xterm */
   run: number | null;
+  /** 工作目录终端开着 */
+  shell: boolean;
+  /** 第几次打开工作目录终端 */
+  shellRun: number;
   archiving: boolean;
 }
 
@@ -62,6 +66,12 @@ export interface SearchHit {
   task: Conversation;
 }
 
+export interface FileSearch {
+  names: string[];
+  lines: { path: string; line: number; text: string }[];
+  truncated: boolean;
+}
+
 export interface Draft {
   repository: string;
   prompt: string;
@@ -88,6 +98,8 @@ export type Command =
   | { kind: 'reopenTab' }
   | { kind: 'nextTab' }
   | { kind: 'previousTab' }
+  | { kind: 'save' }
+  | { kind: 'searchFiles' }
   | { kind: 'appearance'; value: Appearance }
   /** ⌘Q、关窗口和「退出并停止所有任务」：界面先确认，再调 finishQuit */
   | { kind: 'quit'; stopAgents: boolean };
@@ -100,7 +112,8 @@ export interface FayApi {
   onEvent(listener: (event: FayEvent) => void): () => void;
   onOutput(listener: (id: string, data: Uint8Array) => void): () => void;
   onCommand(listener: (command: Command) => void): () => void;
-  attach(id: string): Promise<Uint8Array | null>;
+  /** key 是会话 ID，或会话 ID 加 #shell 表示工作目录终端 */
+  attach(key: string): Promise<Uint8Array | null>;
   /** binary 为 true 时每个字符就是一个字节（xterm 的 onBinary） */
   write(id: string, data: string, binary?: boolean): void;
   resize(id: string, cols: number, rows: number): void;
@@ -136,4 +149,10 @@ export interface FayApi {
   setAppearance(value: Appearance): Promise<void>;
   pickDirectory(title: string): Promise<string | null>;
   revealPath(path: string): void;
+  openShell(id: string): Promise<void>;
+  files(id: string): Promise<string[]>;
+  searchFiles(id: string, query: string): Promise<FileSearch>;
+  /** 返回文件内容；保存时控制器用打开时的内容确认磁盘上的文件没被改过 */
+  openFile(id: string, relative: string): Promise<string>;
+  saveFile(id: string, text: string): Promise<string>;
 }
