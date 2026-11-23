@@ -7,6 +7,7 @@ pub mod notice;
 pub mod persist;
 pub mod quit;
 pub mod switch;
+pub mod todos;
 
 /// 要先让人确认的一步：标题、说明和两个按钮
 pub struct Confirmation {

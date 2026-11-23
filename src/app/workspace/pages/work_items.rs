@@ -1,9 +1,7 @@
-use super::todos::{MEEGLE_SETUP, link_index};
 use crate::workspace::*;
-use fay::tracker::{
-    ItemRef, TrackerKind, WorkItem, WriteMode,
-    link::{Link, LinkSource},
-    meegle::CreateUncertain,
+use fay::{
+    tracker::{ItemRef, TrackerKind},
+    workflow::todos::{self, MEEGLE_SETUP},
 };
 use gpui_kit::component::link::Link as UrlLink;
 
@@ -14,7 +12,7 @@ impl Workspace {
         let generation = self.todo.index_generation;
         let store = self.store.clone();
         cx.spawn(async move |this, cx| {
-            let index = smol::unblock(move || link_index(&store)).await;
+            let index = smol::unblock(move || todos::link_index(&store)).await;
             let _ = this.update(cx, |this, cx| {
                 if this.todo.index_generation == generation {
                     this.todo.index = index;
@@ -143,58 +141,29 @@ impl Workspace {
         if self.todo.creating_item.is_some() {
             return;
         }
-        let Some(tracker) = self.trackers.get(TrackerKind::Meegle).cloned() else {
+        if self.trackers.get(TrackerKind::Meegle).is_none() {
             return;
-        };
+        }
         self.todo.creating_item = Some(task_id.clone());
         cx.notify();
         let store = self.store.clone();
+        let trackers = self.trackers.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = smol::unblock(move || -> anyhow::Result<(WorkItem, Vec<String>)> {
-                let template = tracker.resolve_url(&template_url)?.ok_or_else(|| {
-                    anyhow::anyhow!("这不是当前 Meegle 租户的工作项链接：{template_url}")
-                })?;
-                // Meegle 的演练模式不做服务端校验，必填字段不全只会在真建时报错，报错原样给用户看
-                // 这里没有 agent 分析需求涉及哪些角色，所以不设角色，提醒用户去 Meegle 上补
-                let created = tracker.create_from_template(
-                    &template,
+            let notice = smol::unblock(move || {
+                todos::create_work_item(
+                    &store,
+                    &trackers,
+                    &task_id,
                     &title,
                     &description,
-                    &[],
-                    WriteMode::Execute,
-                )?;
-                let item = created
-                    .item
-                    .ok_or_else(|| anyhow::anyhow!("Meegle 没有返回新建的工作项"))?;
-                // 单已经在 Meegle 上了，后面本地的几步失败都只算提醒，不能让用户以为没建成
-                let mut warnings = created.warnings;
-                if let Err(error) =
-                    store.link_work_item(&Link::new(&task_id, &item, LinkSource::Created))
-                {
-                    warnings.push(format!("没能把单关联到会话：{error:#}"));
-                }
-                let _ = store.set_tracker_template(TrackerKind::Meegle, &template_url);
-                Ok((item, warnings))
+                    &template_url,
+                )
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.todo.creating_item = None;
                 this.reload_link_index(cx);
-                match result {
-                    Ok((item, warnings)) if warnings.is_empty() => {
-                        this.notice("已在 Meegle 建单", &item.title, window, cx)
-                    }
-                    Ok((item, warnings)) => this.notice(
-                        "单已建好，有一步没完成",
-                        &format!("{}\n\n{}", item.title, warnings.join("\n")),
-                        window,
-                        cx,
-                    ),
-                    Err(error) if error.downcast_ref::<CreateUncertain>().is_some() => {
-                        this.notice("建单结果不确定", &format!("{error:#}"), window, cx)
-                    }
-                    Err(error) => this.notice("建单失败", &format!("{error:#}"), window, cx),
-                }
+                this.notice(notice.title, &notice.body, window, cx);
             });
         })
         .detach();
@@ -242,24 +211,9 @@ impl Workspace {
         let trackers = self.trackers.clone();
         let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = smol::unblock(move || -> anyhow::Result<()> {
-                let detected = trackers.detect_refs(&url);
-                if let Some((_, error)) = detected.failures.into_iter().next() {
-                    return Err(error);
-                }
-                let reference = detected
-                    .refs
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("没有识别出工作项链接：{url}"))?;
-                let tracker = trackers
-                    .get(reference.tracker)
-                    .ok_or_else(|| anyhow::anyhow!("没有可用的 {}", reference.tracker.label()))?;
-                let item = tracker.item(&reference)?.item;
-                store.link_work_item(&Link::new(&task_id, &item, LinkSource::Manual))?;
-                Ok(())
-            })
-            .await;
+            let result =
+                smol::unblock(move || todos::link_work_item(&store, &trackers, &task_id, &url))
+                    .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.reload_link_index(cx);
                 if let Err(error) = result {
