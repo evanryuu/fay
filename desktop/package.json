@@ -1,0 +1,36 @@
+{
+  "name": "fay-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fay 的 Electron 桌面界面",
+  "main": "out/main/index.js",
+  "scripts": {
+    "native": "node scripts/native.mjs",
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-webgl": "^0.19.0",
+    "@xterm/xterm": "^6.0.0",
+    "lucide-react": "^1.78.0",
+    "radix-ui": "^1.8.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "45.4.1",
+    "electron-vite": "^6.0.0",
+    "playwright-core": "^1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9",
+    "vite": "^8.3.8"
+  }
+}

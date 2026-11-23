@@ -3,13 +3,15 @@ use fay::{
     agent::{self, Envelope, Event},
     daemon::{Client, Kind, Notice, RemoteTerminal, TerminalInfo},
     session::{
+        history,
         naming::directory_conversation,
         search,
+        tabs::ConversationTabs,
         task::{AgentKind, Closure, Status, Task as Conversation},
     },
     storage::{self, store::Store},
     terminal::TerminalPalette,
-    workflow::{archive, create, events, import, notice, persist::Persister, quit, switch},
+    workflow::{self, archive, create, events, import, notice, persist::Persister, quit, switch},
 };
 use napi::{
     Env, JsFunction, Task as NapiTask,
@@ -82,6 +84,7 @@ struct State {
     palette: TerminalPalette,
     importing: bool,
     creating: usize,
+    tabs: ConversationTabs,
     history: Option<String>,
 }
 
@@ -111,12 +114,14 @@ impl State {
         json!({
             "kind": "snapshot",
             "tasks": tasks,
+            "tabs": self.tabs.ids(),
             "banner": switch::banner(self.census(), self.upgrading, self.stale, self.banner_hidden),
             "switchEffects": switch::effects(self.census()),
             "history": self.history,
             "importing": self.importing,
             "creating": self.creating > 0,
             "daemonError": self.daemon.as_ref().err(),
+            "agents": AgentKind::ALL.map(|kind| json!({"kind": format!("{kind:?}"), "label": kind.label()})),
         })
     }
 }
@@ -147,8 +152,32 @@ fn dto(view: &View) -> Value {
         "parent": task.parent(),
         "preview": task.external_preview(),
         "running": view.running(),
+        "attached": view.terminal.is_some(),
+        "run": view.run,
         "archiving": view.archiving,
     })
+}
+
+fn draft(
+    repository: String,
+    prompt: String,
+    title: String,
+    base: String,
+    agent: &str,
+    executable: String,
+) -> napi::Result<create::Draft> {
+    Ok(create::Draft {
+        repository: repository.trim().into(),
+        prompt,
+        title,
+        base,
+        agent: agent_kind(agent)?,
+        executable: executable.trim().into(),
+    })
+}
+
+fn confirmation_json(ask: workflow::Confirmation) -> String {
+    json!({"title": ask.title, "message": ask.message, "confirm": ask.confirm, "cancel": ask.cancel}).to_string()
 }
 
 fn agent_kind(name: &str) -> napi::Result<AgentKind> {
@@ -384,6 +413,7 @@ impl Fay {
             palette: TerminalPalette::new(0xececed, 0x161618, [0x808080; 16]),
             importing: false,
             creating: 0,
+            tabs: ConversationTabs::default(),
             history: None,
         };
         reattach(&mut state, terminals);
@@ -495,20 +525,35 @@ impl Fay {
         agent: String,
         executable: String,
     ) -> napi::Result<AsyncTask<CreateJob>> {
-        let draft = create::Draft {
-            repository: repository.trim().into(),
-            prompt,
-            title,
-            base,
-            agent: agent_kind(&agent)?,
-            executable: executable.trim().into(),
-        };
+        let draft = draft(repository, prompt, title, base, &agent, executable)?;
         draft.validate().map_err(|invalid| error(invalid.message()))?;
         self.begin_create()?;
         Ok(AsyncTask::new(CreateJob {
             fay: self.handle_clone(),
             plan: Some(CreatePlan::Worktree(draft)),
             created: None,
+        }))
+    }
+
+    /// 表单不完整时返回 {field, message}；field 为 executable 时界面要展开高级设置
+    #[napi]
+    pub fn check_draft(
+        &self,
+        repository: String,
+        prompt: String,
+        title: String,
+        base: String,
+        agent: String,
+        executable: String,
+    ) -> napi::Result<Option<String>> {
+        let draft = draft(repository, prompt, title, base, &agent, executable)?;
+        Ok(draft.validate().err().map(|invalid| {
+            let field = match invalid {
+                create::Invalid::MissingRepository => "repository",
+                create::Invalid::MissingPrompt => "prompt",
+                create::Invalid::MissingExecutable(_) => "executable",
+            };
+            json!({"field": field, "message": invalid.message()}).to_string()
         }))
     }
 
@@ -612,9 +657,7 @@ impl Fay {
     pub fn archive_confirmation(&self, id: String, closure_name: String) -> Option<String> {
         let state = self.lock();
         let ix = state.index(&id)?;
-        archive::confirmation(&state.views[ix].task, closure(&closure_name)).map(|ask| {
-            json!({"title": ask.title, "message": ask.message, "confirm": ask.confirm, "cancel": ask.cancel}).to_string()
-        })
+        archive::confirmation(&state.views[ix].task, closure(&closure_name)).map(confirmation_json)
     }
 
     #[napi]
@@ -773,12 +816,85 @@ impl Fay {
         })
     }
 
+    /// 打开或切到一个会话的标签
+    #[napi]
+    pub fn open_tab(&self, id: String) {
+        let mut state = self.lock();
+        let Some(ix) = state.index(&id) else {
+            return;
+        };
+        let State { tabs, views, .. } = &mut *state;
+        tabs.open(&views[ix].task, views.iter().map(|view| &view.task));
+        self.changed(&state);
+    }
+
+    /// 关掉标签，后台任务继续运行；返回接着要显示的会话
+    #[napi]
+    pub fn close_tab(&self, id: String) -> Option<String> {
+        let mut state = self.lock();
+        let next = state.tabs.close(&id);
+        self.changed(&state);
+        next
+    }
+
+    #[napi]
+    pub fn adjacent_tab(&self, backwards: bool) -> Option<String> {
+        self.lock().tabs.adjacent(backwards)
+    }
+
+    /// ⌘⇧T：最近关掉、还存在且没有重新打开的会话
+    #[napi]
+    pub fn reopen_closed_tab(&self) -> Option<String> {
+        let mut state = self.lock();
+        let State { tabs, views, .. } = &mut *state;
+        tabs.take_recently_closed(views.iter().map(|view| &view.task))
+    }
+
+    /// 选中的目录在某个 Git 仓库里时换成仓库根目录
+    #[napi]
+    pub fn repository_for(&self, directory: String) -> String {
+        let path = PathBuf::from(&directory);
+        history::repository_for(&path)
+            .map(|repository| repository.to_string_lossy().into_owned())
+            .unwrap_or(directory)
+    }
+
+    /// 退出前的确认文案；`stop_agents` 时是「停止所有任务并退出」
+    #[napi]
+    pub fn quit_confirmation(&self, stop_agents: bool) -> String {
+        confirmation_json(if stop_agents {
+            quit::confirm_stop()
+        } else {
+            quit::confirm_quit()
+        })
+    }
+
+    /// 外观设置存在数据目录的 appearance 文件里，和 src/app/appearance.rs 读写同一个文件
+    #[napi]
+    pub fn appearance(&self) -> String {
+        let root = self.lock().store.root().join("appearance");
+        match std::fs::read_to_string(root).unwrap_or_default().trim() {
+            key @ ("system" | "dark") => key.to_owned(),
+            _ => "light".to_owned(),
+        }
+    }
+
+    #[napi]
+    pub fn set_appearance(&self, key: String) -> napi::Result<()> {
+        let root = self.lock().store.root().join("appearance");
+        std::fs::write(root, key)
+            .map_err(|failure| error(format!("外观设置没有保存，重启后会恢复原来的外观：{failure}")))
+    }
+
     /// 关窗口：写完状态、交还事件给后台服务；`stop_agents` 时先停掉所有 Agent
     #[napi]
-    pub fn quit(&self, stop_agents: bool) {
+    pub fn quit(&mut self, env: Env, stop_agents: bool) -> napi::Result<()> {
+        // 不再收事件，也不再拖住 Node 的事件循环；Node 脚本和测试靠这一步正常退出
+        self.emit.unref(&env)?;
+        self.emit_output.unref(&env)?;
         let mut state = self.lock();
         if state.released {
-            return;
+            return Ok(());
         }
         let mut terminals = vec![];
         if stop_agents {
@@ -791,6 +907,7 @@ impl Fay {
             terminal.shutdown();
         }
         release(&mut state);
+        Ok(())
     }
 }
 
@@ -994,6 +1111,8 @@ impl NapiTask for ImportJob {
                         import::merge(&mut view.task, task, running);
                     }
                 }
+                let State { tabs, views, .. } = &mut *state;
+                tabs.sync(views.iter().map(|view| &view.task));
                 scan.status()
             }
             Err(failure) => format!("导入失败：{failure:#}"),

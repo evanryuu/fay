@@ -1,0 +1,139 @@
+@import 'tailwindcss';
+@import '@xterm/xterm/css/xterm.css';
+
+/* 颜色取自 src/app/theme.json，两个版本并行期间保持一致 */
+:root {
+  --background: #ffffff;
+  --foreground: #1d1d1f;
+  --border: #ececec;
+  --input-border: #e3e3e3;
+  --ring: #a3a3a3;
+  --muted: #f4f4f5;
+  --muted-foreground: #86868b;
+  --accent: #ededef;
+  --secondary: #f2f2f3;
+  --secondary-hover: #ebebec;
+  --secondary-active: #e3e3e5;
+  --primary: #1d1d1f;
+  --primary-hover: #333336;
+  --primary-foreground: #ffffff;
+  --popover: #ffffff;
+  --sidebar: #f7f7f8;
+  --sidebar-border: #ececec;
+  --sidebar-accent: #e9e9eb;
+  --list-hover: #f2f2f3;
+  --list-active: #e9e9eb;
+  --info: #2f7cf6;
+  --success: #1f9d55;
+  --warning: #e8930c;
+  --danger: #e5484d;
+  --selection: #b9d6fb;
+  --overlay: #00000014;
+  --ansi-red: #e5484d;
+  --ansi-green: #1f9d55;
+  --ansi-yellow: #b37400;
+  --ansi-blue: #2f7cf6;
+  --ansi-magenta: #a13bc7;
+  --ansi-cyan: #0f8c9c;
+  color-scheme: light;
+}
+
+:root.dark {
+  --background: #161618;
+  --foreground: #ececed;
+  --border: #29292c;
+  --input-border: #323236;
+  --ring: #6b6b70;
+  --muted: #212124;
+  --muted-foreground: #8e8e93;
+  --accent: #303034;
+  --secondary: #242427;
+  --secondary-hover: #2b2b2f;
+  --secondary-active: #323236;
+  --primary: #ececed;
+  --primary-hover: #d8d8da;
+  --primary-foreground: #161618;
+  --popover: #1e1e21;
+  --sidebar: #1b1b1d;
+  --sidebar-border: #29292c;
+  --sidebar-accent: #2a2a2e;
+  --list-hover: #242427;
+  --list-active: #2a2a2e;
+  --info: #4b8ff8;
+  --success: #3fb26f;
+  --warning: #f0a531;
+  --danger: #f2555a;
+  --selection: #2c4f80;
+  --overlay: #00000066;
+  --ansi-red: #f2555a;
+  --ansi-green: #3fb26f;
+  --ansi-yellow: #f0a531;
+  --ansi-blue: #4b8ff8;
+  --ansi-magenta: #c77dde;
+  --ansi-cyan: #3fbfcf;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-border: var(--border);
+  --color-input: var(--input-border);
+  --color-ring: var(--ring);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-secondary: var(--secondary);
+  --color-secondary-hover: var(--secondary-hover);
+  --color-secondary-active: var(--secondary-active);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-popover: var(--popover);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-list-hover: var(--list-hover);
+  --color-list-active: var(--list-active);
+  --color-info: var(--info);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-overlay: var(--overlay);
+  --font-sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', sans-serif;
+  --font-mono: 'SF Mono', Menlo, Monaco, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  background: var(--sidebar);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+}
+
+.drag {
+  -webkit-app-region: drag;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+::selection {
+  background: var(--selection);
+}
+
+.xterm .xterm-viewport {
+  background-color: transparent !important;
+}

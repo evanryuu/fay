@@ -1,0 +1,146 @@
+import { useEffect, useRef } from 'react';
+import { DropdownMenu } from 'radix-ui';
+import { Bot, ChevronDown, FolderClosed, LoaderCircle, Settings2 } from 'lucide-react';
+import type { AgentKind, Draft, Snapshot } from '@shared/types';
+import { Button, Tip, menuContent, menuItem } from './ui';
+
+interface Props {
+  snapshot: Snapshot;
+  draft: Draft;
+  setDraft(update: Partial<Draft>): void;
+  optionsOpen: boolean;
+  setOptionsOpen(open: boolean): void;
+  canCancel: boolean;
+  onCancel(): void;
+  onSubmit(): void;
+  onPickRepository(): void;
+  onChooseAgent(agent: AgentKind): void;
+  /** 每次打开表单时变化，用来把焦点放回任务输入框 */
+  focusKey: number;
+}
+
+const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
+
+function Field({ label, value, onChange, disabled }: { label: string; value: string; onChange(value: string): void; disabled: boolean }) {
+  return (
+    <label className="flex items-center gap-3">
+      <span className="w-28 shrink-0 text-[13px]">{label}</span>
+      <input
+        aria-label={label}
+        value={value}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.value)}
+        className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[13px] outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
+      />
+    </label>
+  );
+}
+
+export function NewConversation(props: Props) {
+  const { draft, snapshot } = props;
+  const creating = snapshot.creating;
+  const prompt = useRef<HTMLTextAreaElement>(null);
+  const repository = draft.repository.trim();
+  const project = baseName(repository);
+  const agentLabel = snapshot.agents.find((agent) => agent.kind === draft.agent)?.label ?? draft.agent;
+
+  useEffect(() => {
+    prompt.current?.focus();
+  }, [props.focusKey]);
+
+  return (
+    <div
+      className="flex h-full min-h-0 flex-col items-center overflow-y-auto px-8 py-12"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && props.canCancel && !creating) {
+          event.stopPropagation();
+          props.onCancel();
+        }
+      }}
+    >
+      <div className="my-auto flex w-full max-w-[704px] shrink-0 flex-col gap-4">
+        <h1 className="pb-2 text-center text-2xl font-semibold">
+          {repository ? `在 ${project} 里做什么？` : '要让 Agent 做什么？'}
+        </h1>
+        <div className="w-full rounded-[18px] border border-input bg-background shadow-sm">
+          <div className="px-4 pt-3">
+            <textarea
+              ref={prompt}
+              aria-label="任务"
+              value={draft.prompt}
+              disabled={creating}
+              placeholder="描述你希望 Agent 完成的任务和验收要求…"
+              onChange={(event) => props.setDraft({ prompt: event.target.value })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && event.metaKey) props.onSubmit();
+              }}
+              className="h-32 w-full resize-none bg-transparent text-[13px] leading-relaxed outline-none placeholder:text-muted-foreground select-text"
+            />
+          </div>
+          <div className="flex items-center gap-1 p-2">
+            <Tip text={repository ? `${repository}\n点击更换项目` : '选择本地 Git 仓库'}>
+              <Button size="sm" disabled={creating} onClick={props.onPickRepository}>
+                <FolderClosed className="size-4" />
+                {repository ? project : '选择项目…'}
+              </Button>
+            </Tip>
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <Button size="sm" disabled={creating} aria-label={`Agent：${agentLabel}`}>
+                  <Bot className="size-4" />
+                  {agentLabel}
+                  <ChevronDown className="size-3.5 text-muted-foreground" />
+                </Button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content align="start" sideOffset={4} className={menuContent}>
+                  <DropdownMenu.RadioGroup value={draft.agent} onValueChange={(value) => props.onChooseAgent(value as AgentKind)}>
+                    {snapshot.agents.map((agent) => (
+                      <DropdownMenu.RadioItem key={agent.kind} value={agent.kind} className={menuItem}>
+                        <span className="w-3 text-center">{agent.kind === draft.agent ? '✓' : ''}</span>
+                        {agent.label}
+                      </DropdownMenu.RadioItem>
+                    ))}
+                  </DropdownMenu.RadioGroup>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+            <Tip text="名称、起始分支和 CLI 路径">
+              <Button
+                size="sm"
+                disabled={creating}
+                selected={props.optionsOpen}
+                aria-pressed={props.optionsOpen}
+                aria-label={props.optionsOpen ? '收起高级设置' : '展开高级设置'}
+                className="aspect-square px-0"
+                onClick={() => props.setOptionsOpen(!props.optionsOpen)}
+              >
+                <Settings2 className="size-4" />
+              </Button>
+            </Tip>
+            <div className="flex-1" />
+            {props.canCancel && (
+              <Tip text="回到刚才的会话 · Esc">
+                <Button size="sm" disabled={creating} onClick={props.onCancel}>
+                  取消
+                </Button>
+              </Tip>
+            )}
+            <Button size="sm" variant="primary" disabled={creating} onClick={props.onSubmit}>
+              {creating && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
+              {creating ? '正在创建 worktree…' : '开始任务'}
+            </Button>
+          </div>
+        </div>
+        {props.optionsOpen && (
+          <div className="flex w-full flex-col gap-3 rounded-xl bg-muted p-4">
+            <Field label="自定义名称" value={draft.title} disabled={creating} onChange={(title) => props.setDraft({ title })} />
+            <Field label="起始分支" value={draft.base} disabled={creating} onChange={(base) => props.setDraft({ base })} />
+            <Field label="CLI 路径" value={draft.executable} disabled={creating} onChange={(executable) => props.setDraft({ executable })} />
+            <div className="text-xs text-muted-foreground">名称默认取任务第一行。新 worktree 不包含原目录未提交的修改。</div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
