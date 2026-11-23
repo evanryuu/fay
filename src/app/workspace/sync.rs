@@ -111,33 +111,21 @@ impl Workspace {
                 self.add_view(source.clone(), window, cx);
                 self.tasks.len() - 1
             };
-            if self.tasks[ix].task.is_archived()
-                || self.tasks[ix]
-                    .agent_terminal
-                    .as_ref()
-                    .is_some_and(|view| !view.read(cx).terminal().closed())
-            {
+            let running_in_fay = self.tasks[ix]
+                .agent_terminal
+                .as_ref()
+                .is_some_and(|view| !view.read(cx).terminal().closed());
+            let Some(outcome) = events::apply_external_event(
+                &mut self.tasks[ix].task,
+                &event,
+                &source,
+                running_in_fay,
+            ) else {
                 continue;
-            }
-            if event.sequence <= self.tasks[ix].task.external_sequence() {
-                // Retry the current snapshot if the previous transaction failed; memory
-                // advancing does not prove its state and queue cursor reached SQLite.
+            };
+            if outcome.retry_only {
                 changed.insert(ix);
                 continue;
-            }
-            // Process teardown can carry its startup directory, not the latest working cwd.
-            if event.status != Status::Interrupted {
-                self.tasks[ix].task.refresh_history_metadata(&source);
-                self.tasks[ix].task.set_worktree(event.cwd.clone());
-            }
-            let phase_changed = self.tasks[ix].task.sync_external(
-                event.status,
-                &event.preview,
-                event.sequence,
-                event.at_ms,
-            );
-            if phase_changed || event.status == Status::Running {
-                self.tasks[ix].task.record_activity(event.at_ms);
             }
             if self.selected.as_deref() == Some(self.tasks[ix].task.id()) && !self.covering_page() {
                 let task = &self.tasks[ix].task;
@@ -151,10 +139,8 @@ impl Workspace {
             }
             self.tasks[ix].archive_preview = None;
             changed.insert(ix);
-            if phase_changed && event.status == Status::Completed {
-                self.send_completion_notice(Ticket::completed(&self.tasks[ix].task), cx);
-            } else if phase_changed && event.status == Status::Waiting {
-                self.send_completion_notice(Ticket::waiting(&self.tasks[ix].task), cx);
+            if let Some(ticket) = outcome.notice {
+                self.send_completion_notice(ticket, cx);
             }
             if self.selected.as_deref() == Some(self.tasks[ix].task.id()) && !self.covering_page() {
                 self.load_archive(ix, window, cx);
@@ -164,12 +150,9 @@ impl Workspace {
             .iter()
             .map(|ix| self.tasks[*ix].task.clone())
             .collect::<Vec<_>>();
-        let (done, wait) = mpsc::channel();
-        let _ = self
-            .persist
-            .send(Persist::External(tasks.clone(), through, done));
-        for task in tasks {
-            let _ = self.persist.send(Persist::Index(task));
+        let wait = self.persist.external(tasks.clone(), through);
+        for task in &tasks {
+            self.persist.index(task);
         }
         if self.searching {
             self.query_search(window, cx);
@@ -266,7 +249,7 @@ impl Workspace {
                     if !current {
                         return;
                     }
-                    notifications::submit(&ticket.notice()).await
+                    notifications::submit(&notifications::system_notice(&ticket)).await
                 }
                 Err(error) => Err(error),
             };
@@ -280,7 +263,7 @@ impl Workspace {
                     // A read/archive racing with submission must not leave a stale notification.
                     // Never dismiss a newer turn's notification sharing the same conversation tag.
                     if task.is_some_and(|task| ticket.same_turn(task)) {
-                        cx.dismiss_system_notification(&ticket.notice().tag);
+                        cx.dismiss_system_notification(&ticket.tag());
                     }
                     return;
                 }
@@ -326,25 +309,16 @@ impl Workspace {
         let Some(ix) = self.event_target(&envelope) else {
             return;
         };
-        let refresh = matches!(
-            envelope.event,
-            Event::Completed | Event::Failed(_) | Event::Exited(_)
-        );
-        let refresh_preview = refresh || matches!(envelope.event, Event::Waiting);
-        let applied = agent::apply(&mut self.tasks[ix].task, envelope.event);
-        if let Some(error) = applied.error {
+        let outcome = events::apply_agent_event(&mut self.tasks[ix].task, envelope.event);
+        if let Some(error) = outcome.error {
             self.error = Some(error);
         }
-        if applied.completed {
-            self.send_completion_notice(Ticket::completed(&self.tasks[ix].task), cx);
-        } else if applied.waiting_started {
-            self.send_completion_notice(Ticket::waiting(&self.tasks[ix].task), cx);
+        if let Some(ticket) = outcome.notice {
+            self.send_completion_notice(ticket, cx);
         }
         self.save_task(ix);
-        if refresh {
-            let _ = self
-                .persist
-                .send(Persist::Index(self.tasks[ix].task.clone()));
+        if outcome.reindex {
+            self.persist.index(&self.tasks[ix].task);
             if self.searching {
                 self.refresh_search_index(window, cx);
             }
@@ -352,7 +326,7 @@ impl Workspace {
                 self.refresh_files(envelope.task_id, window, cx);
             }
         }
-        if refresh_preview && self.inbox {
+        if outcome.refresh_preview && self.inbox {
             self.refresh_inbox_previews(window, cx);
         }
         cx.notify();
@@ -362,9 +336,7 @@ impl Workspace {
     pub(crate) fn event_target(&self, envelope: &Envelope) -> Option<usize> {
         self.tasks.iter().position(|v| {
             v.task.id() == envelope.task_id
-                && v.task.accepts_events(envelope.run)
-                && v.terminal_run == Some(envelope.run)
-                && !v.archiving
+                && events::accepts(&v.task, envelope.run, v.terminal_run, v.archiving)
         })
     }
 

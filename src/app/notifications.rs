@@ -1,55 +1,14 @@
 //! Await macOS authorization and report submission errors; GPUI retains the click delegate.
-use fay::session::task::{Status, Task};
 use gpui_kit::SystemNotification;
 
-#[derive(Clone)]
-pub(crate) struct Ticket {
-    pub id: String,
-    run: u64,
-    epoch: u64,
-    status: Status,
-    title: String,
-    body: String,
-}
+pub(crate) use fay::workflow::notice::Ticket;
 
-impl Ticket {
-    pub fn completed(task: &Task) -> Self {
-        Self {
-            id: task.id().to_owned(),
-            run: task.run(),
-            epoch: task.completion_epoch(),
-            status: Status::Completed,
-            title: format!("{} · 本轮已完成", task.title()),
-            body: format!("{} 已完成本轮任务，点击返回会话。", task.agent().label()),
-        }
-    }
-
-    pub fn waiting(task: &Task) -> Self {
-        Self {
-            id: task.id().to_owned(),
-            run: task.run(),
-            epoch: task.completion_epoch(),
-            status: Status::Waiting,
-            title: format!("{} · 等待授权", task.title()),
-            body: format!("{} 正在等待你的授权，点击返回会话。", task.agent().label()),
-        }
-    }
-
-    pub fn current(&self, task: &Task) -> bool {
-        self.same_turn(task) && task.status() == self.status && task.is_unread()
-    }
-
-    pub fn same_turn(&self, task: &Task) -> bool {
-        task.id() == self.id && task.run() == self.run && task.completion_epoch() == self.epoch
-    }
-
-    pub fn notice(&self) -> SystemNotification {
-        SystemNotification {
-            tag: format!("fay-task-{}", self.id).into(),
-            title: self.title.clone().into(),
-            body: self.body.clone().into(),
-            actions: vec![],
-        }
+pub(crate) fn system_notice(ticket: &Ticket) -> SystemNotification {
+    SystemNotification {
+        tag: ticket.tag().into(),
+        title: ticket.title().to_owned().into(),
+        body: ticket.body().to_owned().into(),
+        actions: vec![],
     }
 }
 
@@ -174,114 +133,4 @@ pub(crate) async fn authorize() -> anyhow::Result<()> {
 #[cfg(not(target_os = "macos"))]
 pub(crate) async fn submit(_: &SystemNotification) -> anyhow::Result<()> {
     anyhow::bail!("当前版本仅支持 macOS 系统通知")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn completed() -> Task {
-        let mut task = Task::new(
-            "通知目标".into(),
-            "任务".into(),
-            "/worktree".into(),
-            fay::session::task::AgentKind::Claude,
-            "claude".into(),
-        );
-        task.start();
-        task.complete();
-        task
-    }
-    #[test]
-    fn authorization_wait_must_not_deliver_after_reading_or_archiving() {
-        let mut task = completed();
-        let ticket = Ticket::completed(&task);
-        assert!(ticket.current(&task));
-        task.acknowledge();
-        assert!(!ticket.current(&task));
-        task.archive(fay::session::task::Closure::Archived);
-        assert!(!ticket.current(&task));
-    }
-    #[test]
-    fn authorization_wait_must_not_deliver_a_previous_run() {
-        let mut task = completed();
-        let ticket = Ticket::completed(&task);
-        task.start();
-        task.complete();
-        assert!(!ticket.current(&task));
-    }
-    #[test]
-    fn history_metadata_does_not_cancel_an_unread_completion_waiting_for_authorization() {
-        let mut task = completed();
-        let ticket = Ticket::completed(&task);
-        task.record_activity(task.last_activity_ms() + 1000);
-        assert!(ticket.current(&task));
-        task.transition(Status::Running);
-        task.complete();
-        assert!(!ticket.current(&task));
-    }
-    #[test]
-    fn notice_retains_the_exact_conversation_identity_for_tab_navigation() {
-        let task = completed();
-        let ticket = Ticket::completed(&task);
-        assert_eq!(
-            ticket.notice().tag.as_ref(),
-            format!("fay-task-{}", task.id())
-        );
-        assert_eq!(ticket.id, task.id());
-    }
-
-    #[test]
-    fn a_completed_turn_does_not_claim_the_whole_task_is_finished() {
-        let task = completed();
-        assert_eq!(
-            Ticket::completed(&task).notice().title.as_ref(),
-            "通知目标 · 本轮已完成"
-        );
-    }
-
-    #[test]
-    fn waiting_notice_is_cancelled_by_reading_resuming_or_archiving() {
-        let mut task = completed();
-        task.transition(Status::Running);
-        task.transition(Status::Waiting);
-        let ticket = Ticket::waiting(&task);
-        assert!(ticket.current(&task));
-        assert_eq!(ticket.notice().title.as_ref(), "通知目标 · 等待授权");
-        assert!(ticket.notice().body.contains("点击返回会话"));
-        assert_eq!(ticket.notice().tag, Ticket::completed(&task).notice().tag);
-        task.record_activity(task.last_activity_ms() + 1000);
-        assert!(
-            ticket.current(&task),
-            "metadata updates must not discard a pending permission notice"
-        );
-        task.acknowledge();
-        assert!(!ticket.current(&task));
-        task.transition(Status::Running);
-        assert!(!ticket.current(&task));
-        task.transition(Status::Waiting);
-        let newest = Ticket::waiting(&task);
-        assert!(newest.current(&task));
-        task.archive(fay::session::task::Closure::Archived);
-        assert!(!newest.current(&task));
-    }
-
-    #[test]
-    fn a_later_permission_request_cannot_reuse_a_previous_notice() {
-        let mut task = completed();
-        task.transition(Status::Running);
-        task.transition(Status::Waiting);
-        let first = Ticket::waiting(&task);
-        task.transition(Status::Waiting);
-        assert!(
-            first.same_turn(&task),
-            "duplicate waiting signals must share one notification"
-        );
-        task.transition(Status::Running);
-        task.transition(Status::Waiting);
-        assert!(!first.same_turn(&task));
-        assert!(!first.current(&task));
-        assert!(Ticket::waiting(&task).current(&task));
-        task.complete();
-        assert!(!Ticket::waiting(&task).current(&task));
-    }
 }
