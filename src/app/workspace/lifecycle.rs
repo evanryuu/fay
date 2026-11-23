@@ -772,21 +772,7 @@ impl Workspace {
         let store = self.store.clone();
         let task = self.tasks[ix].task.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = smol::unblock(move || {
-                if task.is_external() {
-                    let _ = search::index_task(&store, &task);
-                }
-                store.conversation_text(task.id()).map(|text| {
-                    text.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                        format!(
-                            "{}\n\n{}",
-                            task.prompt(),
-                            task.external_preview().unwrap_or("暂无保存的对话正文。")
-                        )
-                    })
-                })
-            })
-            .await;
+            let result = smol::unblock(move || archive::transcript(&store, &task)).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(text) => editor.update(cx, |state, cx| state.set_value(text, window, cx)),
@@ -815,9 +801,8 @@ impl Workspace {
         if !self.tasks[ix].task.is_archived() {
             return;
         }
-        if !self.tasks[ix].task.worktree().is_dir() {
-            self.error =
-                Some("原 worktree 已删除。已归档的对话仍可查看和搜索；请新建会话继续工作。".into());
+        if let Err(error) = archive::check_reopen(&self.tasks[ix].task) {
+            self.error = Some(error);
             cx.notify();
             return;
         }
