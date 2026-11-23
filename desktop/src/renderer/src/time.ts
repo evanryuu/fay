@@ -1,6 +1,6 @@
 // 和 src/app/components/status.rs 的时间文案一致
 
-function localTime(atMs: number): string {
+export function localTime(atMs: number): string {
   if (atMs <= 0) return '时间未知';
   const date = new Date(atMs);
   if (Number.isNaN(date.getTime())) return '时间未知';

@@ -42,6 +42,8 @@ export interface Snapshot {
   switchEffects: string[];
   history: string | null;
   importing: boolean;
+  /** 正在重新读取对话正文，用于搜索 */
+  indexing: boolean;
   creating: boolean;
   daemonError: string | null;
   agents: { kind: AgentKind; label: string }[];
@@ -119,6 +121,8 @@ export interface FayApi {
   preview(id: string): Promise<string>;
   search(query: string): Promise<SearchHit[]>;
   importHistory(): Promise<string | null>;
+  /** 返回读不了的会话个数；已经在更新时返回 null */
+  refreshSearchIndex(): Promise<number | null>;
   switchDaemon(): Promise<void>;
   hideBanner(): void;
   openTab(id: string): void;

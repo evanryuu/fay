@@ -83,6 +83,7 @@ struct State {
     exe: PathBuf,
     palette: TerminalPalette,
     importing: bool,
+    indexing: bool,
     creating: usize,
     tabs: ConversationTabs,
     history: Option<String>,
@@ -119,6 +120,7 @@ impl State {
             "switchEffects": switch::effects(self.census()),
             "history": self.history,
             "importing": self.importing,
+            "indexing": self.indexing,
             "creating": self.creating > 0,
             "daemonError": self.daemon.as_ref().err(),
             "agents": AgentKind::ALL.map(|kind| json!({"kind": format!("{kind:?}"), "label": kind.label()})),
@@ -412,6 +414,7 @@ impl Fay {
             exe,
             palette: TerminalPalette::new(0xececed, 0x161618, [0x808080; 16]),
             importing: false,
+            indexing: false,
             creating: 0,
             tabs: ConversationTabs::default(),
             history: None,
@@ -886,6 +889,23 @@ impl Fay {
             .map_err(|failure| error(format!("外观设置没有保存，重启后会恢复原来的外观：{failure}")))
     }
 
+    /// 重新读取本机 Claude Code 和 Codex 的对话正文，用于搜索；返回读不了的会话个数，已经在更新时返回 null
+    #[napi]
+    pub fn refresh_search_index(&self) -> AsyncTask<IndexJob> {
+        let mut state = self.lock();
+        let tasks = (!state.indexing).then(|| state.views.iter().map(|view| view.task.clone()).collect());
+        if tasks.is_some() {
+            state.indexing = true;
+            self.changed(&state);
+        }
+        AsyncTask::new(IndexJob {
+            fay: self.handle_clone(),
+            store: state.store.clone(),
+            tasks,
+            failures: 0,
+        })
+    }
+
     /// 关窗口：写完状态、交还事件给后台服务；`stop_agents` 时先停掉所有 Agent
     #[napi]
     pub fn quit(&mut self, env: Env, stop_agents: bool) -> napi::Result<()> {
@@ -1182,6 +1202,37 @@ impl NapiTask for SwitchJob {
         }
         fay.changed(&state);
         Ok(())
+    }
+}
+
+pub struct IndexJob {
+    fay: Fay,
+    store: Arc<Store>,
+    tasks: Option<Vec<Conversation>>,
+    failures: u32,
+}
+
+impl NapiTask for IndexJob {
+    type Output = ();
+    type JsValue = Option<u32>;
+
+    fn compute(&mut self) -> napi::Result<()> {
+        for task in self.tasks.iter().flatten() {
+            if search::index_task(&self.store, task).is_err() {
+                self.failures += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(&mut self, _: Env, _: ()) -> napi::Result<Option<u32>> {
+        if self.tasks.is_none() {
+            return Ok(None);
+        }
+        let mut state = self.fay.lock();
+        state.indexing = false;
+        self.fay.changed(&state);
+        Ok(Some(self.failures))
     }
 }
 

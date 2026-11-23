@@ -7,7 +7,9 @@ import * as terminals from './terminals';
 import { Banner } from './components/Banner';
 import { ConversationPage } from './components/ConversationPage';
 import { useDialogs } from './components/dialogs';
+import { Inbox } from './components/Inbox';
 import { NewConversation } from './components/NewConversation';
+import { Search } from './components/Search';
 import { Sidebar, type Page } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { Button } from './components/ui';
@@ -22,6 +24,8 @@ export function App() {
   const now = useMinuteClock();
   const systemDark = useDarkMode();
   const [page, setPage] = useState<Page>('conversation');
+  /** 搜索盖在哪一页上面，Esc 回到那一页 */
+  const [underSearch, setUnderSearch] = useState<Page>('conversation');
   const [selected, setSelected] = useState<string | null>(null);
   const [archivedView, setArchivedView] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -46,8 +50,13 @@ export function App() {
 
   useEffect(() => {
     fay.appearance().then(setAppearanceState).catch(() => {});
+    // 窗口打开时同步一次本机 Claude Code 和 Codex 的会话，再更新搜索用的正文
+    fay
+      .importHistory()
+      .then(() => fay.refreshSearchIndex())
+      .catch((failure: Error) => setError(failure.message));
     fay.discover('Claude').then((path) => setDraft({ executable: path ?? '' })).catch(() => {});
-  }, [setDraft]);
+  }, [setDraft, setError]);
 
   const dark = appearance === 'dark' || (appearance === 'system' && systemDark);
   useEffect(() => {
@@ -113,7 +122,11 @@ export function App() {
           showError((failure as Error).message);
         }
       },
-      openSearch: () => setPage('search'),
+      openSearch: () => {
+        const { page } = latest.current;
+        if (page !== 'search') setUnderSearch(page === 'new' || page === 'todos' ? 'conversation' : page);
+        setPage('search');
+      },
       openInbox: () => setPage('inbox'),
       requestArchive: async (task: Conversation, closure: Closure) => {
         const ask = await fay.archiveConfirmation(task.id, closure);
@@ -281,6 +294,18 @@ export function App() {
         focusKey={formFocus}
       />
     );
+  else if (page === 'inbox') content = <Inbox snapshot={snapshot} now={now} />;
+  else if (page === 'search')
+    content = (
+      <Search
+        snapshot={snapshot}
+        now={now}
+        onClose={() => {
+          if (underSearch === 'conversation' && selected) actions.select(selected);
+          else setPage(underSearch);
+        }}
+      />
+    );
   else content = <Migrating page={page} onBack={() => setPage('conversation')} />;
 
   return (
@@ -374,14 +399,12 @@ export function App() {
   );
 }
 
-const PAGE_NAMES: Record<Exclude<Page, 'conversation' | 'new'>, string> = {
-  search: '搜索',
-  inbox: '待处理',
+const PAGE_NAMES: Record<'todos', string> = {
   todos: '待办',
 };
 
 /** 还没迁移过来的页面 */
-function Migrating({ page, onBack }: { page: Exclude<Page, 'conversation' | 'new'>; onBack(): void }) {
+function Migrating({ page, onBack }: { page: 'todos'; onBack(): void }) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
       <div>「{PAGE_NAMES[page]}」页还在迁移中。</div>
