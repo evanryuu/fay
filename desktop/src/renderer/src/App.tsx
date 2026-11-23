@@ -186,6 +186,15 @@ export function App() {
           showError((failure as Error).message);
         }
       },
+      externalSettings: async () => {
+        const ask = await fay.externalConfirmation();
+        if (!ask || !(await dialogs.confirm(ask))) return;
+        try {
+          await fay.toggleExternal();
+        } catch (failure) {
+          showError((failure as Error).message);
+        }
+      },
       requestLinkWorkItem: async (id) => {
         const todos = latest.current.todos;
         if (!todos?.ready) {
@@ -499,6 +508,9 @@ export function App() {
             setFileFocus((value) => value + 1);
             break;
           }
+          case 'externalSync':
+            actions.externalSettings();
+            break;
           case 'appearance':
             setAppearance(command.value);
             break;

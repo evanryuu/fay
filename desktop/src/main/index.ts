@@ -114,6 +114,11 @@ function registerIpc() {
   handle('searchFiles', async (id: string, query: string) => JSON.parse(await controller().searchFiles(id, query)));
   handle('openFile', (id: string, relative: string) => controller().openFile(id, relative));
   handle('saveFile', (id: string, text: string) => controller().saveFile(id, text));
+  handle('externalConfirmation', () => {
+    const json = controller().externalConfirmation();
+    return json ? JSON.parse(json) : null;
+  });
+  handle('toggleExternal', () => controller().toggleExternal());
   handle('todos', () => JSON.parse(controller().todos()));
   ipcMain.on('openTodos', () => fay?.openTodos());
   ipcMain.on('refreshTodos', () => fay?.refreshTodos());
@@ -150,6 +155,7 @@ function menu() {
         item('保存文件', 'CmdOrCtrl+S', { kind: 'save' }),
         item('搜索会话…', 'CmdOrCtrl+K', { kind: 'search' }),
         item('在文件中搜索…', 'CmdOrCtrl+Shift+F', { kind: 'searchFiles' }),
+        item('外部 Claude Code 同步…', undefined, { kind: 'externalSync' }),
         item('关闭会话标签', 'CmdOrCtrl+W', { kind: 'closeTab' }),
         item('重新打开关闭的会话标签', 'CmdOrCtrl+Shift+T', { kind: 'reopenTab' }),
         item('下一个会话标签', 'Ctrl+Tab', { kind: 'nextTab' }),

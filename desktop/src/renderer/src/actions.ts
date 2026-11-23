@@ -24,6 +24,7 @@ export interface Actions {
   toggleCode(id: string): void;
   toggleTerminal(id: string): void;
   requestCreateWorkItem(id: string): void;
+  externalSettings(): void;
   requestLinkWorkItem(id: string): void;
   unlinkWorkItem(id: string, key: string): void;
 }
