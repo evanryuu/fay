@@ -106,6 +106,10 @@ GPUI 每一帧重建整个窗口的绘制清单，成本随屏幕上的图元数
 
 外壳、侧栏、会话页（终端）→ 新会话 → 待处理、搜索 → 文件面板和编辑器（CodeMirror 6）→ 待办、Meegle、Slack → 外部同步、历史导入、设置 → 语音输入、系统通知、菜单和快捷键 → 后台服务切换提示条、退出流程。
 
+已完成（2026-11-23）：8 页都已实现，每页在真实 Electron 窗口里用独立数据目录和假 CLI 走过一遍。待办、外部同步、语音的规则先搬进 `src/core/workflow/{todos,external}.rs` 和 `src/core/voice.rs`，GPUI 改为调用它们。`npm run package` 打出 `Fay Preview.app`（`com.local.fay.preview`），不覆盖已安装的 fay。
+
+还没验证：真实 Meegle 和 Slack 账号下的待办数据、打包后的语音识别（需要麦克风和语音识别授权）、点击系统通知打开会话（假设 13）。
+
 ### 阶段 3：切换
 
 electron-builder 打包，bundle id 沿用 `com.local.fay`；CI 加 Node 构建和 `fay-node` 测试；确认功能对齐后删除 `src/app` 的 GPUI 代码和 gpui-kit 依赖。
