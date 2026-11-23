@@ -3,6 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { fay } from './api';
+import { hex } from './colors';
 
 /** 一个会话这一轮终端的 xterm；切走时只把元素摘下来，画面和滚动历史都留着 */
 interface Entry {
@@ -130,7 +131,7 @@ function theme() {
   };
 }
 
-const hex = (value: string) => Number.parseInt(value.replace('#', '').slice(0, 6), 16) || 0;
+
 
 /** 主题变了要同时告诉 xterm 和后台服务：CLI 查询终端颜色时由后台服务回答 */
 export function applyTheme() {

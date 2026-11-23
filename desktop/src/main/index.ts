@@ -28,6 +28,8 @@ app.on('second-instance', () => {
 let window: BrowserWindow | null = null;
 let fay: NativeFay | null = null;
 let released = false;
+/** 后台服务版本切换只在打开窗口后做一次 */
+let settled = false;
 /** 按会话通知的 tag 记下已弹出的通知，读过或归档时要收回 */
 const notices = new Map<string, Notification>();
 /** 没发出去的通知，窗口回到前台时再发一次；会话读过或归档后会被收回 */
@@ -119,7 +121,14 @@ function registerIpc() {
   ipcMain.on('wheel', (_e, key: string, lines: number, row: number, col: number, shift: boolean, alt: boolean, control: boolean) =>
     terminal(key, () => fay?.wheel(key, lines, row, col, (shift ? 1 : 0) | (alt ? 2 : 0) | (control ? 4 : 0))),
   );
-  ipcMain.on('setPalette', (_e, fg: number, bg: number, ansi: number[]) => fay?.setPalette(fg, bg, ansi));
+  ipcMain.on('setPalette', (_e, fg: number, bg: number, ansi: number[]) => {
+    fay?.setPalette(fg, bg, ansi);
+    // 换后台服务会马上重启 Agent，CLI 启动时会问终端背景色；必须等界面发来真实的主题颜色之后再换
+    if (!settled) {
+      settled = true;
+      fay?.settleDaemon().catch((error: Error) => onEvent(JSON.stringify({ kind: 'error', message: error.message })));
+    }
+  });
   ipcMain.on('openConversation', (_e, id: string, resume: boolean) => fay?.openConversation(id, resume));
   ipcMain.on('resume', (_e, id: string) => fay?.resume(id));
   ipcMain.on('setPending', (_e, id: string, pending: boolean) => fay?.setPending(id, pending));
@@ -318,7 +327,6 @@ app.whenReady().then(() => {
   registerIpc();
   menu();
   createWindow(fay.appearance());
-  fay.settleDaemon().catch((error: Error) => onEvent(JSON.stringify({ kind: 'error', message: error.message })));
 });
 
 app.on('window-all-closed', () => app.quit());
