@@ -16,7 +16,7 @@ use fay::{
     integrations::external::{self, ClaudeEvent, Monitor},
     session::{
         history,
-        naming::{conversation_title, directory_conversation},
+        naming::directory_conversation,
         search,
         tabs::ConversationTabs,
         task::{AgentKind, Closure, Status, Task as AgentTask},
@@ -24,7 +24,7 @@ use fay::{
     storage::store::Store,
     tracker::registry::Trackers,
     vcs::worktree,
-    workflow::{events, persist::Persister},
+    workflow::{create, events, persist::Persister},
 };
 use gpui_kit::component::{
     button::*,
