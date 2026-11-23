@@ -85,6 +85,23 @@ GPUI 每一帧重建整个窗口的绘制清单，成本随屏幕上的图元数
   5. 切换后台服务（`lifecycle.rs:404-486`）
   6. 退出收尾（`lifecycle.rs:684-715`）
 
+阶段 1 已完成（2026-11-23）：`fay` 可以不带 GPUI 编译；后台服务支持订阅原始输出；`fay::workflow` 里有 `persist`、`events`、`notice`、`create`、`archive`、`import`、`switch`、`quit` 八个部分，GPUI 已改为调用它们，每个流程都在真实 GPUI 窗口里走过（切换确认框、停止所有任务两处只有单元测试）。
+
+### fay-node 的设计
+
+`crates/fay-node` 导出一个 `Fay` 控制器，持有 GPUI `Workspace` 里和界面无关的那一半：
+
+- **状态**：`Store`、`Persister`、占有的后台服务 `Client`、全部会话 `Vec<Task>`，以及每个会话接着的 Agent 终端（`RemoteTerminal`、当前一轮的 run、是否正在归档）。
+- **线程**：napi 调用在 JS 主线程上；建 worktree、归档、导入、搜索这些阻塞操作放到 Rust 线程，以 Promise 返回；后台服务的通知在一个线程里接收，按 `workflow::events` 落到会话上。
+- **推给 JS 的事件**：`tasks`（整份会话列表）、`output`（某个会话终端的原始字节）、`closed`、`notice`（要弹的系统通知）、`dismiss`、`error`、`status`（导入进度、后台服务版本提示）。
+- **调用**：建会话、在目录直接开会话、恢复、标记已读和待处理、重命名、归档和完成、取消归档、接上终端（返回重放内容）、写入和调整终端大小、搜索、待处理预览、导入历史、切换后台服务、退出。
+
+界面里只有界面状态：选中、标签、筛选、表单、展开收起。系统通知、菜单、快捷键、文件对话框由 Electron 主进程做。
+
+### desktop 目录
+
+`desktop/` 是 electron-vite 项目：`src/main`（主进程，加载 `fay_node.node`，转发事件）、`src/preload`（带类型的 contextBridge）、`src/renderer`（React + Tailwind + Radix）。开发时 `npm run native` 编译 `fay-node` 并复制成 `desktop/native/fay_node.node`；开发数据目录用 `FAY_DATA` 指向独立目录。
+
 ### 阶段 2：Electron 应用逐页实现
 
 外壳、侧栏、会话页（终端）→ 新会话 → 待处理、搜索 → 文件面板和编辑器（CodeMirror 6）→ 待办、Meegle、Slack → 外部同步、历史导入、设置 → 语音输入、系统通知、菜单和快捷键 → 后台服务切换提示条、退出流程。

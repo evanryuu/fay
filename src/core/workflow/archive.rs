@@ -121,6 +121,32 @@ pub fn close(
     (result, task)
 }
 
+/// 取消归档前的检查：worktree 已经删掉的会话只能查看，不能再接着做
+pub fn check_reopen(task: &Task) -> Result<(), String> {
+    if task.worktree().is_dir() {
+        Ok(())
+    } else {
+        Err("原 worktree 已删除。已归档的对话仍可查看和搜索；请新建会话继续工作。".into())
+    }
+}
+
+/// 会阻塞。归档和外部会话页显示的正文；没有保存正文时用任务描述和最后的回复代替
+pub fn transcript(store: &Store, task: &Task) -> anyhow::Result<String> {
+    if task.is_external() {
+        let _ = search::index_task(store, task);
+    }
+    Ok(store
+        .conversation_text(task.id())?
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "{}\n\n{}",
+                task.prompt(),
+                task.external_preview().unwrap_or("暂无保存的对话正文。")
+            )
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
