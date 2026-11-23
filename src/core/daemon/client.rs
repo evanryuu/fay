@@ -86,6 +86,8 @@ impl Shared {
     fn mark(&self, closed: bool) {
         if closed {
             self.closed.store(true, Ordering::Release);
+            // 终端关了，原始输出到此为止；订阅方的接收端随之结束，界面靠它知道终端已退出
+            self.output.lock().unwrap().take();
         }
         self.dirty.store(true, Ordering::Release);
         let _ = self.signal.try_send(());
