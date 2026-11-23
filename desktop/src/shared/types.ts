@@ -66,6 +66,76 @@ export interface SearchHit {
   task: Conversation;
 }
 
+export interface WorkItem {
+  key: string;
+  title: string;
+  space_name: string | null;
+  kind: string | null;
+  stage: string | null;
+  due: string | null;
+  url: string | null;
+}
+
+export interface WorkItemLink {
+  key: string;
+  task_id: string;
+  item: { tracker: string };
+  title: string;
+  url: string | null;
+  slack_url: string | null;
+}
+
+export interface SlackItem {
+  key: string;
+  place: string;
+  source: 'mention' | 'direct' | 'app';
+  thread: boolean;
+  title: string;
+  author: string | null;
+  text: string | null;
+  permalink: string | null;
+  latestMs: number;
+  unhandled: number;
+}
+
+/** 待办页的完整状态，字段和 crates/fay-node/src/todos.rs 的 json() 对应 */
+export interface Todos {
+  items: WorkItem[];
+  fetchedMs: number | null;
+  refreshing: boolean;
+  error: string | null;
+  starting: string | null;
+  startError: string | null;
+  creatingItem: string | null;
+  pending: { title: string; tracker: string } | null;
+  pendingSlack: string | null;
+  slack: SlackItem[];
+  slackWatch: {
+    enabled: boolean;
+    floor: boolean;
+    syncedMs: number | null;
+    error: string | null;
+    live: boolean;
+    liveError: string | null;
+  };
+  slackCli: boolean;
+  /** 至少有一个能用的待办来源 */
+  ready: boolean;
+  meegle: boolean;
+  site: string | null;
+  template: string | null;
+  linkCounts: Record<string, number>;
+  links: Record<string, WorkItemLink[]>;
+  trackerLabels: Record<string, string>;
+  setup: string;
+}
+
+/** 弹窗里给人看的一条结果 */
+export interface NoticeText {
+  title: string;
+  body: string;
+}
+
 export interface FileSearch {
   names: string[];
   lines: { path: string; line: number; text: string }[];
@@ -86,8 +156,7 @@ export type FayEvent =
   | { kind: 'notice'; id: string; tag: string; title: string; body: string }
   | { kind: 'dismiss'; tag: string }
   | { kind: 'error'; message: string }
-  | { kind: 'links' }
-  | { kind: 'slackTodos' };
+  | ({ kind: 'todos' } & Todos);
 
 /** 主进程转给界面的命令：菜单、快捷键和系统通知点击 */
 export type Command =
@@ -155,4 +224,17 @@ export interface FayApi {
   /** 返回文件内容；保存时控制器用打开时的内容确认磁盘上的文件没被改过 */
   openFile(id: string, relative: string): Promise<string>;
   saveFile(id: string, text: string): Promise<string>;
+  todos(): Promise<Todos>;
+  openTodos(): void;
+  refreshTodos(): void;
+  /** 格式不对或保存失败时抛出的错误信息是 NoticeText 的 JSON；地址存了但不能用时返回说明 */
+  setTrackerSite(typed: string): Promise<NoticeText | null>;
+  setSlackWatch(enable: boolean): Promise<void>;
+  finishSlackTodo(key: string): Promise<void>;
+  startFromTodo(key: string): Promise<{ prompt: string; title: string } | null>;
+  holdTodo(key: string): void;
+  releaseTodo(slack: boolean, all: boolean): void;
+  createWorkItem(id: string, title: string, description: string, template: string): Promise<NoticeText>;
+  linkWorkItem(id: string, url: string): Promise<void>;
+  unlinkWorkItem(id: string, key: string): Promise<void>;
 }

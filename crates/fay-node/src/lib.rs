@@ -1,8 +1,8 @@
 //! Electron 窗口的会话控制器：持有数据库、写库线程、后台服务连接和全部会话，规则都来自 fay::workflow
 use fay::{
     agent::{self, Envelope, Event},
-    document::Document,
     daemon::{Client, Kind, Notice, RemoteTerminal, TerminalInfo},
+    document::Document,
     session::{
         history,
         naming::directory_conversation,
@@ -23,6 +23,8 @@ use napi::{
     },
 };
 use napi_derive::napi;
+
+mod todos;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -78,11 +80,15 @@ impl View {
     }
 
     fn running(&self) -> bool {
-        self.terminal.as_ref().is_some_and(|terminal| !terminal.closed())
+        self.terminal
+            .as_ref()
+            .is_some_and(|terminal| !terminal.closed())
     }
 
     fn shell_open(&self) -> bool {
-        self.shell.as_ref().is_some_and(|terminal| !terminal.closed())
+        self.shell
+            .as_ref()
+            .is_some_and(|terminal| !terminal.closed())
     }
 
     /// 这个会话的全部终端，停止、归档和换后台服务时一起结束
@@ -120,6 +126,7 @@ struct State {
     indexing: bool,
     creating: usize,
     tabs: ConversationTabs,
+    todo: todos::TodoState,
     history: Option<String>,
 }
 
@@ -261,7 +268,10 @@ impl Fay {
     }
 
     fn report(&self, message: impl std::fmt::Display) {
-        Self::send(&self.emit, json!({"kind": "error", "message": message.to_string()}));
+        Self::send(
+            &self.emit,
+            json!({"kind": "error", "message": message.to_string()}),
+        );
     }
 
     /// 窗口在 Fay 里启动或恢复一个会话的 CLI
@@ -283,7 +293,9 @@ impl Fay {
         state.persist.save(&state.views[ix].task);
         let task = state.views[ix].task.clone();
         let launched = match &state.daemon {
-            Ok(client) => client.launch(&task, state.palette).map_err(|e| e.to_string()),
+            Ok(client) => client
+                .launch(&task, state.palette)
+                .map_err(|e| e.to_string()),
             Err(error) => Err(error.clone()),
         };
         match launched {
@@ -330,7 +342,12 @@ impl Fay {
                     }
                 }
             }
-            Notice::SlackTodos => Self::send(emit, json!({"kind": "slackTodos"})),
+            // 后台服务同步过一次 Slack，待办和同步状态要从数据库重新读
+            Notice::SlackTodos => {
+                let store = state.store.clone();
+                state.todo.reload_slack(&store);
+                Self::send(emit, state.todo.json(&store));
+            }
         }
         Self::send(emit, state.snapshot());
     }
@@ -342,8 +359,10 @@ impl Fay {
             }
             return;
         }
+        // 关联存在数据库里，和是哪一轮发出的无关，旧一轮的通知也要刷新
         if matches!(envelope.event, Event::LinksChanged) {
-            Self::send(emit, json!({"kind": "links"}));
+            state.todo.index = fay::workflow::todos::link_index(&state.store);
+            Self::send(emit, state.todo.json(&state.store));
             return;
         }
         let Some(ix) = state.views.iter().position(|view| {
@@ -369,7 +388,10 @@ impl Fay {
     }
 
     fn dismiss(&self, id: &str) {
-        Self::send(&self.emit, json!({"kind": "dismiss", "tag": notice::tag(id)}));
+        Self::send(
+            &self.emit,
+            json!({"kind": "dismiss", "tag": notice::tag(id)}),
+        );
     }
 
     fn with_task(&self, id: &str, edit: impl FnOnce(&mut State, usize) -> bool) {
@@ -394,17 +416,20 @@ impl Fay {
         on_event: JsFunction,
         on_output: JsFunction,
     ) -> napi::Result<Fay> {
-        let emit: Emit = on_event.create_threadsafe_function(
-            0,
-            |ctx: ThreadSafeCallContext<String>| Ok(vec![ctx.env.create_string(&ctx.value)?]),
-        )?;
+        let emit: Emit = on_event
+            .create_threadsafe_function(0, |ctx: ThreadSafeCallContext<String>| {
+                Ok(vec![ctx.env.create_string(&ctx.value)?])
+            })?;
         let emit_output: EmitOutput = on_output.create_threadsafe_function(
             0,
             |ctx: ThreadSafeCallContext<(String, Vec<u8>)>| {
                 let (id, bytes) = ctx.value;
                 Ok(vec![
                     ctx.env.create_string(&id)?.into_unknown(),
-                    ctx.env.create_buffer_with_data(bytes)?.into_raw().into_unknown(),
+                    ctx.env
+                        .create_buffer_with_data(bytes)?
+                        .into_raw()
+                        .into_unknown(),
                 ])
             },
         )?;
@@ -443,6 +468,7 @@ impl Fay {
                 event: Event::Failed(message),
             }));
         });
+        let trackers = fay::tracker::registry::Trackers::detect(&store);
         let mut state = State {
             store,
             persist,
@@ -460,9 +486,14 @@ impl Fay {
             indexing: false,
             creating: 0,
             tabs: ConversationTabs::default(),
+            todo: todos::TodoState::new(trackers),
             history: None,
         };
         reattach(&mut state, terminals);
+        // 侧栏的待办数和会话页的关联在打开窗口时就要有
+        let store = state.store.clone();
+        state.todo.reload_slack(&store);
+        state.todo.index = fay::workflow::todos::link_index(&store);
         let fay = Fay {
             state: Arc::new(Mutex::new(state)),
             emit,
@@ -571,10 +602,13 @@ impl Fay {
         executable: String,
     ) -> napi::Result<AsyncTask<CreateJob>> {
         let draft = draft(repository, prompt, title, base, &agent, executable)?;
-        draft.validate().map_err(|invalid| error(invalid.message()))?;
+        draft
+            .validate()
+            .map_err(|invalid| error(invalid.message()))?;
         self.begin_create()?;
         Ok(AsyncTask::new(CreateJob {
             fay: self.handle_clone(),
+            intent: Some(self.lock().todo.take_intent()),
             plan: Some(CreatePlan::Worktree(draft)),
             created: None,
         }))
@@ -618,6 +652,7 @@ impl Fay {
             fay: self.handle_clone(),
             plan: Some(CreatePlan::Directory(directory.into(), agent, executable)),
             created: None,
+            intent: None,
         }))
     }
 
@@ -660,7 +695,9 @@ impl Fay {
         self.dismiss(&id);
         let task = &state.views[ix].task;
         let resumable = !task.is_external() && (task.run() > 0 || task.session().is_some());
-        if resume && resumable && !state.views[ix].running()
+        if resume
+            && resumable
+            && !state.views[ix].running()
             && let Err(message) = self.start(&mut state, ix, false)
         {
             self.report(message);
@@ -768,7 +805,14 @@ impl Fay {
             return Ok(None);
         };
         if let Some(kept) = output {
-            return Ok(Some(kept.lock().unwrap().iter().copied().collect::<Vec<_>>().into()));
+            return Ok(Some(
+                kept.lock()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .into(),
+            ));
         }
         let (replay, receiver) = terminal.subscribe_output().map_err(error)?;
         let kept = Arc::new(Mutex::new(VecDeque::from(replay.clone())));
@@ -784,7 +828,10 @@ impl Fay {
                     let excess = kept.len().saturating_sub(OUTPUT_KEEP);
                     kept.drain(..excess);
                 }
-                emit_output.call((key.clone(), bytes), ThreadsafeFunctionCallMode::NonBlocking);
+                emit_output.call(
+                    (key.clone(), bytes),
+                    ThreadsafeFunctionCallMode::NonBlocking,
+                );
             }
             // 后台服务在终端进程退出时断开订阅；工作目录终端没有 Agent 事件，要靠这里刷新界面
             Fay::send(&emit, state_ref.lock().unwrap().snapshot());
@@ -853,7 +900,13 @@ impl Fay {
         let root = self.worktree(&id)?;
         Ok(Blocking::spawn(move || {
             let files = worktree::files(&root)?;
-            Ok(json!(files.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>()).to_string())
+            Ok(json!(
+                files
+                    .iter()
+                    .map(|path| path.to_string_lossy())
+                    .collect::<Vec<_>>()
+            )
+            .to_string())
         }))
     }
 
@@ -897,7 +950,10 @@ impl Fay {
             if state.views[ix].archiving || state.views[ix].task.is_archived() {
                 return Err(error("会话正在归档或已归档，不能保存文件。"));
             }
-            state.views[ix].document.clone().ok_or_else(|| error("没有打开的文件"))?
+            state.views[ix]
+                .document
+                .clone()
+                .ok_or_else(|| error("没有打开的文件"))?
         };
         let state = self.state.clone();
         Ok(Blocking::spawn(move || {
@@ -948,7 +1004,8 @@ impl Fay {
     #[napi]
     pub fn import_history(&self) -> AsyncTask<ImportJob> {
         let mut state = self.lock();
-        let run = !state.importing && !state.released && state.views.iter().all(|view| !view.archiving);
+        let run =
+            !state.importing && !state.released && state.views.iter().all(|view| !view.archiving);
         if run {
             state.importing = true;
             self.changed(&state);
@@ -1026,15 +1083,19 @@ impl Fay {
     #[napi]
     pub fn set_appearance(&self, key: String) -> napi::Result<()> {
         let root = self.lock().store.root().join("appearance");
-        std::fs::write(root, key)
-            .map_err(|failure| error(format!("外观设置没有保存，重启后会恢复原来的外观：{failure}")))
+        std::fs::write(root, key).map_err(|failure| {
+            error(format!(
+                "外观设置没有保存，重启后会恢复原来的外观：{failure}"
+            ))
+        })
     }
 
     /// 重新读取本机 Claude Code 和 Codex 的对话正文，用于搜索；返回读不了的会话个数，已经在更新时返回 null
     #[napi]
     pub fn refresh_search_index(&self) -> AsyncTask<IndexJob> {
         let mut state = self.lock();
-        let tasks = (!state.indexing).then(|| state.views.iter().map(|view| view.task.clone()).collect());
+        let tasks =
+            (!state.indexing).then(|| state.views.iter().map(|view| view.task.clone()).collect());
         if tasks.is_some() {
             state.indexing = true;
             self.changed(&state);
@@ -1099,7 +1160,12 @@ fn settle(state: &mut State, notice: Notice) {
         view.task.id() == envelope.task_id
             && events::accepts(&view.task, envelope.run, view.run, view.archiving)
     });
-    quit::settle(&state.store, envelope, shown.map(|view| &mut view.task), known);
+    quit::settle(
+        &state.store,
+        envelope,
+        shown.map(|view| &mut view.task),
+        known,
+    );
 }
 
 fn reattach(state: &mut State, terminals: Vec<TerminalInfo>) {
@@ -1129,6 +1195,8 @@ pub struct CreateJob {
     fay: Fay,
     plan: Option<CreatePlan>,
     created: Option<Conversation>,
+    /// 提交那一刻的待办关联；只有新建 worktree 的会话会带
+    intent: Option<fay::workflow::todos::LinkIntent>,
 }
 
 impl NapiTask for CreateJob {
@@ -1160,6 +1228,11 @@ impl NapiTask for CreateJob {
             self.fay.report(message);
         }
         self.fay.changed(&state);
+        let prompt = state.views[ix].task.prompt().to_owned();
+        drop(state);
+        if let Some(intent) = self.intent.take() {
+            self.fay.link_new_conversation(id.clone(), prompt, intent);
+        }
         Ok(id)
     }
 
@@ -1261,13 +1334,18 @@ impl NapiTask for ImportJob {
                 state
                     .views
                     .retain(|view| import::keep(&view.task, &stored, view.running()));
-                let mut known: BTreeSet<String> =
-                    state.views.iter().map(|view| view.task.id().to_owned()).collect();
+                let mut known: BTreeSet<String> = state
+                    .views
+                    .iter()
+                    .map(|view| view.task.id().to_owned())
+                    .collect();
                 for task in &scan.tasks {
                     if known.insert(task.id().to_owned()) {
                         state.views.push(View::new(task.clone()));
-                    } else if let Some(view) =
-                        state.views.iter_mut().find(|view| view.task.id() == task.id())
+                    } else if let Some(view) = state
+                        .views
+                        .iter_mut()
+                        .find(|view| view.task.id() == task.id())
                     {
                         let running = view.running();
                         import::merge(&mut view.task, task, running);

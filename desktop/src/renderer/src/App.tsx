@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AgentKind, Appearance, Closure, Command, Conversation, Draft } from '@shared/types';
-import { ActionsContext, type Actions } from './actions';
+import type { AgentKind, Appearance, Closure, Command, Conversation, Draft, NoticeText } from '@shared/types';
+import { ActionsContext, TodosContext, type Actions } from './actions';
 import { fay } from './api';
-import { useDarkMode, useMinuteClock, useSnapshot } from './store';
+import { useDarkMode, useMinuteClock, useSnapshot, useTodos } from './store';
 import * as editors from './editors';
 import * as terminals from './terminals';
 import { Banner } from './components/Banner';
@@ -13,6 +13,7 @@ import { NewConversation } from './components/NewConversation';
 import { Search } from './components/Search';
 import { Sidebar, type Page } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
+import { TodosPage, todoCount } from './components/TodosPage';
 import { Button } from './components/ui';
 import { Welcome } from './components/Welcome';
 
@@ -23,6 +24,8 @@ const CLOSED: Panels = { code: false, terminal: false };
 
 export function App() {
   const { snapshot, error, setError } = useSnapshot();
+  const todos = useTodos();
+  const [createRequirement, setCreateRequirement] = useState(false);
   const dialogs = useDialogs();
   const now = useMinuteClock();
   const systemDark = useDarkMode();
@@ -53,8 +56,8 @@ export function App() {
 
   const tasks = snapshot?.tasks;
   const find = useCallback((id: string | null) => tasks?.find((task) => task.id === id), [tasks]);
-  const latest = useRef({ snapshot, selected, page, draft, projectFilter, panels, saving });
-  latest.current = { snapshot, selected, page, draft, projectFilter, panels, saving };
+  const latest = useRef({ snapshot, selected, page, draft, projectFilter, panels, saving, todos });
+  latest.current = { snapshot, selected, page, draft, projectFilter, panels, saving, todos };
 
   useEffect(() => {
     fay.appearance().then(setAppearanceState).catch(() => {});
@@ -133,6 +136,8 @@ export function App() {
         else setSelected(null);
       },
       newConversation: (project) => {
+        // 表单已经开着时（比如在侧栏换项目）保留待关联的待办；新打开的表单不带旧关联
+        if (latest.current.page !== 'new') fay.releaseTodo(false, true);
         if (project !== undefined) setProjectFilter(project);
         const repository = project ?? latest.current.projectFilter;
         if (repository) setDraft({ repository });
@@ -156,6 +161,47 @@ export function App() {
         setPage('search');
       },
       openInbox: () => setPage('inbox'),
+      requestCreateWorkItem: async (id) => {
+        const todos = latest.current.todos;
+        const task = lookup(id);
+        if (!task) return;
+        if (!todos?.meegle) {
+          await dialogs.notice({ title: 'Meegle 还不能用', body: todos?.setup ?? '' });
+          return;
+        }
+        const values = await dialogs.form({
+          title: '在 Meegle 建需求单',
+          confirm: '建单',
+          fields: [
+            { name: 'title', label: '标题', value: task.title, required: true },
+            { name: 'description', label: '描述', value: task.prompt, rows: 6, placeholder: '背景、目标和验收标准' },
+            { name: 'template', label: '需求模板', value: todos.template ?? '', placeholder: '粘贴需求模板的 Meegle 链接', required: true },
+          ],
+          help: '标题和需求模板必填。复制模板的选项、标签和优先级，换上这里的标题和描述，规划迭代取最近一期，模板里有人的角色设为你。建好后同事都能看到。',
+        });
+        if (!values) return;
+        try {
+          await dialogs.notice(await fay.createWorkItem(id, values.title, values.description, values.template));
+        } catch (failure) {
+          showError((failure as Error).message);
+        }
+      },
+      requestLinkWorkItem: async (id) => {
+        const todos = latest.current.todos;
+        if (!todos?.ready) {
+          await dialogs.notice({ title: 'Meegle 还不能用', body: todos?.setup ?? '' });
+          return;
+        }
+        const url = await dialogs.prompt({ title: '关联 Meegle 工作项', label: '工作项链接', value: '', confirm: '关联' });
+        if (!url) return;
+        try {
+          await fay.linkWorkItem(id, url);
+        } catch (failure) {
+          await dialogs.notice({ title: '关联失败', body: (failure as Error).message });
+        }
+      },
+      unlinkWorkItem: (id, key) =>
+        fay.unlinkWorkItem(id, key).catch((failure: Error) => dialogs.notice({ title: '取消关联失败', body: failure.message })),
       requestArchive: async (task: Conversation, closure: Closure) => {
         if (editors.file(task.id).dirty || loadingFiles.current.has(task.id) || latest.current.saving.has(task.id)) {
           showError('请先保存或放弃当前编辑，并等待文件操作完成后再归档。');
@@ -275,6 +321,73 @@ export function App() {
     };
   }, [dialogs, setError, setDraft]);
 
+  /** 新会话表单勾了「同时建需求单」：有保存的模板就直接建，没有就弹出建单窗口让用户填模板 */
+  const requirementFor = useCallback(
+    async (id: string) => {
+      const todos = latest.current.todos;
+      if (todos?.creatingItem) {
+        await dialogs.notice({
+          title: '这个会话没有建需求单',
+          body: '上一张需求单还在创建中。等它建好后，在侧边栏这个会话的右键菜单里选「建需求单」。',
+        });
+        return;
+      }
+      // fay.create 返回时新会话已经在控制器里，直接读一份最新的状态
+      const task = (await fay.snapshot()).tasks.find((item) => item.id === id);
+      if (todos?.template && task) {
+        await dialogs.notice(await fay.createWorkItem(id, task.title, task.prompt, todos.template));
+      } else {
+        actions.requestCreateWorkItem(id);
+      }
+    },
+    [actions, dialogs],
+  );
+
+  const todoActions = useMemo(() => {
+    const showNotice = (failure: unknown) => {
+      const message = (failure as Error).message;
+      try {
+        dialogs.notice(JSON.parse(message) as NoticeText);
+      } catch {
+        setError(message);
+      }
+    };
+    return {
+      start: async (key: string) => {
+        if (latest.current.snapshot?.creating) return;
+        let filled: { prompt: string; title: string } | null;
+        try {
+          filled = await fay.startFromTodo(key);
+        } catch (failure) {
+          setError((failure as Error).message);
+          return;
+        }
+        // 读的时候用户离开了待办页或在建别的会话，就不抢表单，也不挂关联
+        if (!filled || latest.current.page !== 'todos' || latest.current.snapshot?.creating) return;
+        actions.newConversation();
+        setDraft({ prompt: filled.prompt, title: filled.title });
+        fay.holdTodo(key);
+      },
+      site: async () => {
+        const values = await dialogs.form({
+          title: 'Meegle 地址',
+          confirm: '保存',
+          fields: [{ name: 'site', label: 'Meegle 地址', value: latest.current.todos?.site ?? '', placeholder: 'https://project.example.com' }],
+          help: '以 https:// 开头。也可以直接粘贴一条工作项链接，只会保存其中的网站地址。',
+        });
+        if (!values) return;
+        try {
+          const notice = await fay.setTrackerSite(values.site);
+          if (notice) await dialogs.notice(notice);
+        } catch (failure) {
+          showNotice(failure);
+        }
+      },
+      slackWatch: (enable: boolean) => fay.setSlackWatch(enable).catch(showNotice),
+      finishSlack: (key: string) => fay.finishSlackTodo(key).catch(showNotice),
+    };
+  }, [actions, dialogs, setDraft, setError]);
+
   const form = useMemo(
     () => ({
       cancel: () => {
@@ -298,8 +411,10 @@ export function App() {
         setError(null);
       },
       submit: async () => {
-        const { draft } = latest.current;
+        const { draft, todos } = latest.current;
         if (latest.current.snapshot?.creating) return;
+        // 从待办开始的会话已经关联了那条需求，不需要再建单
+        const requirement = createRequirement && !todos?.pending;
         const invalid = await fay.checkDraft(draft);
         if (invalid) {
           if (invalid.field === 'executable') setOptionsOpen(true);
@@ -310,13 +425,15 @@ export function App() {
         try {
           const id = await fay.create(draft);
           setDraft({ title: '', prompt: '' });
+          setCreateRequirement(false);
           actions.select(id);
+          if (requirement) await requirementFor(id);
         } catch (failure) {
           setError((failure as Error).message);
         }
       },
     }),
-    [actions, setDraft, setError],
+    [actions, setDraft, setError, createRequirement, requirementFor],
   );
 
   const setAppearance = useCallback(
@@ -427,6 +544,21 @@ export function App() {
         onPickRepository={form.pickRepository}
         onChooseAgent={form.chooseAgent}
         focusKey={formFocus}
+        todos={todos}
+        createRequirement={createRequirement}
+        setCreateRequirement={setCreateRequirement}
+      />
+    );
+  else if (page === 'todos' && todos)
+    content = (
+      <TodosPage
+        todos={todos}
+        creating={snapshot.creating}
+        now={now}
+        onStart={todoActions.start}
+        onSite={todoActions.site}
+        onSlackWatch={todoActions.slackWatch}
+        onFinishSlack={todoActions.finishSlack}
       />
     );
   else if (page === 'inbox') content = <Inbox snapshot={snapshot} now={now} />;
@@ -441,10 +573,12 @@ export function App() {
         }}
       />
     );
-  else content = <Migrating page={page} onBack={() => setPage('conversation')} />;
+  // 待办页的状态还没读到时先空着，读到后马上换成列表
+  else content = null;
 
   return (
     <ActionsContext.Provider value={actions}>
+      <TodosContext.Provider value={todos}>
       <div className="flex h-full flex-col bg-sidebar text-foreground">
         <div className="drag flex h-10 shrink-0 items-stretch">
           <div style={{ width: SIDEBAR_WIDTH }} className="shrink-0" />
@@ -472,7 +606,11 @@ export function App() {
               agentLabel={snapshot.agents.find((item) => item.kind === draft.agent)?.label ?? draft.agent}
               appearance={appearance}
               setAppearance={setAppearance}
-              onOpenTodos={() => setPage('todos')}
+              onOpenTodos={() => {
+                setPage('todos');
+                fay.openTodos();
+              }}
+              todoCount={todoCount(todos)}
             />
           </div>
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-xl border-t border-l border-border bg-background">
@@ -530,22 +668,7 @@ export function App() {
           </main>
         </div>
       </div>
+      </TodosContext.Provider>
     </ActionsContext.Provider>
-  );
-}
-
-const PAGE_NAMES: Record<'todos', string> = {
-  todos: '待办',
-};
-
-/** 还没迁移过来的页面 */
-function Migrating({ page, onBack }: { page: 'todos'; onBack(): void }) {
-  return (
-    <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
-      <div>「{PAGE_NAMES[page]}」页还在迁移中。</div>
-      <Button variant="outline" onClick={onBack}>
-        返回
-      </Button>
-    </div>
   );
 }

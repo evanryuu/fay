@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { Snapshot } from '@shared/types';
+import type { Snapshot, Todos } from '@shared/types';
 import { fay } from './api';
 
 /** 控制器推来的整份状态和最新一条错误 */
@@ -19,6 +19,23 @@ export function useSnapshot() {
     };
   }, []);
   return { snapshot, error, setError };
+}
+
+/** 待办页的状态，侧栏的待办数和会话页的关联也用它 */
+export function useTodos() {
+  const [todos, setTodos] = useState<Todos | null>(null);
+  useEffect(() => {
+    let live = true;
+    fay.todos().then((value) => live && setTodos((current) => current ?? value));
+    const stop = fay.onEvent((event) => {
+      if (event.kind === 'todos') setTodos(event);
+    });
+    return () => {
+      live = false;
+      stop();
+    };
+  }, []);
+  return todos;
 }
 
 /** 列表里的「5分钟」只在重画时更新，每分钟重画一次 */

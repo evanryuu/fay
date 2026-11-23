@@ -60,6 +60,18 @@ const api: FayApi = {
   searchFiles: (id, query) => call('searchFiles', id, query),
   openFile: (id, relative) => call('openFile', id, relative),
   saveFile: (id, text) => call('saveFile', id, text),
+  todos: () => call('todos'),
+  openTodos: () => ipcRenderer.send('openTodos'),
+  refreshTodos: () => ipcRenderer.send('refreshTodos'),
+  setTrackerSite: (typed) => call('setTrackerSite', typed),
+  setSlackWatch: (enable) => call('setSlackWatch', enable),
+  finishSlackTodo: (key) => call('finishSlackTodo', key),
+  startFromTodo: (key) => call('startFromTodo', key),
+  holdTodo: (key) => ipcRenderer.send('holdTodo', key),
+  releaseTodo: (slack, all) => ipcRenderer.send('releaseTodo', slack, all),
+  createWorkItem: (id, title, description, template) => call('createWorkItem', id, title, description, template),
+  linkWorkItem: (id, url) => call('linkWorkItem', id, url),
+  unlinkWorkItem: (id, key) => call('unlinkWorkItem', id, key),
 };
 
 contextBridge.exposeInMainWorld('fay', api);

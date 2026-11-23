@@ -114,6 +114,25 @@ function registerIpc() {
   handle('searchFiles', async (id: string, query: string) => JSON.parse(await controller().searchFiles(id, query)));
   handle('openFile', (id: string, relative: string) => controller().openFile(id, relative));
   handle('saveFile', (id: string, text: string) => controller().saveFile(id, text));
+  handle('todos', () => JSON.parse(controller().todos()));
+  ipcMain.on('openTodos', () => fay?.openTodos());
+  ipcMain.on('refreshTodos', () => fay?.refreshTodos());
+  handle('setTrackerSite', (typed: string) => {
+    const json = controller().setTrackerSite(typed);
+    return json ? JSON.parse(json) : null;
+  });
+  handle('setSlackWatch', (enable: boolean) => controller().setSlackWatch(enable));
+  handle('finishSlackTodo', (key: string) => controller().finishSlackTodo(key));
+  handle('startFromTodo', async (key: string) => JSON.parse(await controller().startFromTodo(key)));
+  ipcMain.on('holdTodo', (_e, key: string) => fay?.holdTodo(key));
+  ipcMain.on('releaseTodo', (_e, slack: boolean, all: boolean) => fay?.releaseTodo(slack, all));
+  handle('createWorkItem', async (id: string, title: string, description: string, template: string) =>
+    JSON.parse(await controller().createWorkItem(id, title, description, template)),
+  );
+  handle('linkWorkItem', async (id: string, url: string) => {
+    await controller().linkWorkItem(id, url);
+  });
+  handle('unlinkWorkItem', (id: string, key: string) => controller().unlinkWorkItem(id, key));
   handle('setAppearance', (key: string) => controller().setAppearance(key));
 }
 

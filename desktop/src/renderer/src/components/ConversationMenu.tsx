@@ -1,13 +1,16 @@
 import { ContextMenu, DropdownMenu } from 'radix-ui';
 import type { Conversation } from '@shared/types';
-import { useActions } from '../actions';
+import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
 import { menuItem, menuSeparator } from './ui';
 
 /** 「⋯」菜单和侧栏右键菜单是同一份，改一处两边都变 */
 export function useConversationItems(task: Conversation, busy: boolean) {
   const actions = useActions();
+  const todos = useTodosState();
   const canComplete = !task.external;
+  // 归档页和外部会话页不显示关联栏，关联了也看不到，所以不提供
+  const linkable = !task.archived && canComplete;
   const items: ({ label: string; disabled?: boolean; run: () => void } | 'separator')[] = [
     { label: '重命名…', run: () => actions.rename(task) },
     {
@@ -15,6 +18,13 @@ export function useConversationItems(task: Conversation, busy: boolean) {
       disabled: task.archived || busy,
       run: () => actions.setPending(task.id, !task.pending),
     },
+    'separator',
+    {
+      label: '在 Meegle 建需求单…',
+      disabled: !linkable || Boolean(todos?.creatingItem),
+      run: () => actions.requestCreateWorkItem(task.id),
+    },
+    { label: '关联 Meegle 工作项…', disabled: !linkable, run: () => actions.requestLinkWorkItem(task.id) },
     'separator',
     { label: '复制工作目录路径', run: () => navigator.clipboard.writeText(task.worktree) },
     { label: '在访达中显示', run: () => fay.revealPath(task.worktree) },

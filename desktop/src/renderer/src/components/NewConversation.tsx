@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { DropdownMenu } from 'radix-ui';
-import { Bot, ChevronDown, FolderClosed, LoaderCircle, Settings2 } from 'lucide-react';
-import type { AgentKind, Draft, Snapshot } from '@shared/types';
+import { Bot, ChevronDown, FolderClosed, ListTodo, LoaderCircle, Settings2 } from 'lucide-react';
+import type { AgentKind, Draft, Snapshot, Todos } from '@shared/types';
 import { Button, Tip, menuContent, menuItem } from './ui';
 
 interface Props {
@@ -17,6 +17,26 @@ interface Props {
   onChooseAgent(agent: AgentKind): void;
   /** 每次打开表单时变化，用来把焦点放回任务输入框 */
   focusKey: number;
+  todos: Todos | null;
+  createRequirement: boolean;
+  setCreateRequirement(value: boolean): void;
+}
+
+/** 表单顶部：说明会话建好后会关联到哪条待办，或者哪条 Slack 待办算处理完 */
+function PendingTodo({ todos, creating }: { todos: Todos; creating: boolean }) {
+  const slack = !todos.pending && todos.pendingSlack;
+  if (!todos.pending && !slack) return null;
+  return (
+    <div className="flex items-center gap-3 rounded-md bg-muted px-3 py-2">
+      <ListTodo className="size-4 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1 truncate text-[13px]">
+        {todos.pending ? `将关联到 ${todos.pending.tracker}：${todos.pending.title}` : `会话建好后，这条 Slack 待办算处理完：${todos.pendingSlack}`}
+      </span>
+      <Button size="sm" disabled={creating} onClick={() => window.fay.releaseTodo(Boolean(slack), false)}>
+        {todos.pending ? '取消关联' : '保留待办'}
+      </Button>
+    </div>
+  );
 }
 
 const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
@@ -62,6 +82,7 @@ export function NewConversation(props: Props) {
         <h1 className="pb-2 text-center text-2xl font-semibold">
           {repository ? `在 ${project} 里做什么？` : '要让 Agent 做什么？'}
         </h1>
+        {props.todos && <PendingTodo todos={props.todos} creating={creating} />}
         <div className="w-full rounded-[18px] border border-input bg-background shadow-sm">
           <div className="px-4 pt-3">
             <textarea
@@ -138,6 +159,23 @@ export function NewConversation(props: Props) {
             <Field label="起始分支" value={draft.base} disabled={creating} onChange={(base) => props.setDraft({ base })} />
             <Field label="CLI 路径" value={draft.executable} disabled={creating} onChange={(executable) => props.setDraft({ executable })} />
             <div className="text-xs text-muted-foreground">名称默认取任务第一行。新 worktree 不包含原目录未提交的修改。</div>
+          </div>
+        )}
+        {props.todos?.meegle && !props.todos.pending && (
+          <div className="flex flex-col gap-1 px-1">
+            <label className="flex items-center gap-2 text-[13px]">
+              <input
+                type="checkbox"
+                checked={props.createRequirement}
+                disabled={creating}
+                onChange={(event) => props.setCreateRequirement(event.target.checked)}
+                className="size-4 accent-primary"
+              />
+              同时在 Meegle 建需求单
+            </label>
+            <div className="pl-6 text-xs text-muted-foreground">
+              用任务第一行做标题、任务内容做描述，照需求模板建单并关联到这个会话，团队成员都能看到。
+            </div>
           </div>
         )}
       </div>
