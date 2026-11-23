@@ -55,15 +55,30 @@ function Highlighted({ text, query }: { text: string; query: string }) {
   return <>{parts}</>;
 }
 
+/** 每个会话的文件面板状态：收起面板、切换会话或换页再回来时，搜索词、结果和展开的文件夹都还在 */
+interface Remembered {
+  files: string[];
+  expanded: Set<string>;
+  query: string;
+  results: FileSearch | null;
+}
+const remembered = new Map<string, Remembered>();
+/** 已经处理过的那次 ⌘⇧F */
+let handledFocus = 0;
+
 const row = 'flex h-7 w-full min-w-0 items-center gap-1 rounded px-2 text-left text-[13px] outline-none hover:bg-secondary-hover focus-visible:ring-2 focus-visible:ring-ring';
 
 export function FilesPanel({ id, focusSearch, status, running }: { id: string; focusSearch: number; status: string; running: boolean }) {
   const actions = useActions();
-  const [files, setFiles] = useState<string[]>([]);
+  const saved = remembered.get(id);
+  const [files, setFiles] = useState<string[]>(saved?.files ?? []);
   const [loading, setLoading] = useState(false);
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<FileSearch | null>(null);
+  const [expanded, setExpanded] = useState<Set<string>>(saved?.expanded ?? new Set());
+  const [query, setQuery] = useState(saved?.query ?? '');
+  const [results, setResults] = useState<FileSearch | null>(saved?.results ?? null);
+  useEffect(() => {
+    remembered.set(id, { files, expanded, query, results });
+  }, [id, files, expanded, query, results]);
   const [searching, setSearching] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const tree = useMemo(() => buildTree(files), [files]);
@@ -86,8 +101,10 @@ export function FilesPanel({ id, focusSearch, status, running }: { id: string; f
     previous.current = { status, running };
   }, [status, running]);
 
+  // 每次 ⌘⇧F 只聚焦一次；面板因为布局变化重新挂载时不再抢焦点
   useEffect(() => {
-    if (focusSearch === 0) return;
+    if (focusSearch <= handledFocus) return;
+    handledFocus = focusSearch;
     input.current?.focus();
     input.current?.select();
   }, [focusSearch]);
