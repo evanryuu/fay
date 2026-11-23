@@ -1,7 +1,7 @@
 //! 按住说话：用系统语音识别把中文转成文字，只在本机识别，音频不离开这台电脑
 
 /// 识别过程中陆续送回界面的结果
-pub(crate) enum Heard {
+pub enum Heard {
     Partial(String),
     Final(String),
     Failed(String),
@@ -177,25 +177,31 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{Session, authorize};
+pub use macos::{Session, authorize};
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     #[test]
     fn an_unpackaged_build_refuses_before_asking_for_permission() {
         // 测试程序没有 Info.plist；真的去请求权限的话系统会直接结束这个进程
-        let error = smol::block_on(super::authorize()).unwrap_err();
+        let mut authorize = std::pin::pin!(super::authorize());
+        let polled = authorize
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        let std::task::Poll::Ready(Err(error)) = polled else {
+            panic!("没有 Info.plist 时应当在请求权限之前就返回错误");
+        };
         assert!(error.to_string().contains("打包后的 Fay.app"), "{error}");
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) async fn authorize() -> anyhow::Result<()> {
+pub async fn authorize() -> anyhow::Result<()> {
     anyhow::bail!("当前版本仅支持 macOS 语音输入")
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) struct Session;
+pub struct Session;
 
 #[cfg(not(target_os = "macos"))]
 impl Session {

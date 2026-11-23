@@ -8,4 +8,6 @@ pub mod storage;
 pub mod terminal;
 pub mod tracker;
 pub mod vcs;
+#[cfg(feature = "voice")]
+pub mod voice;
 pub mod workflow;

@@ -12,7 +12,9 @@ members = [".", "crates/fay-node"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui-kit", "dep:smol", "dep:chrono", "dep:rust-embed", "dep:objc2", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:block2", "dep:objc2-speech", "dep:objc2-avf-audio"]
+desktop = ["voice", "dep:gpui-kit", "dep:smol", "dep:chrono", "dep:rust-embed", "dep:objc2-user-notifications"]
+# 按住说话用的系统语音识别；GPUI 窗口和 Electron 窗口的原生模块都用它
+voice = ["dep:objc2", "dep:objc2-foundation", "dep:block2", "dep:objc2-speech", "dep:objc2-avf-audio"]
 
 [lib]
 name = "fay"
