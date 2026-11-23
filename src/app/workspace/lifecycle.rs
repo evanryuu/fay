@@ -40,50 +40,31 @@ impl Workspace {
         if self.creating || self.daemon_upgrading || self.tasks.iter().any(|view| view.archiving) {
             return;
         }
-        let repository = PathBuf::from(self.repository.read(cx).value().trim());
-        let prompt = self.prompt.read(cx).value().trim().to_owned();
-        let title = conversation_title(&self.title.read(cx).value(), &prompt);
-        let executable = PathBuf::from(self.executable.read(cx).value().trim());
-        let base = self.base.read(cx).value().trim().to_owned();
-        let base = if base.is_empty() {
-            "HEAD".to_owned()
-        } else {
-            base
+        let draft = create::Draft {
+            repository: PathBuf::from(self.repository.read(cx).value().trim()),
+            prompt: self.prompt.read(cx).value().to_string(),
+            title: self.title.read(cx).value().to_string(),
+            base: self.base.read(cx).value().to_string(),
+            agent: self.agent,
+            executable: PathBuf::from(self.executable.read(cx).value().trim()),
         };
-        if prompt.is_empty() || repository.as_os_str().is_empty() {
-            self.error = Some(
-                if repository.as_os_str().is_empty() {
-                    "从左侧选择项目，或添加本地仓库。"
-                } else {
-                    "写下这次想让 Agent 完成的任务。"
-                }
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        if !agent::executable(&executable) {
-            self.new_options_open = true;
-            self.error = Some(format!(
-                "没有找到可执行的 {}，请先安装或填写正确路径。",
-                self.agent.label()
-            ));
+        if let Err(invalid) = draft.validate() {
+            if matches!(invalid, create::Invalid::MissingExecutable(_)) {
+                self.new_options_open = true;
+            }
+            self.error = Some(invalid.message());
             cx.notify();
             return;
         }
         self.creating = true;
         self.error = None;
-        let link_prompt = prompt.clone();
+        let link_prompt = draft.prompt.trim().to_owned();
         let link_intent = self.take_link_intent();
         let create_requirement = self.todo.create_requirement && !link_intent.started_from_todo();
-        let mut task = AgentTask::new(title, prompt, repository.clone(), self.agent, executable);
+        let task = draft.task();
         cx.spawn_in(window, async move |this, cx| {
-            let result = smol::unblock(move || -> anyhow::Result<AgentTask> {
-                let path =
-                    worktree::create(&repository, &base, task.branch(), &worktree::default_root())?;
-                task.set_worktree(path);
-                history::resolve_locations(std::slice::from_mut(&mut task));
-                Ok(task)
+            let result = smol::unblock(move || {
+                create::create_worktree(task, &draft.repository, draft.base())
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -126,11 +107,8 @@ impl Workspace {
             return;
         }
         let executable = PathBuf::from(self.executable.read(cx).value().trim());
-        if !agent::executable(&executable) {
-            self.error = Some(format!(
-                "没有找到可执行的 {}，请在新会话的高级设置中填写正确路径。",
-                self.agent.label()
-            ));
+        if let Err(error) = create::check_directory_executable(self.agent, &executable) {
+            self.error = Some(error);
             cx.notify();
             return;
         }
@@ -187,16 +165,8 @@ impl Workspace {
         {
             return;
         }
-        if self.tasks[ix].task.imported()
-            && self.tasks[ix].task.agent() == AgentKind::Claude
-            && self.tasks[ix].task.transcript().is_some_and(|path| {
-                std::fs::metadata(path)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            })
-        {
-            self.error = Some(
-                "原 Claude Code 会话文件已不存在，无法恢复 CLI；已保存的正文仍可查看。".into(),
-            );
+        if let Err(error) = create::check_launch(&self.tasks[ix].task) {
+            self.error = Some(error);
             self.load_archive(ix, window, cx);
             cx.notify();
             return;
