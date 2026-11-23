@@ -2,19 +2,13 @@ use crate::workspace::*;
 use fay::{
     integrations::slack_todos::{SlackTodo, SlackWatch, Source},
     mcp::slack::Slack,
-    tracker::{
-        ItemRef, TrackerKind, WorkItem,
-        link::{Link, LinkSource},
-        meegle::site_origin,
-        registry::Trackers,
-    },
+    tracker::{ItemRef, TrackerKind, WorkItem},
+    workflow::todos::{self, LinkIndex, LinkIntent, MEEGLE_SETUP},
 };
 use gpui_kit::{
     assets::IconName as AssetIcon,
     component::{link::Link as UrlLink, switch::Switch},
 };
-
-pub(crate) const MEEGLE_SETUP: &str = "在「待办」页 Meegle 标题右侧点「Meegle 地址…」，填写你们团队的 Meegle 地址。还需要安装并登录 meegle 命令行工具：npm install -g @lark-project/meegle，然后运行 meegle auth login。";
 
 /// 待办页的状态。工作项以 Meegle 为准，这里只放上次拉到的列表和界面进度
 #[derive(Default)]
@@ -48,20 +42,6 @@ pub(crate) struct TodoState {
     pub(crate) pending_slack: Option<SlackTodo>,
 }
 
-/// 提交新会话那一刻确定的关联意图，之后表单怎么变都不影响这一次
-pub(crate) struct LinkIntent {
-    pending: Option<WorkItem>,
-    declined: Option<ItemRef>,
-    slack: Option<SlackTodo>,
-}
-
-impl LinkIntent {
-    /// 从待办开始的会话已经关联了那条需求，不需要再建单
-    pub(crate) fn started_from_todo(&self) -> bool {
-        self.pending.is_some()
-    }
-}
-
 impl Workspace {
     pub(crate) fn open_todos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.todos_open = true;
@@ -82,20 +62,7 @@ impl Workspace {
         let store = self.store.clone();
         let kinds = self.trackers.kinds();
         cx.spawn_in(window, async move |this, cx| {
-            let cached = smol::unblock(move || {
-                let mut items = Vec::new();
-                let mut fetched = None::<i64>;
-                for kind in kinds {
-                    if let Ok(Some(snapshot)) = store.todo_snapshot(kind) {
-                        items.extend(snapshot.items);
-                        fetched = Some(
-                            fetched.map_or(snapshot.fetched_ms, |t| t.min(snapshot.fetched_ms)),
-                        );
-                    }
-                }
-                (items, fetched)
-            })
-            .await;
+            let cached = smol::unblock(move || todos::cached_todos(&store, &kinds)).await;
             let _ = this.update(cx, |this, cx| {
                 let (items, fetched) = cached;
                 // 刷新先回来就不用旧缓存覆盖
@@ -112,42 +79,22 @@ impl Workspace {
 
     pub(crate) fn reload_slack_todos(&mut self, cx: &mut Context<Self>) {
         self.todo.slack_watch = self.store.slack_watch().unwrap_or_default();
-        let mut open: Vec<_> = self
-            .store
-            .slack_todos()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(SlackTodo::open)
-            .collect();
-        open.sort_by_key(|todo| std::cmp::Reverse(todo.latest_ms()));
-        self.todo.slack = open;
+        self.todo.slack = todos::open_slack_todos(&self.store);
         self.todo.slack_cli = Slack::detect().is_some();
         cx.notify();
     }
 
-    /// 只改数据库里的开关，后台服务几秒内读到后开始或停止同步
     fn set_slack_watch(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if enable && Slack::detect().is_none() {
-            self.notice(
-                "没有找到 slackctl",
-                "Slack 监听靠 slackctl 命令读取消息。先安装 slackctl，再运行 slackctl auth import-desktop 登录。",
-                window,
-                cx,
-            );
-            return;
-        }
-        if let Err(error) = self.store.set_slack_watch(enable) {
-            self.notice("没能切换 Slack 监听", &format!("{error:#}"), window, cx);
+        if let Err(notice) = todos::set_slack_watch(&self.store, enable) {
+            self.notice(notice.title, &notice.body, window, cx);
             return;
         }
         self.reload_slack_todos(cx);
     }
 
     fn finish_slack_todo(&mut self, todo: &SlackTodo, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(latest) = todo.latest() else { return };
-        let now = chrono::Local::now().timestamp_millis();
-        if let Err(error) = self.store.handle_slack_todo(&todo.key, &latest.ts, now) {
-            self.notice("没能把这条消息标为完成", &format!("{error:#}"), window, cx);
+        if let Err(notice) = todos::finish_slack_todo(&self.store, todo) {
+            self.notice(notice.title, &notice.body, window, cx);
             return;
         }
         self.reload_slack_todos(cx);
@@ -162,13 +109,9 @@ impl Workspace {
         self.todo.starting = Some(key.clone());
         self.todo.start_error = None;
         cx.spawn_in(window, async move |this, cx| {
-            let link = todo
-                .thread
-                .as_ref()
-                .and_then(|_| todo.latest())
-                .map(|message| message.permalink.clone());
-            let thread = smol::unblock(move || {
-                link.and_then(|link| Slack::detect()?.read_thread(&link).ok())
+            let (todo, (brief, title)) = smol::unblock(move || {
+                let started = todos::start_from_slack(&todo);
+                (todo, started)
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -184,10 +127,8 @@ impl Workspace {
                     return;
                 }
                 this.new_conversation(window, cx);
-                let brief = todo.brief(thread.as_deref());
                 this.prompt
                     .update(cx, |state, cx| state.set_value(brief, window, cx));
-                let title: String = todo.title().chars().take(40).collect();
                 this.title
                     .update(cx, |state, cx| state.set_value(title, window, cx));
                 this.todo.pending_slack = Some(todo);
@@ -228,26 +169,19 @@ impl Workspace {
                 .ok_text("保存")
                 .cancel_text("取消")
                 .on_ok(move |_, window, cx| {
-                    let typed = site.read(cx).value().trim().to_owned();
-                    // 留空保存就是删掉地址
-                    let origin = if typed.is_empty() {
-                        None
-                    } else if let Some(origin) = site_origin(&typed) {
-                        Some(origin)
-                    } else {
-                        let owner = owner.clone();
-                        // 当前弹窗关闭之后再弹提示，两个弹窗不叠在一起
-                        window.defer(cx, move |window, cx| {
-                            let _ = owner.update(cx, |this, cx| {
-                                this.notice(
-                                    "Meegle 地址格式不对",
-                                    &format!("需要以 https:// 开头，例如 https://project.example.com。你填的是：{typed}"),
-                                    window,
-                                    cx,
-                                )
+                    let parsed = todos::parse_site(&site.read(cx).value());
+                    let origin = match parsed {
+                        Ok(origin) => origin,
+                        Err(notice) => {
+                            let owner = owner.clone();
+                            // 当前弹窗关闭之后再弹提示，两个弹窗不叠在一起
+                            window.defer(cx, move |window, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.notice(notice.title, &notice.body, window, cx)
+                                });
                             });
-                        });
-                        return true;
+                            return true;
+                        }
                     };
                     let _ = owner.update(cx, |this, cx| this.save_tracker_site(origin, window, cx));
                     true
@@ -261,22 +195,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self
-            .store
-            .set_tracker_site(TrackerKind::Meegle, origin.as_deref())
-        {
-            self.notice("没能保存 Meegle 地址", &format!("{error:#}"), window, cx);
-            return;
-        }
+        let (trackers, notice) = match todos::save_site(&self.store, origin.as_deref()) {
+            Ok(saved) => saved,
+            Err(notice) => {
+                self.notice(notice.title, &notice.body, window, cx);
+                return;
+            }
+        };
         // 换了地址，旧地址下的待办不再可信
         self.todo.items.clear();
         self.todo.fetched_ms = None;
         self.todo.error = None;
-        self.trackers = Trackers::detect(&self.store);
-        if origin.is_some() && self.trackers.is_empty() {
-            self.notice("地址已保存", MEEGLE_SETUP, window, cx);
-        } else {
-            self.refresh_todos(window, cx);
+        self.trackers = trackers;
+        match notice {
+            Some(notice) => self.notice(notice.title, &notice.body, window, cx),
+            None => self.refresh_todos(window, cx),
         }
         cx.notify();
     }
@@ -288,53 +221,20 @@ impl Workspace {
         self.todo.refreshing = true;
         let trackers = self.trackers.clone();
         let store = self.store.clone();
-        let sites_of = |store: &Store, kinds: &[TrackerKind]| -> Vec<Option<String>> {
-            kinds
-                .iter()
-                .map(|kind| store.tracker_site(*kind).ok().flatten())
-                .collect()
-        };
-        let sites = sites_of(&store, &trackers.kinds());
+        let before = todos::sites(&store, &trackers.kinds());
         cx.spawn_in(window, async move |this, cx| {
-            let result = smol::unblock(move || {
-                let todos = trackers.todos();
-                // 读取期间换了地址，这批是旧团队的待办，界面和缓存都不要
-                if sites_of(&store, &trackers.kinds()) != sites {
-                    return None;
-                }
-                let now = chrono::Local::now().timestamp_millis();
-                // 只保存成功的来源，失败的来源保留上一次的缓存
-                let failed: Vec<_> = todos.failures.iter().map(|(kind, _)| *kind).collect();
-                for kind in trackers.kinds().into_iter().filter(|k| !failed.contains(k)) {
-                    let items: Vec<_> = todos
-                        .items
-                        .iter()
-                        .filter(|item| item.reference.tracker == kind)
-                        .cloned()
-                        .collect();
-                    let _ = store.save_todo_snapshot(kind, &items, now);
-                }
-                Some((todos, now))
-            })
-            .await;
+            let result = smol::unblock(move || todos::refresh(&store, &trackers, &before)).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.todo.refreshing = false;
-                let Some((todos, now)) = result else {
+                let Some(refreshed) = result else {
                     this.refresh_todos(window, cx);
                     return;
                 };
                 this.reload_link_index(cx);
-                this.todo.error = (!todos.failures.is_empty()).then(|| {
-                    todos
-                        .failures
-                        .iter()
-                        .map(|(kind, error)| format!("{} 读取失败：{error:#}", kind.label()))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-                if todos.failures.is_empty() || !todos.items.is_empty() {
-                    this.todo.items = todos.items;
-                    this.todo.fetched_ms = Some(now);
+                this.todo.error = refreshed.error;
+                if let Some(items) = refreshed.items {
+                    this.todo.items = items;
+                    this.todo.fetched_ms = Some(refreshed.fetched_ms);
                 }
                 cx.notify();
             });
@@ -345,18 +245,19 @@ impl Workspace {
 
     /// 读完整需求再打开新会话表单，任务描述预先填好；建好的会话会关联到这条待办
     fn start_from_todo(&mut self, item: WorkItem, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tracker) = self.trackers.get(item.reference.tracker).cloned() else {
-            return;
-        };
-        if self.todo.starting.is_some() {
+        if self.trackers.get(item.reference.tracker).is_none() || self.todo.starting.is_some() {
             return;
         }
         let key = item.reference.key();
         self.todo.starting = Some(key.clone());
         self.todo.start_error = None;
+        let trackers = self.trackers.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let reference = item.reference.clone();
-            let detail = smol::unblock(move || tracker.item(&reference)).await;
+            let (item, detail) = smol::unblock(move || {
+                let detail = todos::start_from_todo(&trackers, &item);
+                (item, detail)
+            })
+            .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // 详情回来时用户可能已经离开待办页或在建别的会话，这时不能抢走表单，也不能挂上关联
                 let still_waiting = this.todos_open
@@ -370,9 +271,8 @@ impl Workspace {
                     return;
                 }
                 match detail {
-                    Ok(detail) => {
+                    Ok(brief) => {
                         this.new_conversation(window, cx);
-                        let brief = detail.brief();
                         this.prompt
                             .update(cx, |state, cx| state.set_value(brief, window, cx));
                         this.title.update(cx, |state, cx| {
@@ -380,10 +280,7 @@ impl Workspace {
                         });
                         this.todo.pending = Some(item);
                     }
-                    Err(error) => {
-                        this.todo.start_error =
-                            Some(format!("读取「{}」失败：{error:#}", item.title));
-                    }
+                    Err(error) => this.todo.start_error = Some(error),
                 }
                 cx.notify();
             });
@@ -401,7 +298,7 @@ impl Workspace {
         }
     }
 
-    /// 新会话建好后调用：关联来源待办，再识别任务描述里贴的工作项链接
+    /// 新会话建好后调用：Slack 来源算处理完，关联来源待办，再识别任务描述里贴的工作项链接
     pub(crate) fn link_new_conversation(
         &mut self,
         task_id: String,
@@ -409,50 +306,16 @@ impl Workspace {
         intent: LinkIntent,
         cx: &mut Context<Self>,
     ) {
-        let LinkIntent {
-            pending,
-            declined,
-            slack,
-        } = intent;
-        if let Some(todo) = slack
-            && let Some(latest) = todo.latest()
-        {
-            let now = chrono::Local::now().timestamp_millis();
-            let _ = self.store.handle_slack_todo(&todo.key, &latest.ts, now);
-            self.reload_slack_todos(cx);
-        }
-        if pending.is_none() && self.trackers.is_empty() {
-            return;
-        }
-        let known: BTreeMap<String, WorkItem> = self
-            .todo
-            .items
-            .iter()
-            .map(|item| (item.reference.key(), item.clone()))
-            .collect();
+        let known = self.todo.items.clone();
         let trackers = self.trackers.clone();
         let store = self.store.clone();
         cx.spawn(async move |this, cx| {
             smol::unblock(move || {
-                if let Some(item) = &pending {
-                    let _ = store.link_work_item(&Link::new(&task_id, item, LinkSource::Todo));
-                }
-                // 链接解析不了（比如没有权限）不影响会话本身，这里只关联能确认的
-                for reference in trackers
-                    .detect_refs(&prompt)
-                    .refs
-                    .into_iter()
-                    .filter(|reference| Some(reference) != declined.as_ref())
-                {
-                    let item = known
-                        .get(&reference.key())
-                        .cloned()
-                        .unwrap_or_else(|| untitled(reference));
-                    let _ = store.link_work_item(&Link::new(&task_id, &item, LinkSource::Url));
-                }
+                todos::link_new_conversation(&store, &trackers, &known, &task_id, &prompt, intent)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                this.reload_slack_todos(cx);
                 this.reload_link_index(cx);
                 cx.notify();
             });
@@ -1059,39 +922,4 @@ fn error_note(error: String, cx: &mut Context<Workspace>) -> AnyElement {
         .text_color(cx.theme().danger)
         .child(error)
         .into_any_element()
-}
-
-/// 关联按两个方向建好索引：待办页按工作项数会话，会话页按会话列出工作项
-#[derive(Default)]
-pub(crate) struct LinkIndex {
-    pub(crate) counts: BTreeMap<String, usize>,
-    pub(crate) by_task: BTreeMap<String, Vec<Link>>,
-}
-
-pub(crate) fn link_index(store: &Store) -> LinkIndex {
-    let mut index = LinkIndex::default();
-    if let Ok(links) = store.all_links() {
-        for link in links.links {
-            *index.counts.entry(link.item.key()).or_insert(0) += 1;
-            index
-                .by_task
-                .entry(link.task_id.clone())
-                .or_default()
-                .push(link);
-        }
-    }
-    index
-}
-
-/// 任务描述里贴的链接不一定在待办列表里，先用单号当标题，看板以后再补全
-fn untitled(reference: ItemRef) -> WorkItem {
-    WorkItem {
-        title: reference.id.clone(),
-        reference,
-        space_name: None,
-        kind: None,
-        stage: None,
-        due: None,
-        url: None,
-    }
 }
