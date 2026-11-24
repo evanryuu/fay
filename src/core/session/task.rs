@@ -145,6 +145,9 @@ pub struct Task {
     /// 派发这个会话的父会话；只有通过 fay_spawn 或 fay spawn 建出来的会话才有
     #[serde(default)]
     parent: Option<String>,
+    /// 关了标签又空闲太久，Fay 停掉了后台的 CLI；再打开这个会话时自动接着聊，CLI 重新启动后清掉
+    #[serde(default)]
+    idle_stopped: bool,
 }
 
 impl Task {
@@ -185,6 +188,7 @@ impl Task {
             renamed: false,
             native_title: None,
             parent: None,
+            idle_stopped: false,
         }
     }
     pub fn in_directory(
@@ -202,6 +206,12 @@ impl Task {
     }
     pub fn parent(&self) -> Option<&str> {
         self.parent.as_deref()
+    }
+    pub fn idle_stopped(&self) -> bool {
+        self.idle_stopped
+    }
+    pub fn mark_idle_stopped(&mut self) {
+        self.idle_stopped = true;
     }
     pub fn set_parent(&mut self, parent: String) {
         self.parent = Some(parent);
@@ -433,6 +443,7 @@ impl Task {
             && self.session.is_none()
             && !self.prompt.is_empty();
         self.run += 1;
+        self.idle_stopped = false;
         self.record_activity(now_ms());
         self.external = None;
         if submits_prompt {

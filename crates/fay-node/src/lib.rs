@@ -14,7 +14,9 @@ use fay::{
     storage::{self, store::Store},
     terminal::TerminalPalette,
     vcs::worktree,
-    workflow::{self, archive, create, events, import, notice, persist::Persister, quit, switch},
+    workflow::{
+        self, archive, create, events, idle, import, notice, persist::Persister, quit, switch,
+    },
 };
 use napi::{
     Env, JsFunction, Task as NapiTask,
@@ -535,6 +537,7 @@ impl Fay {
             emit_output,
         };
         fay.watch_external();
+        fay.stop_idle_agents();
         let state = fay.state.clone();
         let emit = fay.emit.clone();
         thread::spawn(move || {
@@ -765,6 +768,42 @@ impl Fay {
         });
     }
 
+    /// 每分钟看一次：关了标签又空闲太久的会话停掉后台的 CLI，规则在 workflow::idle；再打开时 open_conversation 自动接着聊
+    fn stop_idle_agents(&self) {
+        let fay = self.handle_clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(60));
+                let mut state = fay.lock();
+                if state.quitting {
+                    return;
+                }
+                let now = fay::session::task::now_ms();
+                let open: BTreeSet<String> = state.tabs.ids().iter().cloned().collect();
+                let mut stopped = Vec::new();
+                let State { views, persist, .. } = &mut *state;
+                for view in views.iter_mut() {
+                    if view.running()
+                        && !view.archiving
+                        && idle::should_stop(&view.task, open.contains(view.task.id()), now)
+                    {
+                        view.task.mark_idle_stopped();
+                        persist.save(&view.task);
+                        stopped.extend(view.terminal.take());
+                    }
+                }
+                if stopped.is_empty() {
+                    continue;
+                }
+                fay.changed(&state);
+                drop(state);
+                for terminal in stopped {
+                    terminal.shutdown();
+                }
+            }
+        });
+    }
+
     fn handle_clone(&self) -> Fay {
         Fay {
             state: self.state.clone(),
@@ -788,6 +827,8 @@ impl Fay {
         self.dismiss(&id);
         let task = &state.views[ix].task;
         let resumable = !task.is_external() && (task.run() > 0 || task.session().is_some());
+        // Fay 因为空闲停掉的 CLI，打开会话时就接着聊，不用再点「打开 CLI 会话」
+        let resume = resume || task.idle_stopped();
         if resume
             && resumable
             && !state.views[ix].running()
