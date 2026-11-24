@@ -17,8 +17,10 @@ interface Entry {
   /** 重放内容写进去之前到达的输出，写完重放再按顺序补上 */
   pending: Uint8Array[] | null;
   size: { cols: number; rows: number } | null;
-  /** CLI 打开了鼠标模式；xterm 自己不进这个模式，拖动始终是本地选中文字 */
+  /** CLI 打开了鼠标模式；xterm 自己不进这个模式，拖动始终是本地选中文字，单击由 forwardClicks 转给 CLI */
   mouse: boolean;
+  /** CLI 要 SGR 编码（1006）的鼠标报告；Claude Code 用的就是这种 */
+  sgr: boolean;
 }
 
 /** 鼠标报告相关的 DEC 私有模式：按键、拖动、移动，以及几种坐标编码 */
@@ -29,11 +31,45 @@ function trackMouse(term: Terminal, entry: Entry) {
   const handler = (on: boolean) => (params: (number | number[])[]) => {
     const modes = params.flat();
     if (modes.some((mode) => MOUSE_MODES.has(mode) && mode !== 1005 && mode !== 1006 && mode !== 1015)) entry.mouse = on;
+    if (modes.includes(1006)) entry.sgr = on;
     // 只含鼠标模式时整条拦下；混着别的模式时交给 xterm，少见，宁可让它也进鼠标模式
     return modes.every((mode) => MOUSE_MODES.has(mode));
   };
   term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, handler(true));
   term.parser.registerCsiHandler({ prefix: '?', final: 'l' }, handler(false));
+}
+
+/** CLI 打开了鼠标模式时，原地单击（按下和松开之间几乎没动）发给 CLI，像 Claude Code 的「Jump to bottom」就靠它；拖动仍是本地选中文字，按住 Option 的点击留给链接 */
+function forwardClicks(term: Terminal, entry: Entry, key: string) {
+  let down: { x: number; y: number } | null = null;
+  entry.host.addEventListener(
+    'mousedown',
+    (event) => {
+      const plain = event.button === 0 && !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey;
+      down = entry.mouse && plain ? { x: event.clientX, y: event.clientY } : null;
+    },
+    true,
+  );
+  entry.host.addEventListener(
+    'mouseup',
+    (event) => {
+      const start = down;
+      down = null;
+      if (!start || !entry.mouse || event.button !== 0 || Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4) return;
+      const screen = entry.host.querySelector('.xterm-screen')?.getBoundingClientRect();
+      if (!screen) return;
+      const col = Math.min(term.cols, Math.max(1, Math.floor(((event.clientX - screen.left) / screen.width) * term.cols) + 1));
+      const row = Math.min(term.rows, Math.max(1, Math.floor(((event.clientY - screen.top) / screen.height) * term.rows) + 1));
+      // 按下加松开；没要 SGR 时用最早的 X10 编码，坐标超过 223 发不出去
+      const report = entry.sgr
+        ? `\x1b[<0;${col};${row}M\x1b[<0;${col};${row}m`
+        : col <= 223 && row <= 223
+          ? `\x1b[M${String.fromCharCode(32, 32 + col, 32 + row)}\x1b[M${String.fromCharCode(35, 32 + col, 32 + row)}`
+          : '';
+      if (report) fay.write(key, report);
+    },
+    true,
+  );
 }
 
 /** 鼠标模式或备用屏幕里，滚轮交给后台服务的终端去发报告或方向键；其余时候 xterm 自己滚历史 */
@@ -316,9 +352,10 @@ function create(id: string, run: number | null): Entry {
     if (paths.length) pasteText(term, paths.map((path) => path.replace(/([^\p{L}\p{N}\p{M}_@%+=:,./-])/gu, '\\$1')).join(' ') + ' ');
     term.focus();
   });
-  const entry: Entry = { run, term, fit, host, opened: false, webgl: null, pending: [], size: null, mouse: false };
+  const entry: Entry = { run, term, fit, host, opened: false, webgl: null, pending: [], size: null, mouse: false, sgr: false };
   trackMouse(term, entry);
   forwardWheel(term, entry, id);
+  forwardClicks(term, entry, id);
   fay
     .attach(id)
     .then((replay) => {
