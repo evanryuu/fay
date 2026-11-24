@@ -73,6 +73,23 @@ pub(crate) fn board_json(store: &Store) -> Value {
     })
 }
 
+/// 会话换了需求后马上更新要转发的需求讨论串，不等后台服务 30 秒一次的同步
+pub(crate) fn sync_slack_threads(state: &State) {
+    // 找不到的会话（已删除）也算归档，和后台服务的判断一致
+    let archived = |id: &str| {
+        !state
+            .views
+            .iter()
+            .any(|view| view.task.id() == id && !view.task.is_archived())
+    };
+    let now_ms = fay::session::task::now_ms();
+    if let Err(failure) =
+        fay::integrations::slack_follow::sync_requirement_threads(&state.store, now_ms, archived)
+    {
+        eprintln!("没能更新需求的 Slack 讨论串：{failure:#}");
+    }
+}
+
 impl Fay {
     pub(crate) fn board_changed(&self, state: &State) {
         Self::send(&self.emit, board_json(&state.store));
@@ -122,6 +139,7 @@ impl Fay {
             let mut state = self.lock();
             board::move_conversation(&state.store, &id, target.as_ref()).map_err(error)?;
             state.todo.index = fay::workflow::todos::link_index(&state.store);
+            sync_slack_threads(&state);
             self.board_changed(&state);
             self.todos_changed(&state);
         }

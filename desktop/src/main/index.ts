@@ -190,6 +190,8 @@ function registerIpc() {
   });
   handle('toggleExternal', () => controller().toggleExternal());
   handle('board', () => JSON.parse(controller().board()));
+  handle('slackFollow', (id: string) => JSON.parse(controller().slackFollow(id)));
+  handle('stopSlackFollow', (id: string, channel: string, postedTs: string) => controller().stopSlackFollow(id, channel, postedTs));
   handle('createTopic', (title: string, brief: string) => controller().createTopic(title, brief));
   handle('editRequirement', (key: string, title: string, brief: string) => controller().editRequirement(key, title, brief));
   handle('archiveTopic', (key: string) => controller().archiveTopic(key));

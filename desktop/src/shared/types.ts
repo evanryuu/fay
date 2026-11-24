@@ -161,6 +161,27 @@ export interface BoardRequirement {
   text: string;
 }
 
+/** 会话在等回复的一条 Slack 消息或一个需求讨论串，字段和 crates/fay-node/src/todos.rs 的 slack_follow() 对应 */
+export interface SlackWait {
+  channel: string;
+  postedTs: string;
+  /** 「#频道名」「私信」；需求讨论串是空的 */
+  place: string;
+  link: string;
+  /** 跟着所属需求自动转发的讨论串，值是需求名称 */
+  requirement: string | null;
+  /** 会话自己登记的等待在这个时间之后停止；需求讨论串没有期限 */
+  expiresMs: number | null;
+}
+
+export interface SlackFollow {
+  /** 待办页的 Slack 收取开着；关着时收不到回复 */
+  enabled: boolean;
+  waits: SlackWait[];
+  /** 已经收到、等会话空下来再送的回复条数 */
+  queued: number;
+}
+
 /** 两个会话之间的来往，a、b 不分方向 */
 export interface BoardChannel {
   a: string;
@@ -298,6 +319,10 @@ export interface FayApi {
   /** 返回新的状态说明 */
   toggleExternal(): Promise<string>;
   board(): Promise<Board>;
+  /** 会话在等的 Slack 回复 */
+  slackFollow(id: string): Promise<SlackFollow>;
+  /** 不再等这一条；需求的讨论串之后也不会自动加回来 */
+  stopSlackFollow(id: string, channel: string, postedTs: string): Promise<void>;
   /** 返回新主题的编号 */
   createTopic(title: string, brief: string): Promise<string>;
   editRequirement(key: string, title: string, brief: string): Promise<void>;
