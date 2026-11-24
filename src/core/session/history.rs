@@ -210,6 +210,9 @@ pub fn claude_event_task(home: &Path, id: &str, transcript: &Path, cwd: &Path) -
 /// 一个 Claude Code 历史文件读出来的内容。按文件大小和修改时间缓存在数据库里，文件没变就不再整份解析
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClaudeFile {
+    /// 读出这份内容时的解析规则版本；规则改了要加一，旧缓存才会重新解析
+    #[serde(default)]
+    version: u32,
     len: u64,
     modified_ns: u64,
     /// 对话实际所在的目录；恢复会话时的启动记录可能写错，有真正的对话时以对话里的为准
@@ -224,6 +227,9 @@ pub struct ClaudeFile {
 
 /// 历史文件路径到读出来的内容
 pub type HistoryCache = BTreeMap<String, ClaudeFile>;
+
+/// read_claude 的规则改了（目录、标题、有没有对话的判断）就加一
+const CLAUDE_PARSE_VERSION: u32 = 1;
 
 /// 文件大小和修改时间（纳秒），用来判断缓存还能不能用
 fn stamp(path: &Path) -> Option<(u64, u64)> {
@@ -290,6 +296,7 @@ fn read_claude(path: &Path, id: &str, (len, modified_ns): (u64, u64)) -> Option<
         }
     }
     Some(ClaudeFile {
+        version: CLAUDE_PARSE_VERSION,
         len,
         modified_ns,
         cwd: conversation_cwd.or(cwd),
@@ -330,9 +337,9 @@ pub fn discover_cached(
         };
         let key = path.to_string_lossy().into_owned();
         let stamp = stamp(&path);
-        let cached = cache
-            .get(&key)
-            .filter(|file| stamp == Some((file.len, file.modified_ns)));
+        let cached = cache.get(&key).filter(|file| {
+            file.version == CLAUDE_PARSE_VERSION && stamp == Some((file.len, file.modified_ns))
+        });
         let Some(file) = cached.cloned().or_else(|| read_claude(&path, id, stamp?)) else {
             discovery.skipped += 1;
             continue;
