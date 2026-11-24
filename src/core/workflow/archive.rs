@@ -4,7 +4,7 @@ use crate::{
     daemon::RemoteTerminal,
     session::{
         search,
-        task::{Closure, Status, Task},
+        task::{Closure, Task},
     },
     storage::store::Store,
     vcs::worktree,
@@ -27,7 +27,7 @@ pub fn confirmation(task: &Task, closure: Closure) -> Option<Confirmation> {
         )
     } else {
         format!(
-            "{title}\n\nFay 会停止这个会话的终端，并清理其独占 worktree：\n{path}\n\n对话记录和 Git 分支会保留。共享目录不会删除；未提交或被忽略的文件会阻止清理。"
+            "{title}\n\nFay 会停止这个会话的终端，并清理其独占 worktree：\n{path}\n\n对话记录和 Git 分支会保留。共享目录不会删除；worktree 里有未提交、未跟踪或被忽略的文件时只归档、不删目录。"
         )
     };
     Some(Confirmation {
@@ -110,12 +110,14 @@ pub fn close(
                     )),
                 })
             }
-            Err(error) => {
-                task.unarchive();
-                task.transition(Status::Interrupted);
-                store.save(&task)?;
-                Err(error)
-            }
+            // 目录里还有改动、未跟踪或被忽略的文件（比如 node_modules）时只是不删目录，会话照样归档
+            Err(error) => Ok(Closed {
+                removed: false,
+                warning: Some(format!(
+                    "会话已归档，但没有删除 worktree：{error:#}\n目录：{}",
+                    task.worktree().display()
+                )),
+            }),
         }
     })();
     (result, task)
@@ -169,6 +171,69 @@ mod tests {
         let ask = confirmation(&task, Closure::Completed).unwrap();
         assert_eq!(ask.confirm, "完成并归档");
         assert!(ask.message.contains("清理其独占 worktree"));
+    }
+
+    #[test]
+    fn completing_with_leftover_files_still_archives_and_keeps_the_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temporary.path()).unwrap();
+        let store = Store::open(&root.join("data")).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        run(&["init", "-q"]);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "fixture"]);
+        let mut owned = Task::new(
+            "owned".into(),
+            "prompt".into(),
+            repo.clone(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        // 数据目录下按会话 ID 命名的 worktree，close 会尝试清理它
+        let path = store.root().join("worktrees").join(owned.id());
+        run(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            owned.branch(),
+            path.to_str().unwrap(),
+            "HEAD",
+        ]);
+        owned.set_worktree(path.clone());
+        std::fs::create_dir_all(path.join("node_modules")).unwrap();
+        std::fs::write(path.join("node_modules/pkg.js"), "installed").unwrap();
+        let (done, flushed) = mpsc::channel();
+        done.send(()).unwrap();
+        let (result, task) = close(owned, Closure::Completed, vec![], &[], &store, flushed);
+        let closed = result.unwrap();
+        assert!(!closed.removed);
+        assert!(closed.warning.unwrap().contains("没有删除 worktree"));
+        assert!(task.is_archived());
+        assert!(store.task(task.id()).unwrap().unwrap().is_archived());
+        assert!(
+            path.join("node_modules/pkg.js").exists(),
+            "nothing is deleted"
+        );
     }
 
     #[test]
