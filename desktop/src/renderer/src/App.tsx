@@ -569,6 +569,17 @@ export function App() {
     return () => window.removeEventListener('keydown', down, true);
   }, [actions]);
 
+  // 启动后第一份状态到了就切回上次选中的标签；只切换显示，不启动已经退出的 CLI
+  const restored = useRef(false);
+  useEffect(() => {
+    if (!snapshot || restored.current) return;
+    restored.current = true;
+    const id = snapshot.selectedTab;
+    if (id && latest.current.selected === null && latest.current.page === 'conversation' && snapshot.tasks.some((task) => task.id === id)) {
+      actions.select(id);
+    }
+  }, [snapshot, actions]);
+
   if (!snapshot) return <div className="h-full bg-sidebar" />;
 
   const covering = page !== 'conversation';
