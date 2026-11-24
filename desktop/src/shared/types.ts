@@ -48,6 +48,8 @@ export interface Snapshot {
   tasks: Conversation[];
   /** 打开的会话标签，按打开顺序 */
   tabs: string[];
+  /** 选中的标签；重开窗口时界面切回它 */
+  selectedTab: string | null;
   banner: string | null;
   switchEffects: string[];
   history: string | null;

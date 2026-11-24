@@ -1,6 +1,9 @@
 use crate::session::task::Task;
+use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -12,12 +15,55 @@ pub struct ConversationTabs {
     last_selected: BTreeMap<PathBuf, String>,
     /// Recently closed tabs, most recent last, for Command-Shift-T.
     closed: Vec<String>,
+    /// 上次写进数据目录的内容，没变就不再写盘
+    saved: RefCell<Option<Saved>>,
 }
+
+/// 重启后恢复的内容：打开的标签和选中的那个
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+struct Saved {
+    ids: Vec<String>,
+    selected: Option<String>,
+}
+
+const FILE: &str = "tabs.json";
 
 /// Enough to undo a burst of accidental closes without growing forever.
 const CLOSED_HISTORY: usize = 20;
 
 impl ConversationTabs {
+    /// 读回上次打开的标签；文件不存在或读不了时是空的。已经删掉的会话由之后的 sync 剔除
+    pub fn load(root: &Path) -> Self {
+        let saved: Saved = fs::read(root.join(FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            ids: saved.ids.clone(),
+            selected: saved.selected.clone(),
+            saved: RefCell::new(Some(saved)),
+            ..Self::default()
+        }
+    }
+
+    /// 标签和上次写盘时不同才写；写失败只影响下次重启的恢复，所以不报错
+    pub fn save(&self, root: &Path) {
+        let current = Saved {
+            ids: self.ids.clone(),
+            selected: self.selected.clone(),
+        };
+        if self.saved.borrow().as_ref() == Some(&current) {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&current) else {
+            return;
+        };
+        let temporary = root.join(format!("{FILE}.tmp"));
+        if fs::write(&temporary, bytes).is_ok() && fs::rename(&temporary, root.join(FILE)).is_ok() {
+            *self.saved.borrow_mut() = Some(current);
+        }
+    }
+
     pub fn sync<'a>(&mut self, tasks: impl Iterator<Item = &'a Task>) {
         let tasks: Vec<_> = tasks.collect();
         // Keep opened identities even when history refresh changes their checkout path.
@@ -146,6 +192,33 @@ mod tests {
         );
         task.set_worktree(path.into());
         task
+    }
+
+    #[test]
+    fn open_tabs_and_the_selected_one_come_back_after_a_restart_without_deleted_conversations() {
+        let root = tempfile::tempdir().unwrap();
+        let tasks = [task("/project"), task("/project"), task("/project")];
+        let mut tabs = ConversationTabs::default();
+        tabs.open(&tasks[0], tasks.iter());
+        tabs.open(&tasks[1], tasks.iter());
+        tabs.open(&tasks[2], tasks.iter());
+        tabs.open(&tasks[1], tasks.iter());
+        tabs.save(root.path());
+
+        let mut restored = ConversationTabs::load(root.path());
+        assert_eq!(
+            restored.ids(),
+            &[tasks[0].id(), tasks[1].id(), tasks[2].id()]
+        );
+        assert_eq!(restored.selected(), Some(tasks[1].id()));
+        restored.sync([&tasks[0], &tasks[2]].into_iter());
+        assert_eq!(restored.ids(), &[tasks[0].id(), tasks[2].id()]);
+        assert_eq!(restored.selected(), None);
+        assert!(
+            ConversationTabs::load(&root.path().join("missing"))
+                .ids()
+                .is_empty()
+        );
     }
 
     #[test]

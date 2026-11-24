@@ -166,6 +166,7 @@ impl State {
             "kind": "snapshot",
             "tasks": tasks,
             "tabs": self.tabs.ids(),
+            "selectedTab": self.tabs.selected(),
             "banner": switch::banner(self.census(), self.upgrading, self.stale, self.banner_hidden),
             "switchEffects": switch::effects(self.census()),
             "history": self.history,
@@ -284,6 +285,7 @@ impl Fay {
     }
 
     fn changed(&self, state: &State) {
+        state.tabs.save(state.store.root());
         Self::send(&self.emit, state.snapshot());
     }
 
@@ -516,6 +518,10 @@ impl Fay {
             history: None,
         };
         reattach(&mut state, terminals);
+        // 重开窗口时恢复上次打开的标签
+        state.tabs = ConversationTabs::load(state.store.root());
+        let State { tabs, views, .. } = &mut state;
+        tabs.sync(views.iter().map(|view| &view.task));
         // 侧栏的待办数和会话页的关联在打开窗口时就要有
         let store = state.store.clone();
         state.todo.reload_slack(&store);
