@@ -241,14 +241,24 @@ impl Tracker for Meegle {
         if reference.tracker != TrackerKind::Meegle {
             bail!("不是 Meegle 工作项：{}", reference.key());
         }
-        let found = self.call(&[
-            "workitem",
-            "get",
-            "--work-item-id",
-            &reference.id,
-            "--project-key",
-            &reference.space,
-        ])?;
+        let found = self
+            .call(&[
+                "workitem",
+                "get",
+                "--work-item-id",
+                &reference.id,
+                "--project-key",
+                &reference.space,
+            ])
+            // 已删除的单 CLI 报 WorkItemNotFound，其他失败原样返回
+            .map_err(|error| {
+                if format!("{error:#}").contains("WorkItemNotFound") {
+                    anyhow::Error::new(super::ItemNotFound)
+                        .context(format!("Meegle 工作项 {} 已经被删除", reference.id))
+                } else {
+                    error
+                }
+            })?;
         let attribute = &found["work_item_attribute"];
         let space = self.space(&reference.space).ok();
         // For custom types the detail call returns the type_key; URLs and todos use the api_name.
@@ -1295,6 +1305,25 @@ mod tests {
             .unwrap();
         assert!(detail.finished);
         assert_eq!(detail.item.stage.as_deref(), Some("Closed"));
+    }
+
+    #[test]
+    fn a_deleted_item_is_reported_as_not_found_and_other_failures_are_not() {
+        let (tracker, _) = meegle(ScriptedRunner::default().fail(
+            &["workitem", "get"],
+            r#"meegle 执行失败（exit status: 1）：{"data":null,"error":{"code":"SERVER_CALL_FAILED","message":"error=WorkItemNotFound,message=work item 24844628 was not found."}}"#,
+        ));
+        let error = tracker
+            .item(&ItemRef::new(TrackerKind::Meegle, "p_demo", "24844628"))
+            .unwrap_err();
+        assert!(super::super::is_not_found(&error));
+        let (tracker, _) = meegle(
+            ScriptedRunner::default().fail(&["workitem", "get"], "meegle 超过 30 秒没有返回"),
+        );
+        let error = tracker
+            .item(&ItemRef::new(TrackerKind::Meegle, "p_demo", "1"))
+            .unwrap_err();
+        assert!(!super::super::is_not_found(&error));
     }
 
     #[test]

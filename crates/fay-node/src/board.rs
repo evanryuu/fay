@@ -31,7 +31,7 @@ pub(crate) fn board_json(store: &Store) -> Value {
         .memories()
         .unwrap_or_default()
         .into_iter()
-        .filter(|memory| memory.archived_ms.is_none())
+        .filter(|memory| memory.archived_ms.is_none() && memory.deleted_ms.is_none())
         .map(|memory| {
             json!({
                 "key": memory.item.key(),
@@ -175,7 +175,9 @@ impl Fay {
         let fay = self.handle_clone();
         thread::spawn(move || {
             if board::refresh_status(&store, &trackers) {
-                fay.board_changed(&fay.lock());
+                let state = fay.lock();
+                fay.board_changed(&state);
+                fay.todos_changed(&state);
             }
         });
     }

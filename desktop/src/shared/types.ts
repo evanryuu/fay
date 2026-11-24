@@ -92,6 +92,8 @@ export interface WorkItemLink {
   title: string;
   url: string | null;
   slack_url: string | null;
+  /** 这张单在项目管理工具里已经被删除 */
+  deleted: boolean;
 }
 
 export interface SlackItem {

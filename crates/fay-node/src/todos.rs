@@ -71,6 +71,14 @@ impl TodoState {
 
     pub(crate) fn json(&self, store: &fay::storage::store::Store) -> Value {
         let watch = &self.slack_watch;
+        // 在项目管理工具里已经被删除的单，会话页标题栏标成已删除
+        let deleted: std::collections::HashSet<String> = store
+            .memories()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|memory| memory.deleted_ms.is_some())
+            .map(|memory| memory.item.key())
+            .collect();
         json!({
             "kind": "todos",
             "items": self.items.iter().map(|item| with_key(item, item.reference.key())).collect::<Vec<_>>(),
@@ -98,7 +106,12 @@ impl TodoState {
             "template": store.tracker_template(TrackerKind::Meegle).ok().flatten(),
             "linkCounts": self.index.counts,
             "links": self.index.by_task.iter().map(|(task, links)| {
-                (task.clone(), links.iter().map(|link| with_key(link, link.item.key())).collect::<Value>())
+                (task.clone(), links.iter().map(|link| {
+                    let key = link.item.key();
+                    let mut value = with_key(link, key.clone());
+                    value["deleted"] = Value::Bool(deleted.contains(&key));
+                    value
+                }).collect::<Value>())
             }).collect::<serde_json::Map<_, _>>(),
             "trackerLabels": TrackerKind::ALL.iter().map(|kind| (kind.key(), kind.label())).collect::<std::collections::BTreeMap<_, _>>(),
             "setup": todos::MEEGLE_SETUP,

@@ -127,6 +127,23 @@ impl ItemDetail {
     }
 }
 
+/// 工作项在项目管理工具里已经不存在（被删除）；和断网、没登录这类暂时读不到的情况分开
+#[derive(Debug)]
+pub struct ItemNotFound;
+
+impl std::fmt::Display for ItemNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("工作项已经被删除")
+    }
+}
+
+impl std::error::Error for ItemNotFound {}
+
+/// 读工作项失败是因为它已经被删除
+pub fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ItemNotFound>())
+}
+
 /// Writes reach shared team data, so every write states whether it really executes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteMode {
