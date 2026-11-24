@@ -112,6 +112,48 @@ fn agents_keep_running_after_the_window_disconnects_and_the_daemon_records_their
 }
 
 #[test]
+fn escape_that_stops_claude_ends_the_turn_but_escape_that_closes_a_menu_does_not() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let served = data.clone();
+    std::thread::spawn(move || fay::daemon::serve(&served));
+    let mut task = Task::new(
+        "Esc fixture".into(),
+        "test".into(),
+        root.path().into(),
+        AgentKind::Claude,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude_status.py"),
+    );
+    task.set_worktree(root.path().into());
+    task.start();
+    let (window, events) = connect(&data);
+    Store::open(&data).unwrap().save(&task).unwrap();
+    window.own().unwrap();
+    let terminal = window.launch(&task, palette()).unwrap();
+    wait(|| agent_event(&events).is_some_and(|e| matches!(e.event, Event::Running)));
+    wait(|| text(&terminal).contains("esc to interrupt"));
+
+    terminal.write(b"m").unwrap();
+    wait(|| text(&terminal).contains("MENU open"));
+    terminal.write(&[0x1b]).unwrap();
+    wait(|| text(&terminal).contains("esc to interrupt"));
+    std::thread::sleep(Duration::from_millis(3500));
+    while let Some(envelope) = agent_event(&events) {
+        assert!(
+            !matches!(envelope.event, Event::Interrupted),
+            "closing a menu leaves Claude working"
+        );
+    }
+
+    terminal.write(&[0x1b]).unwrap();
+    wait(|| {
+        agent_event(&events)
+            .is_some_and(|e| e.task_id == task.id() && matches!(e.event, Event::Interrupted))
+    });
+    terminal.shutdown();
+}
+
+#[test]
 fn shells_reach_the_requested_directory_and_report_their_exit() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");

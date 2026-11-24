@@ -91,8 +91,7 @@ struct Entry {
     phase: Phase,
     /// 用户在窗口里往输入框打过字、还没按回车：可能有没发出的草稿
     typed: Option<Instant>,
-    /// Codex 不报告「开始干活」，只能把用户按回车当作开始
-    codex: bool,
+    agent: AgentKind,
 }
 
 /// 通知过一次之后，等这个连接来取过一帧才再通知；隐藏的终端不取帧，也就只收到一次
@@ -272,12 +271,61 @@ impl Daemon {
             Input::Submit => {
                 entry.typed = None;
                 // 和窗口里 Task::record_input 的规则一致：Codex 按回车就算开始一轮，等 notify 报完成
-                if entry.codex && entry.phase.settled() && entry.phase != Phase::Waiting {
+                if entry.agent == AgentKind::Codex
+                    && entry.phase.settled()
+                    && entry.phase != Phase::Waiting
+                {
                     entry.phase = Phase::Running;
                 }
             }
             Input::Control => {}
         }
+    }
+
+    /// Claude 被打断时不发 Stop 钩子，会一直显示运行中；按键后几秒内底部的「esc to interrupt」消失了才算打断，关菜单的 Esc 不会让它消失
+    fn confirm_interrupt(self: &Arc<Self>, terminal: u64) {
+        let target = {
+            let state = self.state.lock().unwrap();
+            state
+                .terminals
+                .get(&terminal)
+                .filter(|entry| {
+                    entry.kind == Kind::Agent
+                        && entry.agent == AgentKind::Claude
+                        && entry.phase == Phase::Running
+                })
+                .map(|entry| (entry.task_id.clone(), entry.run, entry.terminal.clone()))
+        };
+        let Some((task_id, run, screen)) = target else {
+            return;
+        };
+        let daemon = Arc::downgrade(self);
+        thread::spawn(move || {
+            for _ in 0..6 {
+                thread::sleep(Duration::from_millis(500));
+                let Some(daemon) = daemon.upgrade() else {
+                    return;
+                };
+                let running = daemon
+                    .state
+                    .lock()
+                    .unwrap()
+                    .terminals
+                    .get(&terminal)
+                    .is_some_and(|entry| entry.phase == Phase::Running);
+                if !running || screen.closed() {
+                    return;
+                }
+                if !agent::claude_working(&screen.screen()) {
+                    daemon.dispatch(Envelope {
+                        task_id,
+                        run,
+                        event: Event::Interrupted,
+                    });
+                    return;
+                }
+            }
+        });
     }
 
     fn exit_when_idle(&self, path: &Path, _lock: fs::File) {
@@ -381,7 +429,7 @@ impl Daemon {
                     phase,
                 );
                 if let Some(entry) = state.terminals.get_mut(&id) {
-                    entry.codex = task.agent() == AgentKind::Codex;
+                    entry.agent = task.agent();
                 }
                 json!(id)
             }
@@ -454,6 +502,9 @@ impl Daemon {
             Request::Write { terminal, bytes } => {
                 self.note_input(terminal, Input::of(&bytes));
                 self.terminal(terminal)?.write(&bytes)?;
+                if matches!(bytes.as_slice(), [0x1b] | [0x03]) {
+                    self.confirm_interrupt(terminal);
+                }
                 Value::Null
             }
             Request::Paste { terminal, text } => {
@@ -683,7 +734,7 @@ impl Daemon {
             Phase::Starting,
         );
         if let Some(entry) = state.terminals.get_mut(&id) {
-            entry.codex = task.agent() == AgentKind::Codex;
+            entry.agent = task.agent();
         }
         if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade) {
             owner.send(&Incoming::Spawned {
@@ -766,7 +817,7 @@ impl Daemon {
                 watchers: Vec::new(),
                 phase,
                 typed: None,
-                codex: false,
+                agent: AgentKind::default(),
             },
         );
         let daemon = Arc::downgrade(self);
