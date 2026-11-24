@@ -28,6 +28,10 @@
   --warning: #e8930c;
   --danger: #e5484d;
   --selection: #b9d6fb;
+  /* 滚动条滑块：平时、鼠标停在滑块上、按住拖动；用带逗号的 rgba，终端的 xterm 不认空格写法 */
+  --scrollbar: rgba(0, 0, 0, 0.26);
+  --scrollbar-hover: rgba(0, 0, 0, 0.42);
+  --scrollbar-active: rgba(0, 0, 0, 0.52);
   --overlay: #00000014;
   --ansi-red: #e5484d;
   --ansi-green: #1f9d55;
@@ -78,6 +82,9 @@
   --warning: #f0a531;
   --danger: #f2555a;
   --selection: #2c4f80;
+  --scrollbar: rgba(255, 255, 255, 0.24);
+  --scrollbar-hover: rgba(255, 255, 255, 0.4);
+  --scrollbar-active: rgba(255, 255, 255, 0.5);
   --overlay: #00000066;
   --ansi-red: #f2555a;
   --ansi-green: #3fb26f;
@@ -160,6 +167,53 @@ body {
 
 ::selection {
   background: var(--selection);
+}
+
+/* 系统设成始终显示滚动条时（main.tsx 测出来后加 classic-scrollbars），换成 macOS 悬浮滚动条的样子：没有轨道和箭头，细的圆角滑块，只在鼠标停在可滚动区域上或正在滚动时出现；系统本来就是悬浮滚动条时不改，自定义样式会让它退回占位的滚动条 */
+.classic-scrollbars ::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+  background: transparent;
+}
+.classic-scrollbars ::-webkit-scrollbar-track,
+.classic-scrollbars ::-webkit-scrollbar-corner {
+  background: transparent;
+}
+.classic-scrollbars ::-webkit-scrollbar-button {
+  display: none;
+}
+.classic-scrollbars ::-webkit-scrollbar-thumb {
+  min-height: 32px;
+  min-width: 32px;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-color: transparent;
+  background-clip: padding-box;
+}
+/* 用 class 而不用 :hover：Chromium 在父元素悬停状态变化时不会重画自定义滚动条，class 由 main.tsx 维护 */
+.classic-scrollbars .scroll-hover::-webkit-scrollbar-thumb,
+.classic-scrollbars .is-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar);
+}
+/* 鼠标移到滑块上时变粗变深，方便拖 */
+.classic-scrollbars ::-webkit-scrollbar-thumb:hover {
+  border-width: 2px;
+  background-color: var(--scrollbar-hover);
+}
+.classic-scrollbars ::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-active);
+}
+
+/* 终端用 xterm 自己的滚动条，颜色在 terminals.ts 的主题里设，这里只改成同样的细圆角 */
+.xterm .xterm-scrollable-element > .scrollbar > .slider {
+  box-sizing: border-box;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+}
+.xterm .xterm-scrollable-element > .scrollbar > .slider:hover,
+.xterm .xterm-scrollable-element > .scrollbar > .slider.active {
+  border-width: 2px;
 }
 
 /* 输入法还没上屏的拼音：用终端自己的颜色加下划线，不用 xterm 默认的黑底白字 */
