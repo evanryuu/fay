@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Droplets, ExternalLink, Plus } from 'lucide-react';
+import { CircleCheck, Droplets, ExternalLink, Plus } from 'lucide-react';
 import type { Board, BoardChannel, Conversation, Snapshot, Todos } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
@@ -7,7 +7,7 @@ import { hex } from '../colors';
 import { shortAgo } from '../time';
 import { useDialogs } from '../components/dialogs';
 import { Button, cx } from '../components/ui';
-import { FREE_BAND, dropTarget, layout, slot } from './layout';
+import { FREE_BAND, dropTarget, layout, listed, slot } from './layout';
 import { CODE_BASE, Liquid, MAX_BALLS, MAX_GROUPS, MAX_REQUIREMENTS, MAX_SESSIONS, STATUS_CODE, type Colors, type DropStatus } from './liquid';
 
 /** 刚发过消息的连线亮这么久，带流动的光点 */
@@ -76,7 +76,14 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
   const [glFailed, setGlFailed] = useState(false);
   const reduced = useMemo(() => window.matchMedia('(prefers-reduced-motion: reduce)'), []);
 
-  const view = useMemo(() => layout(board, snapshot.tasks, size.width, size.height, now), [board, snapshot.tasks, size, now]);
+  const [showFinished, setShowFinished] = useState(false);
+  const view = useMemo(
+    () => layout(board, snapshot.tasks, size.width, size.height, now, showFinished),
+    [board, snapshot.tasks, size, now, showFinished],
+  );
+  const finishedCount = useMemo(() => listed(board, snapshot.tasks, now).filter((item) => item.finished).length, [board, snapshot.tasks, now]);
+  // 每次打开面板都去刷新需求状态，后台 5 分钟内刷新过就跳过
+  useEffect(() => fay.refreshBoard(), []);
   const visible = useMemo(() => [...view.groups.flatMap((group) => group.members), ...view.free], [view]);
   const shownIds = useMemo(() => new Set(visible.map((task) => task.id)), [visible]);
 
@@ -223,18 +230,27 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
       sessions.set([STATUS_CODE[status], channel && key ? hueOf(channel) : -1, 0, index * 1.37], index * 4);
       if (motion && (status === 'running' || status === 'waiting')) moving = true;
       const label = labels.current.get(task.id);
-      if (label) label.style.transform = `translate(${(point.x - label.offsetWidth / 2).toFixed(1)}px,${(point.y - label.offsetHeight / 2).toFixed(1)}px)`;
+      if (label) {
+        label.style.transform = `translate(${(point.x - label.offsetWidth / 2).toFixed(1)}px,${(point.y - label.offsetHeight / 2).toFixed(1)}px)`;
+        // 需求里的胶囊滚到自由区里就藏起来；不用 visibility，键盘还能聚焦到它并把它滚回来
+        const hidden = gi < FREE_GROUP && !(drag.current?.started && drag.current.id === task.id) && point.y + 25 > height - FREE_BAND;
+        label.style.opacity = hidden ? '0' : '';
+        label.style.pointerEvents = hidden ? 'none' : '';
+      }
     });
     for (const group of view.groups) {
       const title = titles.current.get(group.requirement.key);
       if (!title) continue;
       const firstRow = group.cy - scroll + 18 - (group.rows - 1) * 35;
       title.style.transform = `translate(${(group.cx - title.offsetWidth / 2).toFixed(1)}px,${(firstRow - 36 - title.offsetHeight).toFixed(1)}px)`;
+      const hidden = firstRow - 36 > height - FREE_BAND;
+      title.style.opacity = hidden ? '0' : '';
+      title.style.pointerEvents = hidden ? 'none' : '';
     }
     const seconds = (time - start.current) / 1000;
     if (liquid.current) {
       liquid.current.resize(width, height, scale);
-      liquid.current.draw({ balls, count, groups, sessions, time: seconds, motion }, colors.current);
+      liquid.current.draw({ balls, count, groups, sessions, time: seconds, motion, band: FREE_BAND * scale }, colors.current);
     }
     if (drawLinks(scale, motion)) moving = true;
     if (moving) raf.current = requestAnimationFrame(frame);
@@ -372,7 +388,9 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
       const box = stage.current!.getBoundingClientRect();
       const { view, size, scroll } = live.current;
       const target = dropTarget(view, released.clientX - box.left, released.clientY - box.top, size.height, scroll);
-      const from = live.current.board.assignments[id] ?? null;
+      // 隐藏的已完成需求里的会话画在自由区，从自由区拖回自由区不算移动
+      const assigned = live.current.board.assignments[id] ?? null;
+      const from = view.groups.some((group) => group.requirement.key === assigned) ? assigned : null;
       if (target !== undefined && target !== from) {
         fay.moveConversation(id, target).catch((failure: Error) => actions.showError(failure.message));
       }
@@ -430,6 +448,17 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
         <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border pr-3 pl-5">
           <h1 className="text-[13px] font-semibold">需求</h1>
           <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">把会话拖进需求，它就会带上需求的记忆；拖到下方变回自由水滴</span>
+          {finishedCount > 0 && (
+            <Button
+              size="sm"
+              selected={showFinished}
+              aria-pressed={showFinished}
+              onClick={() => setShowFinished((value) => !value)}
+            >
+              <CircleCheck className="size-4" />
+              已完成 {finishedCount}
+            </Button>
+          )}
           <Button size="sm" onClick={newTopic}>
             <Plus className="size-4" />
             新主题
@@ -482,7 +511,8 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
               >
                 <b className="block text-sm leading-snug font-semibold text-balance">{group.requirement.title}</b>
                 <span className="text-[11px] text-muted-foreground">
-                  {group.requirement.source} · {group.members.length + group.hidden} 个会话
+                  {group.requirement.finished ? '已完成' : group.requirement.source}
+                  {group.requirement.stage && !group.requirement.finished && ` · ${group.requirement.stage}`} · {group.members.length + group.hidden} 个会话
                   {group.hidden > 0 && `，另外 ${group.hidden} 个没画出来`}
                 </span>
               </button>
@@ -668,7 +698,9 @@ function RequirementDetail(props: { requirement: Board['requirements'][number]; 
     <aside aria-label="需求详情" className="flex w-[340px] shrink-0 flex-col gap-5 overflow-y-auto border-l border-border bg-sidebar p-5">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <span className="flex-1">
-          {requirement.source} · 第 {requirement.revision + 1} 版
+          {requirement.source}
+          {requirement.stage && ` · ${requirement.stage}`}
+          {requirement.finished && ' · 已完成'} · 第 {requirement.revision + 1} 版
         </span>
         {requirement.url && (
           <button type="button" onClick={() => fay.openExternal(requirement.url!)} className="flex items-center gap-1 text-info hover:underline">

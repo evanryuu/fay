@@ -151,7 +151,12 @@ export interface BoardRequirement {
   brief: string;
   notes: { at_ms: number; task_id: string; text: string }[];
   revision: number;
-  createdMs: number;
+  /** 这个时间之前算刚放上面板，还没有会话也显示 */
+  recentUntilMs: number;
+  /** 项目管理工具里的当前节点或状态 */
+  stage: string | null;
+  /** 流程已经走完，面板默认不显示 */
+  finished: boolean;
   /** 交给 Agent 的记忆全文 */
   text: string;
 }
@@ -297,6 +302,8 @@ export interface FayApi {
   createTopic(title: string, brief: string): Promise<string>;
   editRequirement(key: string, title: string, brief: string): Promise<void>;
   archiveTopic(key: string): Promise<void>;
+  /** 后台刷新需求在项目管理工具里的状态，5 分钟内刷新过就跳过 */
+  refreshBoard(): void;
   /** key 为 null 是放回自由区 */
   moveConversation(id: string, key: string | null): Promise<void>;
   /** 粘贴 Meegle 工作项链接放上面板，返回它的编号 */

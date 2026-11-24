@@ -308,6 +308,7 @@ impl Tracker for Meegle {
             },
             description,
             people,
+            finished: text(&attribute["work_item_status"]["key"]) == "end",
         })
     }
 
@@ -1267,6 +1268,7 @@ mod tests {
             .unwrap();
         assert_eq!(detail.item.title, "上传失败提示");
         assert_eq!(detail.item.stage.as_deref(), Some("PRD 产出"));
+        assert!(!detail.finished);
         assert_eq!(detail.description, "背景：没有提示");
         assert_eq!(detail.people.len(), 1);
         assert_eq!(detail.people[0].role, "Product Manager");
@@ -1274,6 +1276,25 @@ mod tests {
             detail.item.url.as_deref(),
             Some("https://meegle.example.com/demo/story/detail/1002")
         );
+    }
+
+    #[test]
+    fn a_closed_item_reads_as_finished_with_its_status_as_the_stage() {
+        const CLOSED: &str = r#"{
+            "work_item_attribute":{"work_item_name":"对话输入框自动补全加 Tab 按键提示","work_item_type":{"key":"story","name":"Requirement"},"work_item_status":{"key":"end","name":"Closed"},"role_members":[]},
+            "work_item_fields":[]
+        }"#;
+        let (tracker, _) = meegle(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], CLOSED)
+                .on(&["project", "search"], SPACE)
+                .on(&["meta-types"], TYPES),
+        );
+        let detail = tracker
+            .item(&ItemRef::new(TrackerKind::Meegle, "p_demo", "1004"))
+            .unwrap();
+        assert!(detail.finished);
+        assert_eq!(detail.item.stage.as_deref(), Some("Closed"));
     }
 
     #[test]

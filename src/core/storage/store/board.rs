@@ -38,6 +38,12 @@ pub struct Memory {
     /// 本地主题收起后不在面板上显示；Meegle 需求跟着会话走，不会收起
     #[serde(default)]
     pub archived_ms: Option<i64>,
+    /// 项目管理工具里的当前节点或状态，面板上显示用；不算记忆内容，变了不加 revision
+    #[serde(default)]
+    pub stage: Option<String>,
+    /// 项目管理工具里流程走完的时间（Fay 发现的时间），面板默认不显示已完成的需求
+    #[serde(default)]
+    pub finished_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +92,8 @@ impl Memory {
             revision: 0,
             created_ms: now_ms(),
             archived_ms: None,
+            stage: None,
+            finished_ms: None,
         }
     }
 }
@@ -161,6 +169,34 @@ impl Store {
         write_memory(&transaction, &memory)?;
         transaction.commit()?;
         Ok(memory)
+    }
+
+    /// 记下项目管理工具里的阶段和是否已完成；不加 revision，会话不会因此重新收到记忆。返回是否有变化
+    pub fn set_memory_status(
+        &self,
+        item: &ItemRef,
+        stage: Option<&str>,
+        finished: bool,
+    ) -> Result<bool> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut memory) = read_memory(&transaction, &item.key())? else {
+            return Ok(false);
+        };
+        let finished_ms = match (finished, memory.finished_ms) {
+            (true, Some(at)) => Some(at),
+            (true, None) => Some(now_ms()),
+            (false, _) => None,
+        };
+        let stage = stage.map(str::to_owned);
+        if memory.stage == stage && memory.finished_ms == finished_ms {
+            return Ok(false);
+        }
+        memory.stage = stage;
+        memory.finished_ms = finished_ms;
+        write_memory(&transaction, &memory)?;
+        transaction.commit()?;
+        Ok(true)
     }
 
     /// 把会话放进一个需求：没关联过就补一条关联，再把它设为这个会话的需求，原来的需求留作历史；None 是放回自由区

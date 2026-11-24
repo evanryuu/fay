@@ -137,6 +137,8 @@ struct State {
     external_changing: bool,
     external_status: String,
     history: Option<String>,
+    /// 上次去项目管理工具刷新需求状态的时间，避免每次打开面板都查一遍
+    board_checked: Option<std::time::Instant>,
 }
 
 impl State {
@@ -516,6 +518,7 @@ impl Fay {
             external_changing: true,
             external_status: "正在连接外部 Claude Code…".into(),
             history: None,
+            board_checked: None,
         };
         reattach(&mut state, terminals);
         // 重开窗口时恢复上次打开的标签
