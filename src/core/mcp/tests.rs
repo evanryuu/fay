@@ -424,3 +424,47 @@ fn orchestration_tools_reach_the_daemon_of_this_data_directory() {
     let (text, failed) = call(&h.server, "fay_read", json!({"task_id": "missing"}));
     assert!(failed && text.contains("找不到会话 missing"), "{text}");
 }
+
+#[test]
+fn the_conversation_lists_the_other_conversations_in_the_same_requirement() {
+    use crate::session::task::{AgentKind, Task};
+    let h = harness();
+    let store = &h.server.store;
+    let task = |title: &str| {
+        let task = Task::new(
+            title.into(),
+            String::new(),
+            "/projects/endless".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        store.save(&task).unwrap();
+        task
+    };
+    let topic = board::create_topic(store, "优化 albert e2e 测试", "").unwrap();
+    board::move_conversation(store, "task-1", Some(&topic.item)).unwrap();
+    let (text, _) = call(&h.server, "fay_conversation", json!({}));
+    assert!(text.contains("同一需求下没有其他会话"), "{text}");
+    let peer = task("跑 albert 的 e2e");
+    board::move_conversation(store, peer.id(), Some(&topic.item)).unwrap();
+    let mut archived = task("已经归档的");
+    board::move_conversation(store, archived.id(), Some(&topic.item)).unwrap();
+    archived.archive(crate::session::task::Closure::Archived);
+    store.save(&archived).unwrap();
+    task("别的需求里的会话");
+    let (text, _) = call(&h.server, "fay_conversation", json!({}));
+    assert!(
+        text.contains("「跑 albert 的 e2e」")
+            && text.contains(peer.id())
+            && text.contains("endless"),
+        "{text}"
+    );
+    assert!(
+        text.contains("fay_read") && text.contains("fay_send"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("已经归档的") && !text.contains("别的需求里的会话"),
+        "{text}"
+    );
+}

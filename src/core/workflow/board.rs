@@ -46,13 +46,33 @@ pub fn memory_text(memory: &Memory) -> String {
             text.push_str(&format!("- {}\n", note.text));
         }
     }
-    text.push_str("这段记忆同一需求下的会话共用。你定下了新的事项或有了进展时，用 mcp__fay__fay_requirement_note 记一句；");
+    text.push_str("这段记忆同一需求下的会话共用；同组还有哪些会话、它们在做什么，用 mcp__fay__fay_conversation 查看。你定下了新的事项或有了进展时，用 mcp__fay__fay_requirement_note 记一句；");
     if memory.item.tracker == TrackerKind::Local {
         text.push_str("这是本地主题，没有项目管理工具里的单，不用写评论。");
     } else {
         text.push_str("需求详情用 mcp__fay__fay_work_item 查。");
     }
     text
+}
+
+/// 同一个需求里的其他会话，最近有动静的在前；已归档的不算
+pub fn peers(store: &Store, task_id: &str) -> Vec<crate::session::task::Task> {
+    let assignments = store.assignments().unwrap_or_default();
+    let Some(key) = assignments
+        .iter()
+        .find(|(task, _)| task == task_id)
+        .map(|(_, key)| key.clone())
+    else {
+        return Vec::new();
+    };
+    let mut peers: Vec<_> = assignments
+        .into_iter()
+        .filter(|(task, item)| task != task_id && *item == key)
+        .filter_map(|(task, _)| store.task(&task).ok().flatten())
+        .filter(|task| !task.is_archived())
+        .collect();
+    peers.sort_by_key(|task| std::cmp::Reverse(task.last_activity_ms()));
+    peers
 }
 
 /// 会阻塞。每轮对话前调用：会话属于某个需求，而且这一版记忆它还没拿到过时返回全文，并记下已经给过；其余时候返回 None，不占上下文
