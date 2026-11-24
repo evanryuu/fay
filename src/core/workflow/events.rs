@@ -24,7 +24,7 @@ pub struct AgentOutcome {
 pub fn apply_agent_event(task: &mut Task, event: Event) -> AgentOutcome {
     let reindex = matches!(
         event,
-        Event::Completed | Event::Failed(_) | Event::Exited(_)
+        Event::Completed | Event::Failed(_) | Event::Exited(_) | Event::Interrupted
     );
     let refresh_preview = reindex || matches!(event, Event::Waiting);
     let applied = agent::apply(task, event);

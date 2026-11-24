@@ -25,6 +25,8 @@ pub enum Event {
     History(Box<Task>),
     Failed(String),
     Exited(bool),
+    /// 用户按 Esc 或 Ctrl-C 打断了 Claude 这一轮；Claude 被打断时不发 Stop 钩子，由后台服务看屏幕确认后补发
+    Interrupted,
     /// fay MCP 改了这个会话关联的工作项
     LinksChanged,
 }
@@ -63,6 +65,11 @@ pub fn apply(task: &mut Task, event: Event) -> Applied {
             task.transition(Status::Failed);
             applied.error = Some(error);
         }
+        Event::Interrupted => {
+            if task.status() == Status::Running {
+                task.transition(Status::Interrupted);
+            }
+        }
         Event::Exited(success) => {
             if !matches!(task.status(), Status::Completed | Status::Interrupted) {
                 task.transition(if success {
@@ -79,6 +86,11 @@ pub fn apply(task: &mut Task, event: Event) -> Applied {
     applied.waiting_started =
         !applied.completed && task.status() == Status::Waiting && before != Status::Waiting;
     applied
+}
+
+/// Claude 干活时底部状态栏带着「esc to interrupt」，停在输入框时没有；2.1.280 的转圈那一行已经不带这句了
+pub fn claude_working(screen: &[String]) -> bool {
+    screen.iter().any(|line| line.contains("esc to interrupt"))
 }
 
 pub fn discover(kind: AgentKind) -> Option<PathBuf> {
@@ -441,6 +453,42 @@ fn codex_cli_notification(events: &Path, notification: &Value) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_counts_as_working_only_while_its_status_bar_offers_esc_to_interrupt() {
+        let screen = |bar: &str| {
+            vec![
+                "✻ Stewing… (1m 6s · ↓ 5.5k tokens)".to_owned(),
+                "❯".to_owned(),
+                bar.to_owned(),
+            ]
+        };
+        assert!(claude_working(&screen(
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← for agents"
+        )));
+        assert!(!claude_working(&screen(
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents"
+        )));
+    }
+
+    #[test]
+    fn an_interrupt_only_ends_a_running_turn() {
+        let mut task = Task::new(
+            "发布".into(),
+            "任务".into(),
+            "/worktree".into(),
+            AgentKind::Claude,
+            "claude".into(),
+        );
+        task.start();
+        task.transition(Status::Running);
+        apply(&mut task, Event::Interrupted);
+        assert_eq!(task.status(), Status::Interrupted);
+        task.transition(Status::Running);
+        apply(&mut task, Event::Completed);
+        apply(&mut task, Event::Interrupted);
+        assert_eq!(task.status(), Status::Completed);
+    }
     #[test]
     fn codex_auxiliary_notifications_cannot_complete_or_replace_the_cli_session() {
         let dir = tempfile::tempdir().unwrap();

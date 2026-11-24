@@ -85,6 +85,7 @@ impl Phase {
             Event::Completed => Self::Completed,
             Event::Failed(_) => Self::Failed,
             Event::Exited(_) => Self::Exited,
+            Event::Interrupted if self == Self::Running => Self::Idle,
             _ => self,
         }
     }
