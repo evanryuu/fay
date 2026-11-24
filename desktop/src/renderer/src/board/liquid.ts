@@ -51,16 +51,21 @@ void main(){
   int g=0; float F=0.; for(int i=0;i<${MAX_GROUPS};i++){ if(acc[i]>F){F=acc[i];g=i;} }
   int si=-1; float S=0.; for(int i=0;i<${MAX_SESSIONS};i++){ if(sacc[i]>S){S=sacc[i];si=i;} }
   vec4 grp=uGroup[g]; vec3 tint=grp.rgb; float hot=grp.a;
-  // 需求之间和正在拖的胶囊靠近时融成一体：别的组的场强按 CROSS 打折计入，颜色按场强四次方加权，只在连接处渐变；自由区的会话互不相干，不参与
+  // 正在拖的胶囊和需求靠近时融成一体，颜色按场强四次方加权只在连接处渐变；不同需求互不相融，别的需求按 b³/a² 从本组扣掉，挨近处留一道圆润的缝而不是折痕
   if(F>0. && (g<${MAX_REQUIREMENTS} || g==${DRAG_GROUP})){
-    // CROSS 在两列间距最窄（380 像素）时试过 .35 到 .65，都能让静止的相邻需求保持分开，取中间留余量；设成 1 时它们之间会一直连着一道细颈
+    // CROSS 在两列间距最窄（380 像素）时试过 .35 到 .65，拖着的胶囊都要贴近到 20 像素左右才连上，取中间值
     const float CROSS=.5;
-    float top=F; float W=0.; float A=0.; float AW=0.; tint=vec3(0.); hot=0.;
+    // 拖着的胶囊只和最近的那个需求融合；要是让它和所有需求融合，它和需求的交界两边算法不同，会画出锯齿
+    int own=g;
+    if(g==${DRAG_GROUP}){ float m=-1.; for(int i=0;i<${MAX_REQUIREMENTS};i++){ if(acc[i]>m){m=acc[i];own=i;} } }
+    float top=F; float W=0.; float A=0.; float AW=0.; float R=0.; tint=vec3(0.); hot=0.;
     for(int i=0;i<${MAX_GROUPS};i++){
       if(i>=${MAX_REQUIREMENTS} && i!=${DRAG_GROUP}) continue;
-      float a=acc[i]; float r=a/top; float w=r*r*r*r; A+=a; AW+=a*w; W+=w; tint+=uGroup[i].rgb*w; hot+=uGroup[i].a*w;
+      float a=acc[i]; float r=a/top;
+      if(i!=own && i!=${DRAG_GROUP}){ R+=a*r*r; continue; }
+      float w=r*r*r*r; A+=a; AW+=a*w; W+=w; tint+=uGroup[i].rgb*w; hot+=uGroup[i].a*w;
     }
-    tint/=W; hot/=W; F=mix(AW/W,A,CROSS);
+    tint/=W; hot/=W; F=mix(AW/W,A,CROSS)-R;
   }
   float t=uTime;
   float outer=smoothstep(.30,.95,F)*(1.-smoothstep(.95,1.05,F));
