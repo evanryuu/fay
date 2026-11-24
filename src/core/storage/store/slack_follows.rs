@@ -63,7 +63,7 @@ impl Store {
         let before = follow.clone();
         let result = change(&mut follow);
         if follow != before {
-            if follow.waits.is_empty() && follow.queue.is_empty() {
+            if follow.waits.is_empty() && follow.queue.is_empty() && follow.muted.is_empty() {
                 transaction.execute("DELETE FROM slack_follows WHERE task_id=?1", [task_id])?;
             } else {
                 transaction.execute(

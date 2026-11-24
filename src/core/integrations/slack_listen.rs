@@ -40,6 +40,8 @@ pub fn stop() {
 
 /// 隔这么久把排队的回复送进停在输入框的会话
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+/// 隔这么久按会话所属的需求更新要转发的需求讨论串
+const SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 /// 后台服务的 Slack 线程：开着收取时优先实时接收，没有实时连接就每两分钟搜一次；待办或连接状态变了就调用 `changed`。
 /// 会话在等的回复由 `deliver(会话, 文字)` 送进去，会话正忙时返回 false，稍后再试；`archived` 说会话是不是已经归档
@@ -50,6 +52,7 @@ pub fn watch(
     archived: impl Fn(&str) -> bool,
 ) {
     let mut last_flush = Instant::now();
+    let mut last_sync: Option<Instant> = None;
     let mut watcher = Watcher::default();
     let mut live = Live::default();
     let mut last_search: Option<Instant> = None;
@@ -57,6 +60,16 @@ pub fn watch(
     let _ = store.set_slack_live(false, None);
     loop {
         // 关掉收取后已经排队的回复照样送、到期的等待照样清，所以放在开关判断之前
+        if last_sync.is_none_or(|at| at.elapsed() >= SYNC_INTERVAL) {
+            last_sync = Some(Instant::now());
+            if let Err(error) = slack_follow::sync_requirement_threads(
+                store,
+                now_seconds() as i64 * 1000,
+                &archived,
+            ) {
+                eprintln!("没能更新需求的 Slack 讨论串：{error:#}");
+            }
+        }
         if last_flush.elapsed() >= FLUSH_INTERVAL {
             last_flush = Instant::now();
             let now_ms = now_seconds() as i64 * 1000;

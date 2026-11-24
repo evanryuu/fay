@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ContextMenu, DropdownMenu } from 'radix-ui';
-import { ChevronDown, Copy, Ellipsis, FolderClosed, GitBranch, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
-import type { Conversation, Snapshot } from '@shared/types';
+import { ChevronDown, Copy, Ellipsis, FolderClosed, GitBranch, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
+import type { Conversation, SlackFollow, SlackWait, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
 import * as editors from '../editors';
@@ -10,7 +10,7 @@ import { ConversationDropdownItems } from './ConversationMenu';
 import { FilesPanel } from './FilesPanel';
 import { Split } from './Split';
 import { RowIndicator } from './status';
-import { Button, IconButton, Tip, menuContent, menuItem, menuLabel, menuSeparator } from './ui';
+import { Button, Hint, IconButton, Tip, cx, menuContent, menuItem, menuLabel, menuSeparator } from './ui';
 
 /** 每个会话自己的面板开关，切换会话后保持原样 */
 export interface Panels {
@@ -91,6 +91,68 @@ function LinkedItems({ task }: { task: Conversation }) {
         </span>
       ))}
     </div>
+  );
+}
+
+/** 标题栏右侧：这个会话在等哪些 Slack 回复，可以逐条停止；一条都没有时不占位置 */
+function SlackFollows({ task }: { task: Conversation }) {
+  const actions = useActions();
+  const [follow, setFollow] = useState<SlackFollow | null>(null);
+  const load = useCallback(() => {
+    fay.slackFollow(task.id).then(setFollow).catch(() => setFollow(null));
+  }, [task.id]);
+  useEffect(() => {
+    load();
+    // 回复和等待由后台服务改，这里隔一会儿读一次本地数据库
+    const timer = setInterval(load, 15_000);
+    return () => clearInterval(timer);
+  }, [load]);
+  if (!follow || follow.waits.length === 0) return null;
+  const name = (wait: SlackWait) => (wait.requirement ? `需求「${wait.requirement}」的讨论串` : `在${wait.place || ' Slack '}发出的消息`);
+  const until = (ms: number) => new Date(ms).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+  return (
+    <DropdownMenu.Root onOpenChange={(open) => open && load()}>
+      <Tip text="这个会话在等的 Slack 回复">
+        <DropdownMenu.Trigger asChild>
+          <Button size="sm" aria-label={`在等 ${follow.waits.length} 处 Slack 回复${follow.queued ? `，已收到 ${follow.queued} 条待送` : ''}`}>
+            <MessageSquareReply className="size-4 text-muted-foreground" />
+            {follow.waits.length}
+            {follow.queued > 0 && <Hint>{follow.queued}</Hint>}
+          </Button>
+        </DropdownMenu.Trigger>
+      </Tip>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content align="end" sideOffset={4} className={cx(menuContent, 'w-80')}>
+          <DropdownMenu.Label className={menuLabel}>收到的回复会在会话停在输入框时送进来</DropdownMenu.Label>
+          {!follow.enabled && <div className="px-2 py-1 text-xs text-warning">待办页的 Slack 收取没有打开，现在收不到回复</div>}
+          {follow.queued > 0 && <div className="px-2 py-1 text-xs">已收到 {follow.queued} 条，等会话空下来再送</div>}
+          {follow.waits.map((wait) => (
+            <DropdownMenu.Group key={`${wait.channel}:${wait.postedTs}`}>
+              <DropdownMenu.Separator className={menuSeparator} />
+              <div className="px-2 pt-1 text-[13px] break-words">{name(wait)}</div>
+              <div className="px-2 pb-1 text-xs text-muted-foreground">
+                {wait.expiresMs === null ? '跟着需求自动转发，会话离开需求时停止' : `${until(wait.expiresMs)} 之后不再等`}
+              </div>
+              <DropdownMenu.Item className={menuItem} aria-label={`在 Slack 中打开${name(wait)}`} onSelect={() => fay.openExternal(wait.link)}>
+                在 Slack 中打开
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                className={menuItem}
+                aria-label={`停止关注${name(wait)}`}
+                onSelect={() =>
+                  fay
+                    .stopSlackFollow(task.id, wait.channel, wait.postedTs)
+                    .then(load)
+                    .catch((failure: Error) => actions.showError(failure.message))
+                }
+              >
+                停止关注
+              </DropdownMenu.Item>
+            </DropdownMenu.Group>
+          ))}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
   );
 }
 
@@ -373,6 +435,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
           </span>
         )}
         <LinkedItems task={task} />
+        <SlackFollows task={task} />
         <div className="flex shrink-0 items-center gap-0.5">
           <IconButton
             label={panels.code ? '收起文件与编辑器' : '打开文件与编辑器'}

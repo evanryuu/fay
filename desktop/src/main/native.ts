@@ -47,6 +47,8 @@ export interface NativeFay {
   externalConfirmation(): string | null;
   toggleExternal(): Promise<string>;
   board(): string;
+  slackFollow(id: string): string;
+  stopSlackFollow(id: string, channel: string, postedTs: string): void;
   createTopic(title: string, brief: string): string;
   editRequirement(key: string, title: string, brief: string): void;
   archiveTopic(key: string): void;

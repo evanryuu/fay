@@ -256,6 +256,57 @@ impl Fay {
         Ok(notice.map(notice_json))
     }
 
+    /// 会话在等哪些 Slack 回复：每条等待的来源、链接、什么时候停，还有攒着没送的回复条数
+    #[napi]
+    pub fn slack_follow(&self, id: String) -> napi::Result<String> {
+        let state = self.lock();
+        let store = &state.store;
+        let follow = store.slack_follow(&id).map_err(error)?.unwrap_or_default();
+        let waits: Vec<Value> = follow
+            .waits
+            .iter()
+            .map(|wait| {
+                let requirement = wait.requirement.as_deref().map(|key| {
+                    ItemRef::parse_key(key)
+                        .and_then(|item| store.memory(&item).ok().flatten())
+                        .map_or_else(|| key.to_owned(), |memory| memory.title)
+                });
+                json!({
+                    "channel": wait.channel,
+                    "postedTs": wait.posted_ts,
+                    "place": wait.place,
+                    "link": wait.link,
+                    "requirement": requirement,
+                    "expiresMs": wait.requirement.is_none().then_some(wait.expires_ms),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "enabled": store.slack_watch().map(|watch| watch.enabled).unwrap_or(false),
+            "waits": waits,
+            "queued": follow.queue.len() + follow.skipped,
+        })
+        .to_string())
+    }
+
+    /// 界面上点「停止关注」：不再等这一条；需求的讨论串记下来，之后同步也不加回来
+    #[napi]
+    pub fn stop_slack_follow(
+        &self,
+        id: String,
+        channel: String,
+        posted_ts: String,
+    ) -> napi::Result<()> {
+        let state = self.lock();
+        fay::integrations::slack_follow::unregister(
+            &state.store,
+            &id,
+            Some((&channel, &posted_ts)),
+        )
+        .map_err(error)?;
+        Ok(())
+    }
+
     /// 打开或关闭 Slack 监听；失败时抛出 {title, body}
     #[napi]
     pub fn set_slack_watch(&self, enable: bool) -> napi::Result<()> {
