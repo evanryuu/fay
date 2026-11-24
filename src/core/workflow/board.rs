@@ -182,12 +182,18 @@ pub fn add_tracker_item(store: &Store, trackers: &Trackers, url: &str) -> Result
         .into_iter()
         .next()
         .with_context(|| format!("没有识别出工作项链接：{url}"))?;
-    if let Some(memory) = store.memory(&reference)? {
-        return Ok(memory);
-    }
     let tracker = trackers
         .get(reference.tracker)
         .with_context(|| format!("没有可用的 {}", reference.tracker.label()))?;
+    // 已经在面板上的原样返回；以前被标成已删除的重新读一次，读得到就恢复
+    if let Some(memory) = store.memory(&reference)? {
+        if memory.deleted_ms.is_none() {
+            return Ok(memory);
+        }
+        let detail = tracker.item(&reference)?;
+        store.set_memory_status(&reference, detail.item.stage.as_deref(), detail.finished)?;
+        return store.memory(&reference)?.context("这个需求已经不存在了");
+    }
     let detail = tracker.item(&reference)?;
     let mut memory = Memory::new(reference, &detail.item.title, detail.item.url.clone());
     memory.brief = clip(&detail.description, BRIEF_LIMIT);
@@ -216,12 +222,13 @@ pub fn refresh_status(store: &Store, trackers: &Trackers) -> bool {
     for memory in store.memories().unwrap_or_default() {
         let now = crate::session::task::now_ms();
         let on_board = assigned.contains(&memory.item.key()) || recent_until_ms(&memory) > now;
+        // 已完成或已删除的再查 REOPEN_WINDOW_MS，单子被重新打开或从回收站恢复时面板能跟着恢复
         let settled = memory
             .finished_ms
+            .or(memory.deleted_ms)
             .is_some_and(|at| at < now - REOPEN_WINDOW_MS);
         if memory.item.tracker == TrackerKind::Local
             || memory.archived_ms.is_some()
-            || memory.deleted_ms.is_some()
             || settled
             || !on_board
         {
@@ -389,6 +396,12 @@ mod tests {
         );
         assert_eq!(memory_hint(&store, "t1"), None);
         assert_eq!(store.memory(&item).unwrap().unwrap().revision, 0);
+        // 从回收站恢复后又读得到状态：删除标记去掉，记忆照常交给 Agent
+        store
+            .set_memory_status(&item, Some("PRD 产出"), false)
+            .unwrap();
+        assert!(store.memory(&item).unwrap().unwrap().deleted_ms.is_none());
+        assert!(memory_hint(&store, "t1").is_some());
     }
 
     #[test]
