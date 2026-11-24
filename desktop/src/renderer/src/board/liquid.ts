@@ -4,6 +4,8 @@ export const MAX_SESSIONS = 40;
 export const MAX_REQUIREMENTS = 48;
 export const FREE_SLOTS = 8;
 export const MAX_GROUPS = MAX_REQUIREMENTS + FREE_SLOTS;
+/** 正在拖动的胶囊没落进需求时用的组编号，它会和需求水滴融在一起 */
+export const DRAG_GROUP = MAX_GROUPS - 1;
 /** 每个会话 3 颗球、每个需求 2 颗球，按上限留够，不会有胶囊缺一截 */
 export const MAX_BALLS = MAX_SESSIONS * 3 + MAX_REQUIREMENTS * 2;
 /** 球的编号 = 组编号 + CODE_BASE ×（会话序号 + 1），必须大于 MAX_GROUPS */
@@ -49,6 +51,17 @@ void main(){
   int g=0; float F=0.; for(int i=0;i<${MAX_GROUPS};i++){ if(acc[i]>F){F=acc[i];g=i;} }
   int si=-1; float S=0.; for(int i=0;i<${MAX_SESSIONS};i++){ if(sacc[i]>S){S=sacc[i];si=i;} }
   vec4 grp=uGroup[g]; vec3 tint=grp.rgb; float hot=grp.a;
+  // 需求之间和正在拖的胶囊靠近时融成一体：别的组的场强按 CROSS 打折计入，颜色按场强四次方加权，只在连接处渐变；自由区的会话互不相干，不参与
+  if(F>0. && (g<${MAX_REQUIREMENTS} || g==${DRAG_GROUP})){
+    // CROSS 在两列间距最窄（380 像素）时试过 .35 到 .65，都能让静止的相邻需求保持分开，取中间留余量；设成 1 时它们之间会一直连着一道细颈
+    const float CROSS=.5;
+    float top=F; float W=0.; float A=0.; float AW=0.; tint=vec3(0.); hot=0.;
+    for(int i=0;i<${MAX_GROUPS};i++){
+      if(i>=${MAX_REQUIREMENTS} && i!=${DRAG_GROUP}) continue;
+      float a=acc[i]; float r=a/top; float w=r*r*r*r; A+=a; AW+=a*w; W+=w; tint+=uGroup[i].rgb*w; hot+=uGroup[i].a*w;
+    }
+    tint/=W; hot/=W; F=mix(AW/W,A,CROSS);
+  }
   float t=uTime;
   float outer=smoothstep(.30,.95,F)*(1.-smoothstep(.95,1.05,F));
   vec3 bg=uBg - outer*mix(.045,0.,uDark) + outer*tint*mix(0.,.10,uDark);
