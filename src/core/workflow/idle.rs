@@ -16,9 +16,35 @@ fn idle_stop_ms() -> i64 {
     IDLE_STOP_MS
 }
 
-/// 可以停掉 CLI：标签没开着、不是外部会话、停在输入框（没在干活也没在等授权）、超过空闲时限没有动静
-pub fn should_stop(task: &Task, tab_open: bool, now_ms: i64) -> bool {
-    !tab_open
+/// 停 CLI 之前要知道的会话情况：标签开没开着、是不是在等 Slack 回复、终端最后一屏
+pub struct Situation<'a> {
+    pub tab_open: bool,
+    pub waiting_for_slack: bool,
+    pub screen: &'a [String],
+}
+
+/// Claude Code 底部状态栏写着「3 shells」「2 shells still running」时还有后台命令在跑，停 CLI 会把它们一起杀掉
+pub fn background_shells(screen: &[String]) -> bool {
+    screen.iter().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words.windows(2).any(|pair| {
+            pair[0].parse::<u32>().is_ok_and(|count| count > 0)
+                && matches!(
+                    pair[1].trim_end_matches(|c: char| !c.is_alphanumeric()),
+                    "shell" | "shells"
+                )
+                && !words.contains(&"Ran")
+        })
+    })
+}
+
+/// 可以停掉 CLI：标签没开着、没在等 Slack 回复、不是派发出来的子任务（父会话可能还要给它发消息）、没有后台命令、
+/// 不是外部会话、停在输入框（没在干活也没在等授权）、超过空闲时限没有动静。窗口看到的状态可能落后，调用方停之前还要问一次后台服务
+pub fn should_stop(task: &Task, situation: &Situation, now_ms: i64) -> bool {
+    !situation.tab_open
+        && !situation.waiting_for_slack
+        && task.parent().is_none()
+        && !background_shells(situation.screen)
         && !task.is_external()
         && !task.is_archived()
         && matches!(
@@ -43,35 +69,89 @@ mod tests {
         )
     }
 
+    fn closed() -> Situation<'static> {
+        Situation {
+            tab_open: false,
+            waiting_for_slack: false,
+            screen: &[],
+        }
+    }
+
+    fn finished(mut task: Task) -> Task {
+        task.start();
+        task.transition(Status::Completed);
+        task
+    }
+
     #[test]
     fn only_long_idle_conversations_without_an_open_tab_are_stopped() {
-        let mut idle = task();
-        idle.start();
-        idle.transition(Status::Completed);
+        let idle = finished(task());
         let quiet = idle.last_activity_ms() + IDLE_STOP_MS;
-        assert!(should_stop(&idle, false, quiet));
+        assert!(should_stop(&idle, &closed(), quiet));
+        let open = Situation {
+            tab_open: true,
+            ..closed()
+        };
         assert!(
-            !should_stop(&idle, true, quiet),
+            !should_stop(&idle, &open, quiet),
             "an open tab keeps the CLI"
         );
+        let slack = Situation {
+            waiting_for_slack: true,
+            ..closed()
+        };
         assert!(
-            !should_stop(&idle, false, quiet - 1),
+            !should_stop(&idle, &slack, quiet),
+            "a Slack reply is still expected"
+        );
+        let footer = ["  auto mode on · 3 shells · esc to interrupt".to_string()];
+        let shells = Situation {
+            screen: &footer,
+            ..closed()
+        };
+        assert!(
+            !should_stop(&idle, &shells, quiet),
+            "background shells would be killed"
+        );
+        assert!(
+            !should_stop(&idle, &closed(), quiet - 1),
             "not idle long enough"
         );
-        let mut busy = task();
-        busy.start();
-        busy.transition(Status::Running);
-        assert!(!should_stop(
-            &busy,
-            false,
-            busy.last_activity_ms() + IDLE_STOP_MS
-        ));
-        let mut asking = task();
-        asking.start();
-        asking.transition(Status::Waiting);
+        let mut child = task();
+        child.set_parent("parent".into());
+        let child = finished(child);
+        let later = child.last_activity_ms() + IDLE_STOP_MS;
         assert!(
-            !should_stop(&asking, false, asking.last_activity_ms() + IDLE_STOP_MS),
-            "a permission question waits for the user"
+            !should_stop(&child, &closed(), later),
+            "the parent may still send it work"
+        );
+        for status in [Status::Running, Status::Waiting] {
+            let mut busy = task();
+            busy.start();
+            busy.transition(status);
+            let later = busy.last_activity_ms() + IDLE_STOP_MS;
+            assert!(
+                !should_stop(&busy, &closed(), later),
+                "{status:?} is left alone"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shell_count_in_the_claude_footer_is_recognised() {
+        let line = |text: &str| vec![text.to_string()];
+        assert!(background_shells(&line(
+            "Crunched for 1m 31s · done 10:27 AM · 2 shells still running"
+        )));
+        assert!(background_shells(&line(
+            "▸▸ auto mode on · 1 shell · ← for agents"
+        )));
+        assert!(!background_shells(&line(
+            "▸▸ auto mode on (shift+tab to cycle) · ← for agents"
+        )));
+        assert!(
+            !background_shells(&line("Ran 2 shell commands")),
+            "a past tool call is not a running shell"
         );
     }
 

@@ -193,11 +193,14 @@ impl Store {
             (false, _) => None,
         };
         let stage = stage.map(str::to_owned);
-        if memory.stage == stage && memory.finished_ms == finished_ms {
+        // 读得到状态就说明单子还在（比如从回收站恢复了），去掉删除标记
+        if memory.stage == stage && memory.finished_ms == finished_ms && memory.deleted_ms.is_none()
+        {
             return Ok(false);
         }
         memory.stage = stage;
         memory.finished_ms = finished_ms;
+        memory.deleted_ms = None;
         write_memory(&transaction, &memory)?;
         transaction.commit()?;
         Ok(true)

@@ -1,7 +1,7 @@
 //! Electron 窗口的会话控制器：持有数据库、写库线程、后台服务连接和全部会话，规则都来自 fay::workflow
 use fay::{
     agent::{self, Envelope, Event},
-    daemon::{Client, Kind, Notice, RemoteTerminal, TerminalInfo},
+    daemon::{Client, Kind, Notice, Phase, RemoteTerminal, TerminalInfo},
     document::Document,
     integrations::external::ClaudeEvent,
     session::{
@@ -781,14 +781,49 @@ impl Fay {
                 let now = fay::session::task::now_ms();
                 let open: BTreeSet<String> = state.tabs.ids().iter().cloned().collect();
                 let mut stopped = Vec::new();
-                let State { views, persist, .. } = &mut *state;
+                let State {
+                    views,
+                    persist,
+                    store,
+                    daemon,
+                    ..
+                } = &mut *state;
                 for view in views.iter_mut() {
-                    if view.running()
-                        && !view.archiving
-                        && idle::should_stop(&view.task, open.contains(view.task.id()), now)
-                    {
+                    let Some(terminal) = view
+                        .terminal
+                        .as_ref()
+                        .filter(|terminal| !terminal.closed() && !view.archiving)
+                    else {
+                        continue;
+                    };
+                    let id = view.task.id().to_owned();
+                    let screen = terminal.screen();
+                    let situation = idle::Situation {
+                        tab_open: open.contains(&id),
+                        waiting_for_slack: store
+                            .slack_follow(&id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|follow| !follow.waits.is_empty()),
+                        screen: &screen,
+                    };
+                    if !idle::should_stop(&view.task, &situation, now) {
+                        continue;
+                    }
+                    // 窗口里的状态可能落后：Codex 没有提交 hook，后台服务送进去的消息只改了后台服务那边的状态
+                    let idle_in_daemon = daemon.as_ref().is_ok_and(|client| {
+                        client.read(&id).is_ok_and(|progress| {
+                            matches!(
+                                progress.phase,
+                                Phase::Idle | Phase::Completed | Phase::Failed
+                            )
+                        })
+                    });
+                    if idle_in_daemon {
                         view.task.mark_idle_stopped();
                         persist.save(&view.task);
+                        // 不再接这一轮的事件，否则 CLI 退出会把会话标成未读的「已中断」
+                        view.run = None;
                         stopped.extend(view.terminal.take());
                     }
                 }
