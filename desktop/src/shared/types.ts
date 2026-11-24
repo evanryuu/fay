@@ -269,6 +269,8 @@ export interface FayApi {
   resize(id: string, cols: number, rows: number): void;
   /** lines 为正往上滚；row、col 从 0 开始 */
   wheel(key: string, lines: number, row: number, col: number, shift: boolean, alt: boolean, control: boolean): void;
+  /** 一次单击，行列从 0 开始；终端里的程序没打开鼠标模式时后台服务什么都不做 */
+  click(key: string, row: number, col: number): void;
   setPalette(foreground: number, background: number, ansi: number[]): void;
   openConversation(id: string, resume: boolean): void;
   resume(id: string): void;

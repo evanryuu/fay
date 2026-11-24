@@ -121,6 +121,7 @@ function registerIpc() {
   ipcMain.on('wheel', (_e, key: string, lines: number, row: number, col: number, shift: boolean, alt: boolean, control: boolean) =>
     terminal(key, () => fay?.wheel(key, lines, row, col, (shift ? 1 : 0) | (alt ? 2 : 0) | (control ? 4 : 0))),
   );
+  ipcMain.on('click', (_e, key: string, row: number, col: number) => terminal(key, () => fay?.click(key, row, col)));
   ipcMain.on('setPalette', (_e, fg: number, bg: number, ansi: number[]) => {
     fay?.setPalette(fg, bg, ansi);
     // 换后台服务会马上重启 Agent，CLI 启动时会问终端背景色；必须等界面发来真实的主题颜色之后再换

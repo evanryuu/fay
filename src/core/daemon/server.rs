@@ -486,6 +486,10 @@ impl Daemon {
                     .scroll_wheel(lines, row, col, shift, alt, control)?;
                 Value::Null
             }
+            Request::Click { terminal, row, col } => {
+                self.terminal(terminal)?.click(row, col)?;
+                Value::Null
+            }
             Request::SetPalette { terminal, palette } => {
                 self.terminal(terminal)?.set_palette(palette);
                 Value::Null
