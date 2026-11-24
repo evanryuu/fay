@@ -9,6 +9,7 @@ use std::{
 };
 
 mod board;
+mod history_files;
 mod slack_follows;
 mod slack_todos;
 mod work_items;
@@ -43,6 +44,7 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS external_events (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);")?;
         work_items::create_tables(&connection)?;
         board::create_tables(&connection)?;
+        history_files::create_tables(&connection)?;
         slack_todos::create_tables(&connection)?;
         slack_follows::create_tables(&connection)?;
         Ok(Self {

@@ -29,10 +29,11 @@ impl Discovery {
     }
 }
 
-pub fn discover() -> Result<Discovery> {
-    discover_in(
+pub fn discover(cache: &mut HistoryCache) -> Result<Discovery> {
+    discover_cached(
         &home("CLAUDE_CONFIG_DIR", ".claude"),
         &home("CODEX_HOME", ".codex"),
+        cache,
     )
 }
 
@@ -206,7 +207,111 @@ pub fn claude_event_task(home: &Path, id: &str, transcript: &Path, cwd: &Path) -
     task
 }
 
+/// 一个 Claude Code 历史文件读出来的内容。按文件大小和修改时间缓存在数据库里，文件没变就不再整份解析
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClaudeFile {
+    len: u64,
+    modified_ns: u64,
+    /// 对话实际所在的目录；恢复会话时的启动记录可能写错，有真正的对话时以对话里的为准
+    cwd: Option<String>,
+    has_dialogue: bool,
+    prompt: String,
+    custom_title: Option<String>,
+    ai_title: Option<String>,
+    /// 读到一半出错，读到的部分照样用，算一个读不了的会话
+    broken: bool,
+}
+
+/// 历史文件路径到读出来的内容
+pub type HistoryCache = BTreeMap<String, ClaudeFile>;
+
+/// 文件大小和修改时间（纳秒），用来判断缓存还能不能用
+fn stamp(path: &Path) -> Option<(u64, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((metadata.len(), modified.as_nanos() as u64))
+}
+
+/// 从头到尾读一个 Claude Code 历史文件；打不开时返回 None
+fn read_claude(path: &Path, id: &str, (len, modified_ns): (u64, u64)) -> Option<ClaudeFile> {
+    let file = fs::File::open(path).ok()?;
+    let mut broken = false;
+    let mut cwd = None;
+    let mut conversation_cwd = None;
+    let mut has_dialogue = false;
+    let mut prompt = String::new();
+    let mut custom_title = None;
+    let mut ai_title = None;
+    // Titles may appear anywhere after a resumed turn, so stream the complete history.
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            broken = true;
+            break;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value["isSidechain"] == true
+            || value["sessionId"]
+                .as_str()
+                .is_some_and(|session| session != id)
+        {
+            continue;
+        }
+        if let Some(title) = value["customTitle"].as_str() {
+            custom_title = Some(title.to_owned());
+        }
+        if let Some(title) = value["aiTitle"].as_str() {
+            ai_title = Some(title.to_owned());
+        }
+        if value["sessionId"] == id {
+            let content = &value["message"]["content"];
+            if matches!(value["type"].as_str(), Some("user" | "assistant"))
+                && value["isMeta"] != true
+                && (content.as_str().is_some_and(|text| !text.trim().is_empty())
+                    || content.as_array().is_some_and(|parts| !parts.is_empty()))
+            {
+                has_dialogue = true;
+            }
+            if cwd.is_none() {
+                cwd = value["cwd"].as_str().map(str::to_owned);
+            }
+            if matches!(value["type"].as_str(), Some("user" | "assistant"))
+                && value["isMeta"] != true
+                && let Some(path) = value["cwd"].as_str().filter(|path| !path.is_empty())
+            {
+                // Resume startup records may contain the wrong launch directory.
+                // Only actual primary dialogue can supersede the original fallback.
+                conversation_cwd = Some(path.to_owned());
+            }
+            if prompt.is_empty() && value["type"] == "user" && value["isMeta"] != true {
+                prompt = message(&value["message"]["content"]);
+            }
+        }
+    }
+    Some(ClaudeFile {
+        len,
+        modified_ns,
+        cwd: conversation_cwd.or(cwd),
+        has_dialogue,
+        prompt,
+        custom_title,
+        ai_title,
+        broken,
+    })
+}
+
+/// 不带缓存，每个文件都重新读；测试用
 pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
+    discover_cached(claude_home, codex_home, &mut HistoryCache::new())
+}
+
+/// `cache` 里大小和修改时间都对得上的文件不再解析，读完后换成这次见到的文件
+pub fn discover_cached(
+    claude_home: &Path,
+    codex_home: &Path,
+    cache: &mut HistoryCache,
+) -> Result<Discovery> {
     let mut discovery = Discovery {
         sessions: vec![],
         skipped: 0,
@@ -214,6 +319,7 @@ pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
     let mut seen = BTreeSet::new();
     let mut claude_files = vec![];
     files(&claude_home.join("projects"), 2, &mut claude_files);
+    let mut kept = HistoryCache::new();
     for path in claude_files {
         let Some(id) = path
             .file_stem()
@@ -222,87 +328,46 @@ pub fn discover_in(claude_home: &Path, codex_home: &Path) -> Result<Discovery> {
         else {
             continue;
         };
-        let Ok(file) = fs::File::open(&path) else {
+        let key = path.to_string_lossy().into_owned();
+        let stamp = stamp(&path);
+        let cached = cache
+            .get(&key)
+            .filter(|file| stamp == Some((file.len, file.modified_ns)));
+        let Some(file) = cached.cloned().or_else(|| read_claude(&path, id, stamp?)) else {
             discovery.skipped += 1;
             continue;
         };
-        let mut cwd = None;
-        let mut conversation_cwd = None;
-        let mut has_dialogue = false;
-        let mut prompt = String::new();
-        let mut custom_title = None;
-        let mut ai_title = None;
-        // Titles may appear anywhere after a resumed turn, so stream the complete history.
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else {
-                discovery.skipped += 1;
-                break;
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if value["isSidechain"] == true
-                || value["sessionId"]
-                    .as_str()
-                    .is_some_and(|session| session != id)
-            {
-                continue;
-            }
-            if let Some(title) = value["customTitle"].as_str() {
-                custom_title = Some(title.to_owned());
-            }
-            if let Some(title) = value["aiTitle"].as_str() {
-                ai_title = Some(title.to_owned());
-            }
-            if value["sessionId"] == id {
-                let content = &value["message"]["content"];
-                if matches!(value["type"].as_str(), Some("user" | "assistant"))
-                    && value["isMeta"] != true
-                    && (content.as_str().is_some_and(|text| !text.trim().is_empty())
-                        || content.as_array().is_some_and(|parts| !parts.is_empty()))
-                {
-                    has_dialogue = true;
-                }
-                if cwd.is_none() {
-                    cwd = value["cwd"].as_str().map(str::to_owned);
-                }
-                if matches!(value["type"].as_str(), Some("user" | "assistant"))
-                    && value["isMeta"] != true
-                    && let Some(path) = value["cwd"].as_str().filter(|path| !path.is_empty())
-                {
-                    // Resume startup records may contain the wrong launch directory.
-                    // Only actual primary dialogue can supersede the original fallback.
-                    conversation_cwd = Some(path.to_owned());
-                }
-                if prompt.is_empty() && value["type"] == "user" && value["isMeta"] != true {
-                    prompt = message(&value["message"]["content"]);
-                }
-            }
+        kept.insert(key, file.clone());
+        if file.broken {
+            discovery.skipped += 1;
         }
         // Startup metadata and abandoned CLI sessions cannot be resumed as conversations.
-        if !has_dialogue {
+        if !file.has_dialogue {
             continue;
         }
-        let Some(cwd) = conversation_cwd.or(cwd) else {
+        let Some(cwd) = file.cwd else {
             discovery.skipped += 1;
             continue;
         };
-        let title = custom_title
+        let title = file
+            .custom_title
             .as_deref()
-            .or(ai_title.as_deref())
-            .unwrap_or(&prompt);
+            .or(file.ai_title.as_deref())
+            .unwrap_or(&file.prompt);
         let mut task = native_task(
             AgentKind::Claude,
             id,
             Path::new(&cwd),
             title,
-            &prompt,
+            &file.prompt,
             &path,
             claude_home,
         );
-        task.native_title = custom_title;
+        task.native_title = file.custom_title;
         discovery.sessions.push((task, modified(&path)));
     }
+    // 已经删掉的历史文件不再记着
+    *cache = kept;
     let database = fs::read_dir(codex_home)
         .into_iter()
         .flatten()
@@ -519,7 +584,40 @@ pub fn repository_for(directory: &Path) -> Option<PathBuf> {
         .map(|location| location.0)
 }
 
+/// 先并行查出每个目录的仓库根和 Git 公共目录：几百个目录一个个跑 git 要好几秒
+fn rev_parse_all(directories: &[PathBuf]) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let unique: Vec<&PathBuf> = directories
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(BTreeMap::new());
+    std::thread::scope(|scope| {
+        for _ in 0..unique.len().min(8) {
+            scope.spawn(|| {
+                while let Some(directory) =
+                    unique.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let output = git_output(
+                        directory,
+                        &[
+                            "rev-parse",
+                            "--show-toplevel",
+                            "--path-format=absolute",
+                            "--git-common-dir",
+                        ],
+                    );
+                    results.lock().unwrap().insert((*directory).clone(), output);
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap()
+}
+
 fn project_locations(directories: &[PathBuf]) -> BTreeMap<PathBuf, Option<(PathBuf, PathBuf)>> {
+    let parsed = rev_parse_all(directories);
     let mut repositories = BTreeMap::new();
     let mut common_roots = BTreeMap::<PathBuf, PathBuf>::new();
     let mut registered = Vec::<(PathBuf, PathBuf)>::new();
@@ -528,16 +626,8 @@ fn project_locations(directories: &[PathBuf]) -> BTreeMap<PathBuf, Option<(PathB
             continue;
         }
         let repository = (|| {
-            let output = git_output(
-                directory,
-                &[
-                    "rev-parse",
-                    "--show-toplevel",
-                    "--path-format=absolute",
-                    "--git-common-dir",
-                ],
-            )?;
-            let output = String::from_utf8_lossy(&output);
+            let output = parsed.get(directory)?.as_ref()?;
+            let output = String::from_utf8_lossy(output);
             let mut lines = output.lines();
             let checkout = PathBuf::from(lines.next()?);
             let common = PathBuf::from(lines.next()?);
@@ -652,6 +742,35 @@ mod tests {
             .find(|(task, _)| task.session() == Some(id))
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn unchanged_history_files_come_from_the_cache_and_changed_ones_are_read_again() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let claude = root.join("claude");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let id = conversation(&claude, &folder);
+        let mut cache = HistoryCache::new();
+        discover_cached(&claude, &root.join("codex"), &mut cache).unwrap();
+        assert_eq!(cache.len(), 1);
+        // 文件没变：用缓存里的内容，不重新解析
+        let key = cache.keys().next().unwrap().clone();
+        cache.get_mut(&key).unwrap().prompt = "缓存里的内容".into();
+        let discovery = discover_cached(&claude, &root.join("codex"), &mut cache).unwrap();
+        assert_eq!(task_for(&discovery, &id).prompt(), "缓存里的内容");
+        // 文件变了：重新读
+        let path = PathBuf::from(&key);
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("{}\n", json!({"type":"assistant","sessionId":id,"cwd":folder,"message":{"role":"assistant","content":"好的"}})));
+        fs::write(&path, text).unwrap();
+        let discovery = discover_cached(&claude, &root.join("codex"), &mut cache).unwrap();
+        assert_eq!(task_for(&discovery, &id).prompt(), "Keep this conversation");
+        // 文件删了：缓存里也去掉
+        fs::remove_file(&path).unwrap();
+        discover_cached(&claude, &root.join("codex"), &mut cache).unwrap();
+        assert!(cache.is_empty());
     }
 
     #[test]

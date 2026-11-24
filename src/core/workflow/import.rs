@@ -40,7 +40,10 @@ impl Scan {
 
 /// 会阻塞
 pub fn scan(store: &Store) -> anyhow::Result<Scan> {
-    let discovered = history::discover()?;
+    // 没变过的历史文件用上次读出的内容，缓存读写失败只是这次慢一点
+    let mut cache = store.history_cache().unwrap_or_default();
+    let discovered = history::discover(&mut cache)?;
+    let _ = store.save_history_cache(&cache);
     let added = store.import_conversations(discovered.sessions())?;
     let mut tasks = store.load_snapshot()?;
     history::resolve_locations(&mut tasks);
