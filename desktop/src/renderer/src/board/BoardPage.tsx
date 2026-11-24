@@ -8,7 +8,7 @@ import { shortAgo } from '../time';
 import { useDialogs } from '../components/dialogs';
 import { Button, cx } from '../components/ui';
 import { FREE_BAND, dropTarget, layout, listed, slot } from './layout';
-import { CODE_BASE, Liquid, MAX_BALLS, MAX_GROUPS, MAX_REQUIREMENTS, MAX_SESSIONS, STATUS_CODE, type Colors, type DropStatus } from './liquid';
+import { CODE_BASE, DRAG_GROUP, Liquid, MAX_BALLS, MAX_GROUPS, MAX_REQUIREMENTS, MAX_SESSIONS, STATUS_CODE, type Colors, type DropStatus } from './liquid';
 
 /** 刚发过消息的连线亮这么久，带流动的光点 */
 const LIVE_MS = 2400;
@@ -218,7 +218,7 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
       if (!point) return;
       let gi: number;
       const key = live.current.board.assignments[task.id];
-      if (drag.current?.started && drag.current.id === task.id) gi = hover ? (groupIndex.get(hover) ?? FREE_GROUP + 7) : FREE_GROUP + 7;
+      if (drag.current?.started && drag.current.id === task.id) gi = hover ? (groupIndex.get(hover) ?? DRAG_GROUP) : DRAG_GROUP;
       else gi = key && groupIndex.has(key) ? groupIndex.get(key)! : FREE_GROUP + Math.min(6, view.free.indexOf(task));
       if (gi >= FREE_GROUP) groups.set([...colors.current.free, 0], gi * 4);
       const code = gi + CODE_BASE * (index + 1);
