@@ -197,6 +197,7 @@ function registerIpc() {
   handle('addTrackerRequirement', (url: string) => controller().addTrackerRequirement(url));
   handle('todos', () => JSON.parse(controller().todos()));
   ipcMain.on('openTodos', () => fay?.openTodos());
+  ipcMain.on('refreshBoard', () => fay?.refreshBoard());
   ipcMain.on('refreshTodos', () => fay?.refreshTodos());
   handle('setTrackerSite', (typed: string) => {
     const json = controller().setTrackerSite(typed);

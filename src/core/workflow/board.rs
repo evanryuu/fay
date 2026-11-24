@@ -11,6 +11,8 @@ const BRIEF_LIMIT: usize = 600;
 pub const NOTE_LIMIT: usize = 120;
 /// 记忆里最近几条进展交给 Agent
 const NOTES_SHOWN: usize = 5;
+/// 刚放上面板的需求即使还没有会话也显示这么久
+const FRESH_MS: i64 = 7 * 86_400_000;
 
 fn clip(text: &str, limit: usize) -> String {
     let text = text.trim();
@@ -185,7 +187,52 @@ pub fn add_tracker_item(store: &Store, trackers: &Trackers, url: &str) -> Result
     let detail = tracker.item(&reference)?;
     let mut memory = Memory::new(reference, &detail.item.title, detail.item.url.clone());
     memory.brief = clip(&detail.description, BRIEF_LIMIT);
+    memory.stage = detail.item.stage.clone();
+    memory.finished_ms = detail.finished.then(crate::session::task::now_ms);
     store.ensure_memory(&memory)
+}
+
+/// 已完成的需求再查这么久，单子被重新打开时面板能跟着恢复
+const REOPEN_WINDOW_MS: i64 = 14 * 86_400_000;
+
+/// 过了这个时间就不算刚放上面板；之前即使还没有会话也照样显示
+pub fn recent_until_ms(memory: &Memory) -> i64 {
+    memory.created_ms + FRESH_MS
+}
+
+/// 会阻塞。从项目管理工具读面板上需求的阶段，走完流程的记成已完成、重新打开的恢复；读不到的跳过。返回是否有需求变了
+pub fn refresh_status(store: &Store, trackers: &Trackers) -> bool {
+    let assigned: std::collections::HashSet<String> = store
+        .assignments()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect();
+    let mut changed = false;
+    for memory in store.memories().unwrap_or_default() {
+        let now = crate::session::task::now_ms();
+        let on_board = assigned.contains(&memory.item.key()) || recent_until_ms(&memory) > now;
+        let settled = memory
+            .finished_ms
+            .is_some_and(|at| at < now - REOPEN_WINDOW_MS);
+        if memory.item.tracker == TrackerKind::Local
+            || memory.archived_ms.is_some()
+            || settled
+            || !on_board
+        {
+            continue;
+        }
+        let Some(detail) = trackers
+            .get(memory.item.tracker)
+            .and_then(|tracker| tracker.item(&memory.item).ok())
+        else {
+            continue;
+        };
+        changed |= store
+            .set_memory_status(&memory.item, detail.item.stage.as_deref(), detail.finished)
+            .unwrap_or(false);
+    }
+    changed
 }
 
 /// 会阻塞。Meegle 需求还没有底稿时用需求描述补上；读不到就保持空，不影响会话
@@ -202,6 +249,7 @@ pub fn fill_brief(store: &Store, trackers: &Trackers, item: &ItemRef) {
     else {
         return;
     };
+    let _ = store.set_memory_status(item, detail.item.stage.as_deref(), detail.finished);
     let brief = clip(&detail.description, BRIEF_LIMIT);
     if !brief.is_empty() {
         let _ = store.update_memory(item, |memory| {
@@ -267,6 +315,51 @@ mod tests {
                 .unwrap()
                 .archived_ms
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn tracker_status_updates_the_board_without_resending_the_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let item = ItemRef::new(TrackerKind::Meegle, "p", "1");
+        store
+            .ensure_memory(&Memory::new(item.clone(), "需求", None))
+            .unwrap();
+        move_conversation(&store, "t1", Some(&item)).unwrap();
+        assert!(memory_hint(&store, "t1").is_some());
+        assert!(
+            store
+                .set_memory_status(&item, Some("PRD 产出"), false)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_memory_status(&item, Some("PRD 产出"), false)
+                .unwrap(),
+            "same status is not rewritten"
+        );
+        assert!(
+            store
+                .set_memory_status(&item, Some("Closed"), true)
+                .unwrap()
+        );
+        let memory = store.memory(&item).unwrap().unwrap();
+        assert_eq!(memory.stage.as_deref(), Some("Closed"));
+        let finished = memory.finished_ms.unwrap();
+        store
+            .set_memory_status(&item, Some("Closed"), true)
+            .unwrap();
+        assert_eq!(
+            store.memory(&item).unwrap().unwrap().finished_ms,
+            Some(finished),
+            "the first finish time is kept"
+        );
+        assert_eq!(memory.revision, 0);
+        assert_eq!(
+            memory_hint(&store, "t1"),
+            None,
+            "a status change is not a memory change"
         );
     }
 

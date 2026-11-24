@@ -35,6 +35,7 @@ impl Tracker for FakeMeegle {
             item: work_item(&reference.id, "已有需求"),
             description: "背景：已有".into(),
             people: vec![],
+            finished: false,
         })
     }
     fn resolve_url(&self, url: &str) -> Result<Option<ItemRef>> {

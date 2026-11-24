@@ -73,6 +73,7 @@ const api: FayApi = {
   createTopic: (title, brief) => call('createTopic', title, brief),
   editRequirement: (key, title, brief) => call('editRequirement', key, title, brief),
   archiveTopic: (key) => call('archiveTopic', key),
+  refreshBoard: () => ipcRenderer.send('refreshBoard'),
   moveConversation: (id, key) => call('moveConversation', id, key),
   addTrackerRequirement: (url) => call('addTrackerRequirement', url),
   todos: () => call('todos'),

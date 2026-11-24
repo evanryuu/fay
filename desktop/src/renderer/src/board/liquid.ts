@@ -26,7 +26,7 @@ in vec2 p; void main(){ gl_Position=vec4(p,0.,1.); }`;
 
 const FRAGMENT = `#version 300 es
 precision highp float;
-uniform vec2 uRes; uniform float uTime; uniform int uCount; uniform float uScale; uniform float uMotion;
+uniform vec2 uRes; uniform float uTime; uniform int uCount; uniform float uScale; uniform float uMotion; uniform float uBand;
 uniform vec4 uBall[${MAX_BALLS}];
 uniform vec4 uGroup[${MAX_GROUPS}];
 uniform vec4 uSess[${MAX_SESSIONS}];
@@ -43,6 +43,7 @@ void main(){
     if(i>=uCount) break;
     vec4 b=uBall[i]; vec2 d=p-b.xy; float f=b.z*b.z/(dot(d,d)+1.);
     float code=b.w; int g=int(mod(code,${CODE_BASE}.)+.5); int s=int(floor(code/${CODE_BASE}.)+.5)-1;
+    if(p.y<uBand && g<${MAX_REQUIREMENTS}) continue;
     acc[g]+=f; if(s>=0) sacc[s]+=f;
   }
   int g=0; float F=0.; for(int i=0;i<${MAX_GROUPS};i++){ if(acc[i]>F){F=acc[i];g=i;} }
@@ -96,6 +97,8 @@ export interface Frame {
   sessions: Float32Array;
   time: number;
   motion: boolean;
+  /** 底部自由区的高度（设备像素）；需求的水滴画到这里就截断，不压住自由区 */
+  band: number;
 }
 
 export class Liquid {
@@ -127,7 +130,7 @@ export class Liquid {
     const position = gl.getAttribLocation(program, 'p');
     gl.enableVertexAttribArray(position);
     gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
-    for (const name of ['uRes', 'uTime', 'uCount', 'uScale', 'uMotion', 'uBall', 'uGroup', 'uSess', 'uHue', 'uStat', 'uBg', 'uChip', 'uDark']) {
+    for (const name of ['uRes', 'uTime', 'uCount', 'uScale', 'uMotion', 'uBand', 'uBall', 'uGroup', 'uSess', 'uHue', 'uStat', 'uBg', 'uChip', 'uDark']) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
     }
   }
@@ -150,6 +153,7 @@ export class Liquid {
     gl.uniform1i(u.uCount, frame.count);
     gl.uniform1f(u.uScale, this.scale);
     gl.uniform1f(u.uMotion, frame.motion ? 1 : 0);
+    gl.uniform1f(u.uBand, frame.band);
     gl.uniform4fv(u.uBall, frame.balls);
     gl.uniform4fv(u.uGroup, frame.groups);
     gl.uniform4fv(u.uSess, frame.sessions);

@@ -10,8 +10,6 @@ export const FREE_SHOWN = 8;
 export const FREE_BAND = 128;
 /** 自由区只放最近有动静的会话 */
 const FREE_RECENT_MS = 3 * 86_400_000;
-/** 刚放上面板的 Meegle 需求即使还没有会话也显示这么久 */
-const FRESH_MS = 7 * 86_400_000;
 const TOP = 56;
 const ROW = 70;
 const COL = 172;
@@ -47,15 +45,28 @@ function lively(task: Conversation, now: number): boolean {
   );
 }
 
-export function layout(board: Board, tasks: Conversation[], width: number, viewport: number, now: number): Layout {
-  const open = tasks.filter((task) => !task.archived);
+/** 没归档的会话按所属需求分组 */
+function membersOf(board: Board, open: Conversation[]): Map<string, Conversation[]> {
   const members = new Map<string, Conversation[]>();
   for (const task of open) {
     const key = board.assignments[task.id];
     if (key) members.set(key, [...(members.get(key) ?? []), task]);
   }
-  const shown = board.requirements
-    .filter((requirement) => requirement.local || members.has(requirement.key) || now - requirement.createdMs < FRESH_MS)
+  return members;
+}
+
+/** 该上面板的需求（本地主题、有会话的、刚放上来的），不管完成没有 */
+export function listed(board: Board, tasks: Conversation[], now: number): BoardRequirement[] {
+  const members = membersOf(board, tasks.filter((task) => !task.archived));
+  return board.requirements.filter((requirement) => requirement.local || members.has(requirement.key) || now < requirement.recentUntilMs);
+}
+
+/** showFinished 为 false 时不画流程已经走完的需求，里面的会话按自由会话处理 */
+export function layout(board: Board, tasks: Conversation[], width: number, viewport: number, now: number, showFinished: boolean): Layout {
+  const open = tasks.filter((task) => !task.archived);
+  const members = membersOf(board, open);
+  const shown = listed(board, tasks, now)
+    .filter((requirement) => showFinished || !requirement.finished)
     .slice(0, MAX_REQUIREMENTS);
   const shownKeys = new Set(shown.map((requirement) => requirement.key));
   let budget = MAX_SESSIONS;

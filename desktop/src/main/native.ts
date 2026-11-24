@@ -50,6 +50,7 @@ export interface NativeFay {
   createTopic(title: string, brief: string): string;
   editRequirement(key: string, title: string, brief: string): void;
   archiveTopic(key: string): void;
+  refreshBoard(): void;
   moveConversation(id: string, key: string | null): void;
   addTrackerRequirement(url: string): Promise<string>;
   todos(): string;

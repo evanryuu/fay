@@ -97,6 +97,9 @@ pub struct ItemDetail {
     pub item: WorkItem,
     pub description: String,
     pub people: Vec<Person>,
+    /// 流程已经走完；Meegle 里是状态 key 为 end 的工作项
+    #[serde(default)]
+    pub finished: bool,
 }
 
 impl ItemDetail {
@@ -205,6 +208,7 @@ mod tests {
                 name: "Alice".into(),
                 email: None,
             }],
+            finished: false,
         };
         let brief = detail.brief();
         assert!(brief.starts_with("# 上传失败提示\n"));

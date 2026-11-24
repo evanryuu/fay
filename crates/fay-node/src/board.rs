@@ -42,7 +42,9 @@ pub(crate) fn board_json(store: &Store) -> Value {
                 "brief": memory.brief,
                 "notes": memory.notes,
                 "revision": memory.revision,
-                "createdMs": memory.created_ms,
+                "recentUntilMs": board::recent_until_ms(&memory),
+                "stage": memory.stage,
+                "finished": memory.finished_ms.is_some(),
                 "text": board::memory_text(&memory),
             })
         })
@@ -136,6 +138,28 @@ impl Fay {
             });
         }
         Ok(())
+    }
+
+    /// 打开面板时调用：后台去项目管理工具刷新需求的阶段，走完流程的标成已完成；5 分钟内刷新过就不再查
+    #[napi]
+    pub fn refresh_board(&self) {
+        let (store, trackers) = {
+            let mut state = self.lock();
+            if state
+                .board_checked
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(300))
+            {
+                return;
+            }
+            state.board_checked = Some(std::time::Instant::now());
+            (state.store.clone(), state.todo.trackers.clone())
+        };
+        let fay = self.handle_clone();
+        thread::spawn(move || {
+            if board::refresh_status(&store, &trackers) {
+                fay.board_changed(&fay.lock());
+            }
+        });
     }
 
     /// 粘贴一张 Meegle 单的链接放上面板，返回它的编号
