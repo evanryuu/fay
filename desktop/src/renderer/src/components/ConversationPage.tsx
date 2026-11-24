@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ContextMenu, DropdownMenu } from 'radix-ui';
-import { ChevronDown, Copy, Ellipsis, FolderClosed, GitBranch, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
+import { BellOff, ChevronDown, Copy, Ellipsis, ExternalLink, FolderClosed, GitBranch, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
 import type { Conversation, SlackFollow, SlackWait, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
@@ -95,6 +95,9 @@ function LinkedItems({ task }: { task: Conversation }) {
   );
 }
 
+const menuIconItem =
+  'flex size-7 shrink-0 cursor-default items-center justify-center rounded-md text-muted-foreground outline-none data-[highlighted]:bg-secondary-hover data-[highlighted]:text-foreground';
+
 /** 标题栏右侧：这个会话在等哪些 Slack 回复，可以逐条停止；一条都没有时不占位置 */
 function SlackFollows({ task }: { task: Conversation }) {
   const actions = useActions();
@@ -127,28 +130,34 @@ function SlackFollows({ task }: { task: Conversation }) {
           <DropdownMenu.Label className={menuLabel}>收到的回复会在会话停在输入框时送进来</DropdownMenu.Label>
           {!follow.enabled && <div className="px-2 py-1 text-xs text-warning">待办页的 Slack 收取没有打开，现在收不到回复</div>}
           {follow.queued > 0 && <div className="px-2 py-1 text-xs">已收到 {follow.queued} 条，等会话空下来再送</div>}
+          <DropdownMenu.Separator className={menuSeparator} />
           {follow.waits.map((wait) => (
-            <DropdownMenu.Group key={`${wait.channel}:${wait.postedTs}`}>
-              <DropdownMenu.Separator className={menuSeparator} />
-              <div className="px-2 pt-1 text-[13px] break-words">{name(wait)}</div>
-              <div className="px-2 pb-1 text-xs text-muted-foreground">
-                {wait.expiresMs === null ? '跟着需求自动转发，会话离开需求时停止' : `${until(wait.expiresMs)} 之后不再等`}
+            <DropdownMenu.Group key={`${wait.channel}:${wait.postedTs}`} className="flex items-center gap-1 py-1 pr-1 pl-2">
+              <div className="min-w-0 flex-1">
+                <div className="line-clamp-2 text-[13px] break-words">{name(wait)}</div>
+                <div className="text-xs text-muted-foreground">
+                  {wait.expiresMs === null ? '跟着需求自动转发，会话离开需求时停止' : `${until(wait.expiresMs)} 之后不再等`}
+                </div>
               </div>
-              <DropdownMenu.Item className={menuItem} aria-label={`在 Slack 中打开${name(wait)}`} onSelect={() => fay.openExternal(wait.link)}>
-                在 Slack 中打开
-              </DropdownMenu.Item>
-              <DropdownMenu.Item
-                className={menuItem}
-                aria-label={`停止关注${name(wait)}`}
-                onSelect={() =>
-                  fay
-                    .stopSlackFollow(task.id, wait.channel, wait.postedTs)
-                    .then(load)
-                    .catch((failure: Error) => actions.showError(failure.message))
-                }
-              >
-                停止关注
-              </DropdownMenu.Item>
+              <Tip text="在 Slack 中打开">
+                <DropdownMenu.Item className={menuIconItem} aria-label={`在 Slack 中打开${name(wait)}`} onSelect={() => fay.openExternal(wait.link)}>
+                  <ExternalLink className="size-4" />
+                </DropdownMenu.Item>
+              </Tip>
+              <Tip text="停止关注">
+                <DropdownMenu.Item
+                  className={menuIconItem}
+                  aria-label={`停止关注${name(wait)}`}
+                  onSelect={() =>
+                    fay
+                      .stopSlackFollow(task.id, wait.channel, wait.postedTs)
+                      .then(load)
+                      .catch((failure: Error) => actions.showError(failure.message))
+                  }
+                >
+                  <BellOff className="size-4" />
+                </DropdownMenu.Item>
+              </Tip>
             </DropdownMenu.Group>
           ))}
         </DropdownMenu.Content>
