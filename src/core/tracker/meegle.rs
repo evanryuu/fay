@@ -318,7 +318,13 @@ impl Tracker for Meegle {
             },
             description,
             people,
-            finished: text(&attribute["work_item_status"]["key"]) == "end",
+            // 需求（story）走完节点流是 end，缺陷（issue）的状态流关闭是 CLOSED
+            finished: matches!(
+                text(&attribute["work_item_status"]["key"])
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "end" | "closed"
+            ),
         })
     }
 
@@ -1305,6 +1311,17 @@ mod tests {
             .unwrap();
         assert!(detail.finished);
         assert_eq!(detail.item.stage.as_deref(), Some("Closed"));
+        let defect = r#"{"work_item_attribute":{"work_item_name":"缺陷","work_item_type":{"key":"issue","name":"Defect"},"work_item_status":{"key":"CLOSED","name":"Closed"},"role_members":[]},"work_item_fields":[]}"#;
+        let (tracker, _) = meegle(
+            ScriptedRunner::default()
+                .on(&["workitem", "get"], defect)
+                .on(&["project", "search"], SPACE)
+                .on(&["meta-types"], TYPES),
+        );
+        let detail = tracker
+            .item(&ItemRef::new(TrackerKind::Meegle, "p_demo", "1005"))
+            .unwrap();
+        assert!(detail.finished, "a closed defect is finished too");
     }
 
     #[test]
