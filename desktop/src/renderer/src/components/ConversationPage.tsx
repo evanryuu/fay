@@ -70,13 +70,14 @@ function LinkedItems({ task }: { task: Conversation }) {
       {links.map((link) => (
         <span key={link.key} className="flex min-w-0 items-center gap-1.5">
           <span className="shrink-0 text-muted-foreground">{todos?.trackerLabels[link.item.tracker] ?? link.item.tracker}</span>
-          {link.url ? (
+          {link.url && !link.deleted ? (
             <a href={link.url} target="_blank" rel="noreferrer" className={`min-w-0 truncate ${external}`}>
               {link.title}
             </a>
           ) : (
-            <span className="min-w-0 truncate">{link.title}</span>
+            <span className={`min-w-0 truncate ${link.deleted ? 'text-muted-foreground line-through' : ''}`}>{link.title}</span>
           )}
+          {link.deleted && <span className="shrink-0 text-muted-foreground">已删除</span>}
           {link.slack_url && (
             <>
               <span className="shrink-0 text-muted-foreground">· 来自</span>

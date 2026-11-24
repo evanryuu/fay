@@ -397,7 +397,7 @@ pub fn sync_requirement_threads(
     now_ms: i64,
     archived: impl Fn(&str) -> bool,
 ) -> Result<()> {
-    // 需求的讨论串：任何一个会话关联这个需求时带着的 Slack 链接；需求在项目管理工具里走完流程后不再转发
+    // 需求的讨论串：任何一个会话关联这个需求时带着的 Slack 链接；需求在项目管理工具里走完流程或被删除后不再转发
     let mut threads: HashMap<String, String> = HashMap::new();
     for link in store.all_links()?.links {
         if let Some(url) = link.slack_url {
@@ -407,7 +407,7 @@ pub fn sync_requirement_threads(
     threads.retain(|key, _| {
         !crate::tracker::ItemRef::parse_key(key)
             .and_then(|item| store.memory(&item).ok().flatten())
-            .is_some_and(|memory| memory.finished_ms.is_some())
+            .is_some_and(|memory| memory.finished_ms.is_some() || memory.deleted_ms.is_some())
     });
     let wanted: HashMap<String, (String, String)> = store
         .assignments()?

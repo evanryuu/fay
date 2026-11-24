@@ -44,6 +44,9 @@ pub struct Memory {
     /// 项目管理工具里流程走完的时间（Fay 发现的时间），面板默认不显示已完成的需求
     #[serde(default)]
     pub finished_ms: Option<i64>,
+    /// 项目管理工具里这张单已经被删除（Fay 发现的时间）；面板不再显示，记忆也不再交给 Agent
+    #[serde(default)]
+    pub deleted_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +97,7 @@ impl Memory {
             archived_ms: None,
             stage: None,
             finished_ms: None,
+            deleted_ms: None,
         }
     }
 }
@@ -194,6 +198,22 @@ impl Store {
         }
         memory.stage = stage;
         memory.finished_ms = finished_ms;
+        write_memory(&transaction, &memory)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// 记下这张单在项目管理工具里已经被删除；不加 revision。返回是否有变化
+    pub fn mark_memory_deleted(&self, item: &ItemRef) -> Result<bool> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut memory) = read_memory(&transaction, &item.key())? else {
+            return Ok(false);
+        };
+        if memory.deleted_ms.is_some() {
+            return Ok(false);
+        }
+        memory.deleted_ms = Some(now_ms());
         write_memory(&transaction, &memory)?;
         transaction.commit()?;
         Ok(true)

@@ -67,6 +67,10 @@ pub fn memory_hint(store: &Store, task_id: &str) -> Option<String> {
             link.url.clone(),
         ))
         .ok()?;
+    // 单子在项目管理工具里已经被删除，不再把它当成会话的需求交给 Agent
+    if memory.deleted_ms.is_some() {
+        return None;
+    }
     let seen = store.seen_memory(task_id).ok()?;
     if seen == Some((memory.item.key(), memory.revision)) {
         return None;
@@ -217,16 +221,22 @@ pub fn refresh_status(store: &Store, trackers: &Trackers) -> bool {
             .is_some_and(|at| at < now - REOPEN_WINDOW_MS);
         if memory.item.tracker == TrackerKind::Local
             || memory.archived_ms.is_some()
+            || memory.deleted_ms.is_some()
             || settled
             || !on_board
         {
             continue;
         }
-        let Some(detail) = trackers
-            .get(memory.item.tracker)
-            .and_then(|tracker| tracker.item(&memory.item).ok())
-        else {
+        let Some(tracker) = trackers.get(memory.item.tracker) else {
             continue;
+        };
+        let detail = match tracker.item(&memory.item) {
+            Ok(detail) => detail,
+            Err(error) if crate::tracker::is_not_found(&error) => {
+                changed |= store.mark_memory_deleted(&memory.item).unwrap_or(false);
+                continue;
+            }
+            Err(_) => continue,
         };
         changed |= store
             .set_memory_status(&memory.item, detail.item.stage.as_deref(), detail.finished)
@@ -361,6 +371,24 @@ mod tests {
             None,
             "a status change is not a memory change"
         );
+    }
+
+    #[test]
+    fn a_requirement_deleted_in_the_tracker_stops_reaching_agents() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let item = ItemRef::new(TrackerKind::Meegle, "p", "1");
+        store
+            .ensure_memory(&Memory::new(item.clone(), "被删的需求", None))
+            .unwrap();
+        move_conversation(&store, "t1", Some(&item)).unwrap();
+        assert!(store.mark_memory_deleted(&item).unwrap());
+        assert!(
+            !store.mark_memory_deleted(&item).unwrap(),
+            "marking twice changes nothing"
+        );
+        assert_eq!(memory_hint(&store, "t1"), None);
+        assert_eq!(store.memory(&item).unwrap().unwrap().revision, 0);
     }
 
     #[test]
