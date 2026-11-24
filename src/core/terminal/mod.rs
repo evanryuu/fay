@@ -84,6 +84,35 @@ pub struct ScreenLine {
     pub spans: Vec<ScreenSpan>,
 }
 
+/// 按程序打开的鼠标编码写一次报告（SGR、UTF-8 或最早的 X10）；X10 坐标超过 222 发不出去时返回 None。
+/// SGR 用 `m` 表示松开，另外两种松开一律用 3 号按钮
+fn mouse_report(
+    mode: TermMode,
+    button: u8,
+    release: bool,
+    row: usize,
+    col: usize,
+) -> Option<Vec<u8>> {
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let end = if release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{button};{};{}{end}", col + 1, row + 1).into_bytes());
+    }
+    let button = if release { 3 } else { button };
+    if mode.contains(TermMode::UTF8_MOUSE) {
+        return Some(
+            format!(
+                "\x1b[M{}{}{}",
+                char::from(button + 32),
+                char::from_u32(col as u32 + 33)?,
+                char::from_u32(row as u32 + 33)?
+            )
+            .into_bytes(),
+        );
+    }
+    (row < 223 && col < 223)
+        .then(|| vec![27, b'[', b'M', button + 32, col as u8 + 33, row as u8 + 33])
+}
+
 #[derive(Clone)]
 struct Listener {
     writer: mpsc::Sender<Vec<u8>>,
@@ -444,6 +473,26 @@ impl Terminal {
             .scroll_display(Scroll::Delta(lines));
         self.mark_changed();
     }
+    /// 在可见区域的一格单击：程序打开了鼠标模式时按它要的编码发按下和松开，返回 true；没打开时什么都不做
+    pub fn click(&self, row: usize, col: usize) -> Result<bool> {
+        let term = self.term.lock().unwrap();
+        let mode = *term.mode();
+        if !mode.intersects(TermMode::MOUSE_MODE) {
+            return Ok(false);
+        }
+        let row = row.min(term.screen_lines() - 1);
+        let col = col.min(term.columns() - 1);
+        drop(term);
+        let (Some(mut packet), Some(release)) = (
+            mouse_report(mode, 0, false, row, col),
+            mouse_report(mode, 0, true, row, col),
+        ) else {
+            return Ok(false);
+        };
+        packet.extend(release);
+        self.writer.send(packet).context("终端已关闭")?;
+        Ok(true)
+    }
     /// Scroll terminal history or report the wheel to the application at a viewport cell.
     pub fn scroll_wheel(
         &self,
@@ -465,21 +514,10 @@ impl Terminal {
                 | if control { 16 } else { 0 };
             let row = row.min(term.screen_lines() - 1);
             let col = col.min(term.columns() - 1);
-            if mode.contains(TermMode::SGR_MOUSE) {
-                format!("\x1b[<{button};{};{}M", col + 1, row + 1).into_bytes()
-            } else if mode.contains(TermMode::UTF8_MOUSE) {
-                format!(
-                    "\x1b[M{}{}{}",
-                    char::from(button + 32),
-                    char::from_u32(col as u32 + 33).unwrap(),
-                    char::from_u32(row as u32 + 33).unwrap()
-                )
-                .into_bytes()
-            } else if row < 223 && col < 223 {
-                vec![27, b'[', b'M', button + 32, col as u8 + 33, row as u8 + 33]
-            } else {
+            let Some(packet) = mouse_report(mode, button, false, row, col) else {
                 return Ok(());
-            }
+            };
+            packet
         } else if !shift && mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             let prefix = if mode.contains(TermMode::APP_CURSOR) {
                 b'O'
@@ -983,6 +1021,39 @@ mod tests {
         assert_eq!(terminal.screen(), before);
         terminal.scroll_wheel(-1, 1, 7, false, true, true).unwrap();
         assert_eq!(rx.try_recv().unwrap_or_default(), b"\x1b[<89;8;2M");
+    }
+
+    #[test]
+    fn a_click_is_reported_only_while_the_program_asked_for_mouse_reports() {
+        let mut terminal = screen_fixture(3, 300, "prompt");
+        let (tx, rx) = mpsc::channel();
+        terminal.writer = tx;
+        assert!(
+            !terminal.click(1, 7).unwrap(),
+            "no mouse mode, nothing is sent"
+        );
+        assert!(rx.try_recv().is_err());
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut *terminal.term.lock().unwrap(),
+            b"\x1b[?1000h\x1b[?1006h",
+        );
+        assert!(terminal.click(1, 7).unwrap());
+        assert_eq!(
+            rx.try_recv().unwrap_or_default(),
+            b"\x1b[<0;8;2M\x1b[<0;8;2m"
+        );
+        // 最早的 X10 编码：松开用 3 号按钮，坐标是一个字节
+        parser.advance(&mut *terminal.term.lock().unwrap(), b"\x1b[?1006l");
+        assert!(terminal.click(1, 7).unwrap());
+        assert_eq!(
+            rx.try_recv().unwrap_or_default(),
+            b"\x1b[M (\x22\x1b[M#(\x22"
+        );
+        // 终端重置（比如 shell 里敲 reset）之后不再上报
+        parser.advance(&mut *terminal.term.lock().unwrap(), b"\x1bc");
+        assert!(!terminal.click(1, 7).unwrap());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

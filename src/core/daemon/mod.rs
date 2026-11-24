@@ -269,6 +269,12 @@ enum Request {
         alt: bool,
         control: bool,
     },
+    /// 单击也要按程序打开的鼠标模式和编码换算，和滚轮一样交给后台服务
+    Click {
+        terminal: u64,
+        row: usize,
+        col: usize,
+    },
     SetPalette {
         terminal: u64,
         palette: TerminalPalette,

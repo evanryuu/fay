@@ -546,6 +546,13 @@ impl RemoteTerminal {
             control,
         })
     }
+    pub fn click(&self, row: usize, col: usize) -> Result<()> {
+        self.send(Request::Click {
+            terminal: self.id,
+            row,
+            col,
+        })
+    }
     pub fn screen(&self) -> Vec<String> {
         self.client
             .call(Request::Text { terminal: self.id })

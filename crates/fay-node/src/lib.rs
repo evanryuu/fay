@@ -1072,6 +1072,20 @@ impl Fay {
         Ok(())
     }
 
+    /// 终端里一次单击，行列从 0 开始；后台服务按程序打开的鼠标模式发报告，程序没打开鼠标模式时什么都不做
+    #[napi]
+    pub fn click(&self, key: String, row: u32, col: u32) -> napi::Result<()> {
+        let (id, shell) = pane_key(&key);
+        let terminal = {
+            let mut state = self.lock();
+            state.index(id).and_then(|ix| state.views[ix].pane(shell).0)
+        };
+        if let Some(terminal) = terminal {
+            terminal.click(row as usize, col as usize).map_err(error)?;
+        }
+        Ok(())
+    }
+
     /// 在会话的工作目录打开终端；已经开着就什么也不做
     #[napi]
     pub fn open_shell(&self, id: String) -> napi::Result<()> {
