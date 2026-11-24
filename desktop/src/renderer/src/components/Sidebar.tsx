@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { ContextMenu, DropdownMenu } from 'radix-ui';
 import {
   Archive,
@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Droplets,
   Inbox,
+  ListFilter,
   ListTodo,
   Plus,
   Search,
@@ -56,10 +57,18 @@ function sidebarRows(
   selected: string | null,
   collapsed: Set<string>,
   expanded: Set<string>,
+  query: string,
 ): Row[] {
+  // 筛选时每个词都要出现在标题、项目名或分支里；有关键词时列出全部匹配，不折叠也不截断
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const filtering = terms.length > 0;
+  const matches = (task: Conversation) => {
+    const text = `${task.title} ${baseName(task.repository ?? '其他')} ${task.branch}`.toLowerCase();
+    return terms.every((term) => text.includes(term));
+  };
   const groups = new Map<string, Conversation[]>();
   for (const task of tasks) {
-    if (task.archived !== archived) continue;
+    if (task.archived !== archived || (filtering && !matches(task))) continue;
     const key = task.repository ?? '';
     const members = groups.get(key);
     if (members) members.push(task);
@@ -67,14 +76,14 @@ function sidebarRows(
   }
   const rows: Row[] = [];
   for (const [path, members] of groups) {
-    const isCollapsed = collapsed.has(path);
+    const isCollapsed = !filtering && collapsed.has(path);
     rows.push({ kind: 'project', path, count: members.length, collapsed: isCollapsed, exists: members.some((task) => task.repositoryExists) });
     if (isCollapsed) continue;
     const at = members.findIndex((task) => task.id === selected);
-    const shown = expanded.has(path) ? members.length : Math.max(RECENT_PER_PROJECT, at + 1);
+    const shown = filtering || expanded.has(path) ? members.length : Math.max(RECENT_PER_PROJECT, at + 1);
     for (const task of members.slice(0, shown)) rows.push({ kind: 'conversation', task });
     if (members.length > shown) rows.push({ kind: 'more', path, hidden: members.length - shown });
-    else if (expanded.has(path) && members.length > RECENT_PER_PROJECT) rows.push({ kind: 'more', path, hidden: 0 });
+    else if (!filtering && expanded.has(path) && members.length > RECENT_PER_PROJECT) rows.push({ kind: 'more', path, hidden: 0 });
   }
   return rows;
 }
@@ -85,10 +94,18 @@ export function Sidebar(props: Props) {
   const { snapshot, page, selected, archivedView, collapsed, now } = props;
   const actions = useActions();
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const filterButton = useRef<HTMLButtonElement>(null);
   const rows = useMemo(
-    () => sidebarRows(snapshot.tasks, archivedView, selected, collapsed, expanded),
-    [snapshot.tasks, archivedView, selected, collapsed, expanded],
+    () => sidebarRows(snapshot.tasks, archivedView, selected, collapsed, expanded, query),
+    [snapshot.tasks, archivedView, selected, collapsed, expanded, query],
   );
+  const closeFilter = () => {
+    setQuery('');
+    setFilterOpen(false);
+    filterButton.current?.focus();
+  };
   const pending = snapshot.tasks.filter((task) => task.pending).length;
   const unread = snapshot.tasks.filter((task) => task.unread).length;
   const archivedCount = snapshot.tasks.filter((task) => task.archived).length;
@@ -139,10 +156,42 @@ export function Sidebar(props: Props) {
             </span>
           </Tip>
         )}
+        <IconButton
+          ref={filterButton}
+          size="xs"
+          label="筛选会话"
+          tip="按标题、项目或分支筛选会话"
+          aria-expanded={filterOpen}
+          selected={filterOpen}
+          className="-my-0.5 -mr-1.5"
+          onClick={() => (filterOpen ? closeFilter() : setFilterOpen(true))}
+        >
+          <ListFilter className="size-3.5" />
+        </IconButton>
       </div>
+      {filterOpen && (
+        <div className="px-2 pb-1">
+          <input
+            autoFocus
+            type="search"
+            value={query}
+            aria-label="筛选会话"
+            placeholder="按标题、项目或分支筛选"
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                closeFilter();
+              }
+            }}
+            className="h-7 w-full rounded-md border border-input bg-background px-2 text-[13px] outline-none select-text placeholder:text-muted-foreground focus:ring-2 focus:ring-ring"
+          />
+        </div>
+      )}
       {rows.length === 0 ? (
         <div className="min-h-0 flex-1 px-4 py-2 text-[13px] text-muted-foreground">
-          {archivedView ? '还没有归档的会话' : '新会话会出现在这里'}
+          {query.trim() ? `没有匹配「${query.trim()}」的会话` : archivedView ? '还没有归档的会话' : '新会话会出现在这里'}
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
@@ -150,7 +199,8 @@ export function Sidebar(props: Props) {
             if (row.kind === 'project')
               return (
                 <ProjectRow key={`p:${row.path}`} row={row} busy={busy} agentLabel={props.agentLabel}
-                  onToggle={() => props.toggleCollapsed(row.path)} />
+                  // 筛选时所有项目都展开，点了也不改保存的折叠状态，免得清掉关键词后项目莫名收起
+                  onToggle={() => !query.trim() && props.toggleCollapsed(row.path)} />
               );
             if (row.kind === 'more')
               return (
