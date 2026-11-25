@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ContextMenu, DropdownMenu } from 'radix-ui';
 import { BellOff, ChevronDown, Copy, Ellipsis, ExternalLink, FolderClosed, GitBranch, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
+import { toast } from 'sonner';
 import type { Conversation, SlackFollow, SlackWait, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
@@ -98,24 +99,47 @@ function LinkedItems({ task }: { task: Conversation }) {
 const menuIconItem =
   'flex size-7 shrink-0 cursor-default items-center justify-center rounded-md text-muted-foreground outline-none data-[highlighted]:bg-secondary-hover data-[highlighted]:text-foreground';
 
-/** 标题栏右侧：这个会话在等哪些 Slack 回复，可以逐条停止；一条都没有时不占位置 */
+/** 标题栏右侧：这个会话在等哪些 Slack 回复，可以逐条停止 */
 function SlackFollows({ task }: { task: Conversation }) {
-  const actions = useActions();
   const [follow, setFollow] = useState<SlackFollow | null>(null);
-  const load = useCallback(() => {
-    fay.slackFollow(task.id).then(setFollow).catch(() => setFollow(null));
-  }, [task.id]);
+  const [open, setOpen] = useState(false);
+  const menu = useRef<HTMLDivElement>(null);
+  const stopping = useRef(new Set<string>());
+  const load = useCallback(() => fay.slackFollow(task.id).then(setFollow).catch(() => {}), [task.id]);
   useEffect(() => {
     load();
     // 回复和等待由后台服务改，这里隔一会儿读一次本地数据库
     const timer = setInterval(load, 15_000);
     return () => clearInterval(timer);
   }, [load]);
-  if (!follow || follow.waits.length === 0) return null;
+  if (!follow || (!open && follow.waits.length === 0)) return null;
+  const hasWaits = follow.waits.length > 0;
   const name = (wait: SlackWait) => (wait.requirement ? `需求「${wait.requirement}」的讨论串` : `在${wait.place || ' Slack '}发出的消息`);
   const until = (ms: number) => new Date(ms).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+  const stop = async (event: Event, wait: SlackWait) => {
+    event.preventDefault();
+    const key = `${wait.channel}:${wait.postedTs}`;
+    if (stopping.current.has(key)) return;
+    stopping.current.add(key);
+    try {
+      await fay.stopSlackFollow(task.id, wait.channel, wait.postedTs);
+      if (document.activeElement === event.target) menu.current?.focus();
+      toast.success('已停止关注');
+      await load();
+    } catch (failure) {
+      toast.error('停止关注失败', { description: (failure as Error).message });
+    } finally {
+      stopping.current.delete(key);
+    }
+  };
   return (
-    <DropdownMenu.Root onOpenChange={(open) => open && load()}>
+    <DropdownMenu.Root
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (next) void load();
+      }}
+    >
       <Tip text="这个会话在等的 Slack 回复">
         <DropdownMenu.Trigger asChild>
           <Button size="sm" aria-label={`在等 ${follow.waits.length} 处 Slack 回复${follow.queued ? `，已收到 ${follow.queued} 条待送` : ''}`}>
@@ -126,11 +150,13 @@ function SlackFollows({ task }: { task: Conversation }) {
         </DropdownMenu.Trigger>
       </Tip>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content align="end" sideOffset={4} className={cx(menuContent, 'w-80')}>
-          <DropdownMenu.Label className={menuLabel}>收到的回复会在会话停在输入框时送进来</DropdownMenu.Label>
-          {!follow.enabled && <div className="px-2 py-1 text-xs text-warning">待办页的 Slack 收取没有打开，现在收不到回复</div>}
+        <DropdownMenu.Content ref={menu} align="end" sideOffset={4} className={cx(menuContent, 'w-80')}>
+          <DropdownMenu.Label className={menuLabel}>
+            {hasWaits ? '收到的回复会在会话停在输入框时送进来' : '当前没有在等的 Slack 回复'}
+          </DropdownMenu.Label>
+          {hasWaits && !follow.enabled && <div className="px-2 py-1 text-xs text-warning">待办页的 Slack 收取没有打开，现在收不到回复</div>}
           {follow.queued > 0 && <div className="px-2 py-1 text-xs">已收到 {follow.queued} 条，等会话空下来再送</div>}
-          <DropdownMenu.Separator className={menuSeparator} />
+          {hasWaits && <DropdownMenu.Separator className={menuSeparator} />}
           {follow.waits.map((wait) => (
             <DropdownMenu.Group key={`${wait.channel}:${wait.postedTs}`} className="flex items-center gap-1 py-1 pr-1 pl-2">
               <div className="min-w-0 flex-1">
@@ -148,12 +174,7 @@ function SlackFollows({ task }: { task: Conversation }) {
                 <DropdownMenu.Item
                   className={menuIconItem}
                   aria-label={`停止关注${name(wait)}`}
-                  onSelect={() =>
-                    fay
-                      .stopSlackFollow(task.id, wait.channel, wait.postedTs)
-                      .then(load)
-                      .catch((failure: Error) => actions.showError(failure.message))
-                  }
+                  onSelect={(event) => void stop(event, wait)}
                 >
                   <BellOff className="size-4" />
                 </DropdownMenu.Item>
