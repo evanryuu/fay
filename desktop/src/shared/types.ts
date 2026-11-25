@@ -282,7 +282,7 @@ export interface FayApi {
   create(draft: Draft): Promise<string>;
   /** 表单不完整时返回哪一栏、怎么说；field 为 executable 时要展开高级设置 */
   checkDraft(draft: Draft): Promise<{ field: 'repository' | 'prompt' | 'executable'; message: string } | null>;
-  startInDirectory(directory: string, agent: AgentKind, executable: string): Promise<string>;
+  startInDirectory(directory: string, agent: AgentKind, executable: string, requirementKey?: string): Promise<string>;
   discover(agent: AgentKind): Promise<string | null>;
   transcript(id: string): Promise<string>;
   preview(id: string): Promise<string>;

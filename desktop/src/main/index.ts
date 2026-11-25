@@ -151,7 +151,7 @@ function registerIpc() {
     const json = controller().checkDraft(d.repository, d.prompt, d.title, d.base, d.agent, d.executable);
     return json ? JSON.parse(json) : null;
   });
-  handle('startInDirectory', (dir: string, agent: string, exe: string) => controller().startInDirectory(dir, agent, exe));
+  handle('startInDirectory', (dir: string, agent: string, exe: string, requirementKey?: string) => controller().startInDirectory(dir, agent, exe, requirementKey));
   handle('discover', (agent: string) => controller().discover(agent));
   handle('transcript', (id: string) => controller().transcript(id));
   handle('preview', (id: string) => controller().preview(id));

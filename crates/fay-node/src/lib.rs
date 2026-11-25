@@ -13,6 +13,7 @@ use fay::{
     },
     storage::{self, store::Store},
     terminal::TerminalPalette,
+    tracker::ItemRef,
     vcs::worktree,
     workflow::{
         self, archive, create, events, idle, import, notice, persist::Persister, quit, switch,
@@ -658,6 +659,7 @@ impl Fay {
             intent: Some(self.lock().todo.take_intent()),
             plan: Some(CreatePlan::Worktree(draft)),
             created: None,
+            requirement: None,
         }))
     }
 
@@ -690,16 +692,19 @@ impl Fay {
         directory: String,
         agent: String,
         executable: String,
+        requirement_key: Option<String>,
     ) -> napi::Result<AsyncTask<CreateJob>> {
         let agent = agent_kind(&agent)?;
         let executable = PathBuf::from(executable.trim());
         create::check_directory_executable(agent, &executable).map_err(error)?;
+        let requirement = requirement_key.as_deref().map(board::item).transpose()?;
         self.begin_create()?;
         Ok(AsyncTask::new(CreateJob {
             fay: self.handle_clone(),
             plan: Some(CreatePlan::Directory(directory.into(), agent, executable)),
             created: None,
             intent: None,
+            requirement,
         }))
     }
 
@@ -1508,6 +1513,7 @@ pub struct CreateJob {
     created: Option<Conversation>,
     /// 提交那一刻的待办关联；只有新建 worktree 的会话会带
     intent: Option<fay::workflow::todos::LinkIntent>,
+    requirement: Option<ItemRef>,
 }
 
 impl NapiTask for CreateJob {
@@ -1532,6 +1538,14 @@ impl NapiTask for CreateJob {
         let id = task.id().to_owned();
         let mut state = self.fay.lock();
         state.creating -= 1;
+        // Agent 启动时就能查到所属需求；关联失败时也不会留下一个会话。
+        if let Some(target) = self.requirement.as_ref()
+            && let Err(failure) =
+                workflow::board::move_conversation(&state.store, &id, Some(target))
+        {
+            self.fay.changed(&state);
+            return Err(error(failure));
+        }
         state.persist.save(&task);
         state.views.push(View::new(task));
         let ix = state.views.len() - 1;
@@ -1539,6 +1553,9 @@ impl NapiTask for CreateJob {
             self.fay.report(message);
         }
         self.fay.changed(&state);
+        if let Some(target) = self.requirement.take() {
+            self.fay.conversation_moved(&mut state, Some(target));
+        }
         let prompt = state.views[ix].task.prompt().to_owned();
         drop(state);
         if let Some(intent) = self.intent.take() {

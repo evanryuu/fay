@@ -20,14 +20,18 @@ test('a directory conversation runs, finishes a turn, and archives through the c
   const data = join(root, 'data');
   const project = join(root, 'project');
   const cli = join(root, 'claude');
+  const helper = join(desktop, 'native/fay');
   execFileSync('git', ['init', '-q', project]);
   execFileSync('git', ['-C', project, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init']);
-  writeFileSync(cli, `#!/bin/sh\nexec python3 ${join(repo, 'tests/fixtures/tui.py')} "$@"\n`);
+  writeFileSync(cli, `#!/bin/sh
+printf '%s' '{"prompt":"启动检查"}' | "${helper}" --prompt-hint "$FAY_DATA" "$FAY_TASK_ID"
+exec python3 "${join(repo, 'tests/fixtures/tui.py')}" "$@"
+`);
   chmodSync(cli, 0o755);
 
   const events = [];
   let output = '';
-  const fay = Fay.open(data, join(desktop, 'native/fay'), (json) => events.push(JSON.parse(json)), (_id, bytes) => {
+  const fay = Fay.open(data, helper, (json) => events.push(JSON.parse(json)), (_id, bytes) => {
     output += bytes.toString();
   });
   t.after(() => {
@@ -49,6 +53,7 @@ test('a directory conversation runs, finishes a turn, and archives through the c
   assert.equal(JSON.parse(fay.snapshot()).daemonError, null);
   const id = await fay.startInDirectory(project, 'Claude', cli);
   assert.ok(task(id).running);
+  assert.equal(JSON.parse(fay.board()).assignments[id], undefined);
 
   output = fay.attach(id).toString();
   await until('the permission prompt', () => output.includes('Permission: type yes'));
@@ -71,4 +76,19 @@ test('a directory conversation runs, finishes a turn, and archives through the c
   assert.ok(task(id).archived && !task(id).running);
   fay.unarchive(id);
   assert.ok(!task(id).archived);
+
+  const topic = fay.createTopic('发布', 'release-brief-from-requirement');
+  output = '';
+  const linked = await fay.startInDirectory(project, 'Claude', cli, topic);
+  assert.equal(JSON.parse(fay.board()).assignments[linked], topic);
+  assert.equal(task(linked).worktree, task(id).worktree);
+  assert.ok(task(linked).existingDirectory);
+  output = fay.attach(linked).toString();
+  await until('the requirement brief at CLI startup', () => output.includes('release-brief-from-requirement'));
+
+  const archived = fay.createTopic('已收起的主题', '');
+  fay.archiveTopic(archived);
+  await assert.rejects(fay.startInDirectory(project, 'Claude', cli, archived), /这个需求已经不存在了/);
+  assert.deepEqual(JSON.parse(fay.snapshot()).tasks.map((item) => item.id).sort(), [id, linked].sort());
+  assert.equal(JSON.parse(fay.snapshot()).creating, false);
 });

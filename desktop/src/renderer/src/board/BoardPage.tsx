@@ -6,7 +6,7 @@ import { fay } from '../api';
 import { hex } from '../colors';
 import { shortAgo } from '../time';
 import { useDialogs } from '../components/dialogs';
-import { Button, cx } from '../components/ui';
+import { Button, IconButton, cx } from '../components/ui';
 import { FREE_BAND, dropTarget, layout, listed, slot } from './layout';
 import { CODE_BASE, DRAG_GROUP, Liquid, MAX_BALLS, MAX_GROUPS, MAX_REQUIREMENTS, MAX_SESSIONS, STATUS_CODE, type Colors, type DropStatus } from './liquid';
 
@@ -441,6 +441,17 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
   };
 
   const empty = view.groups.length === 0 && view.free.length === 0;
+  const creatingBlocked = snapshot.creating || snapshot.tasks.some((task) => task.archiving);
+
+  const startInRequirement = (key: string) => {
+    const projects = new Set<string>();
+    for (const task of snapshot.tasks) {
+      if (!task.archived && task.repository && task.repositoryExists && board.assignments[task.id] === key) {
+        projects.add(task.repository);
+      }
+    }
+    actions.startInDirectory(projects.size === 1 ? [...projects][0]! : null, key);
+  };
 
   return (
     <div className="flex h-full min-h-0">
@@ -495,27 +506,45 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
           )}
           <div className="pointer-events-none absolute inset-0">
             {view.groups.map((group) => (
-              <button
+              <div
                 key={group.requirement.key}
-                type="button"
                 ref={(element) => {
                   if (element) titles.current.set(group.requirement.key, element);
                   else titles.current.delete(group.requirement.key);
                 }}
-                onClick={() => setSelection({ kind: 'requirement', key: group.requirement.key })}
                 onFocus={() => reveal(group.cy - 34 - (group.rows - 1) * 35)}
-                className={cx(
-                  'pointer-events-auto absolute top-0 left-0 max-w-64 rounded-md px-2 py-1 text-center outline-none hover:bg-overlay focus-visible:ring-2 focus-visible:ring-ring',
-                  selection?.kind === 'requirement' && selection.key === group.requirement.key && 'ring-1 ring-foreground',
-                )}
+                className="group/requirement pointer-events-auto absolute top-0 left-0"
               >
-                <b className="block text-sm leading-snug font-semibold text-balance">{group.requirement.title}</b>
-                <span className="text-[11px] text-muted-foreground">
-                  {group.requirement.finished ? '已完成' : group.requirement.source}
-                  {group.requirement.stage && !group.requirement.finished && ` · ${group.requirement.stage}`} · {group.members.length + group.hidden} 个会话
-                  {group.hidden > 0 && `，另外 ${group.hidden} 个没画出来`}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setSelection({ kind: 'requirement', key: group.requirement.key })}
+                  className={cx(
+                    'block max-w-64 rounded-md px-2 py-1 text-center outline-none hover:bg-overlay focus-visible:ring-2 focus-visible:ring-ring',
+                    selection?.kind === 'requirement' && selection.key === group.requirement.key && 'ring-1 ring-foreground',
+                  )}
+                >
+                  <b className="block text-sm leading-snug font-semibold text-balance">{group.requirement.title}</b>
+                  <span className="text-[11px] text-muted-foreground">
+                    {group.requirement.finished ? '已完成' : group.requirement.source}
+                    {group.requirement.stage && !group.requirement.finished && ` · ${group.requirement.stage}`} · {group.members.length + group.hidden} 个会话
+                    {group.hidden > 0 && `，另外 ${group.hidden} 个没画出来`}
+                  </span>
+                </button>
+                <div className="absolute inset-y-0 left-full flex items-center pl-1">
+                  <IconButton
+                    label={`在「${group.requirement.title}」中新建会话`}
+                    disabled={creatingBlocked}
+                    onClick={() => startInRequirement(group.requirement.key)}
+                    className={cx(
+                      'rounded-full! bg-overlay text-foreground/75 group-hover/requirement:text-foreground focus-visible:text-foreground',
+                      'motion-safe:scale-90 motion-safe:transition-[scale,background-color,color] motion-safe:duration-200 motion-safe:ease-out',
+                      'motion-safe:group-hover/requirement:scale-100 motion-safe:focus-visible:scale-100 motion-safe:active:scale-90 motion-reduce:transition-none',
+                    )}
+                  >
+                    <Plus aria-hidden="true" className="size-4" />
+                  </IconButton>
+                </div>
+              </div>
             ))}
             {visible.map((task) => (
               <button

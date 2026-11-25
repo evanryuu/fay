@@ -16,7 +16,7 @@ export interface NativeFay {
   discover(agent: string): string | null;
   create(repository: string, prompt: string, title: string, base: string, agent: string, executable: string): Promise<string>;
   checkDraft(repository: string, prompt: string, title: string, base: string, agent: string, executable: string): string | null;
-  startInDirectory(directory: string, agent: string, executable: string): Promise<string>;
+  startInDirectory(directory: string, agent: string, executable: string, requirementKey?: string): Promise<string>;
   openConversation(id: string, resume: boolean): void;
   resume(id: string): void;
   setPending(id: string, pending: boolean): void;
