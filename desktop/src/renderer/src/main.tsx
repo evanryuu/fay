@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Tooltip } from 'radix-ui';
+import { Toaster } from 'sonner';
 import { App } from './App';
 import { DialogProvider } from './components/dialogs';
 import './styles.css';
@@ -61,6 +62,12 @@ createRoot(document.getElementById('root')!).render(
       <DialogProvider>
         <App />
       </DialogProvider>
+      <Toaster
+        containerAriaLabel="通知"
+        toastOptions={{
+          style: { background: 'var(--popover)', color: 'var(--foreground)', borderColor: 'var(--border)', fontFamily: 'var(--font-sans)' },
+        }}
+      />
     </Tooltip.Provider>
   </StrictMode>,
 );
