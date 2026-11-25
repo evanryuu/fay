@@ -7,7 +7,7 @@ export interface Actions {
   openConversation(id: string): void;
   closeTab(id: string): void;
   newConversation(project?: string | null): void;
-  startInDirectory(directory: string): void;
+  startInDirectory(directory: string | null, requirementKey?: string): void;
   openSearch(): void;
   openInbox(): void;
   requestArchive(task: Conversation, closure: Closure): void;

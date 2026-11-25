@@ -66,6 +66,7 @@ export function App() {
   const loadingFiles = useRef(new Set<string>());
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [formFocus, setFormFocus] = useState(0);
+  const startingInDirectory = useRef(false);
   const setDraft = useCallback((update: Partial<Draft>) => setDraftState((current) => ({ ...current, ...update })), []);
 
   const tasks = snapshot?.tasks;
@@ -161,14 +162,20 @@ export function App() {
         setPage('new');
         setFormFocus((value) => value + 1);
       },
-      startInDirectory: async (directory) => {
+      startInDirectory: async (directory, requirementKey) => {
+        if (startingInDirectory.current || latest.current.snapshot?.creating) return;
         const { agent, executable } = latest.current.draft;
+        startingInDirectory.current = true;
         try {
-          const id = await fay.startInDirectory(directory, agent, executable);
+          const project = directory ?? (await fay.pickDirectory('选择项目目录'));
+          if (!project) return;
+          const id = await fay.startInDirectory(project, agent, executable, requirementKey);
           setError(null);
           focusConversation(id, false);
         } catch (failure) {
           showError((failure as Error).message);
+        } finally {
+          startingInDirectory.current = false;
         }
       },
       openSearch: () => {

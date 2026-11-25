@@ -10,7 +10,7 @@ use napi_derive::napi;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, thread};
 
-fn item(key: &str) -> napi::Result<ItemRef> {
+pub(super) fn item(key: &str) -> napi::Result<ItemRef> {
     ItemRef::parse_key(key).ok_or_else(|| error("需求编号不对"))
 }
 
@@ -94,6 +94,25 @@ impl Fay {
     pub(crate) fn board_changed(&self, state: &State) {
         Self::send(&self.emit, board_json(&state.store));
     }
+
+    pub(super) fn conversation_moved(&self, state: &mut State, target: Option<ItemRef>) {
+        state.todo.index = fay::workflow::todos::link_index(&state.store);
+        sync_slack_threads(state);
+        self.board_changed(state);
+        self.todos_changed(state);
+        if let Some(reference) = target.filter(|reference| reference.tracker != TrackerKind::Local)
+        {
+            let fay = self.handle_clone();
+            thread::spawn(move || {
+                let (store, trackers) = {
+                    let state = fay.lock();
+                    (state.store.clone(), state.todo.trackers.clone())
+                };
+                board::fill_brief(&store, &trackers, &reference);
+                fay.board_changed(&fay.lock());
+            });
+        }
+    }
 }
 
 #[napi]
@@ -135,26 +154,9 @@ impl Fay {
     #[napi]
     pub fn move_conversation(&self, id: String, key: Option<String>) -> napi::Result<()> {
         let target = key.as_deref().map(item).transpose()?;
-        {
-            let mut state = self.lock();
-            board::move_conversation(&state.store, &id, target.as_ref()).map_err(error)?;
-            state.todo.index = fay::workflow::todos::link_index(&state.store);
-            sync_slack_threads(&state);
-            self.board_changed(&state);
-            self.todos_changed(&state);
-        }
-        if let Some(reference) = target.filter(|reference| reference.tracker != TrackerKind::Local)
-        {
-            let fay = self.handle_clone();
-            thread::spawn(move || {
-                let (store, trackers) = {
-                    let state = fay.lock();
-                    (state.store.clone(), state.todo.trackers.clone())
-                };
-                board::fill_brief(&store, &trackers, &reference);
-                fay.board_changed(&fay.lock());
-            });
-        }
+        let mut state = self.lock();
+        board::move_conversation(&state.store, &id, target.as_ref()).map_err(error)?;
+        self.conversation_moved(&mut state, target);
         Ok(())
     }
 

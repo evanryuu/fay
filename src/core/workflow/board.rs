@@ -175,7 +175,10 @@ pub fn move_conversation(store: &Store, task_id: &str, target: Option<&ItemRef>)
     let Some(item) = target else {
         return store.move_conversation(task_id, None);
     };
-    let memory = store.memory(item)?.context("这个需求已经不存在了")?;
+    let memory = store
+        .memory(item)?
+        .filter(|memory| memory.archived_ms.is_none() && memory.deleted_ms.is_none())
+        .context("这个需求已经不存在了")?;
     let work_item = WorkItem {
         reference: memory.item.clone(),
         title: memory.title.clone(),
