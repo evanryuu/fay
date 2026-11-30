@@ -47,6 +47,7 @@ const api: FayApi = {
   switchDaemon: () => call('switchDaemon'),
   hideBanner: () => ipcRenderer.send('hideBanner'),
   openTab: (id) => ipcRenderer.send('openTab', id),
+  moveTab: (id, to) => ipcRenderer.send('moveTab', id, to),
   closeTab: (id) => call('closeTab', id),
   adjacentTab: (backwards) => call('adjacentTab', backwards),
   reopenClosedTab: () => call('reopenClosedTab'),

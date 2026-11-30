@@ -144,6 +144,14 @@ impl ConversationTabs {
         self.selected.clone()
     }
 
+    /// 拖拽排序：把标签挪到 `to`，`to` 按挪走之后的位置算，超出末尾就放到最后
+    pub fn move_tab(&mut self, id: &str, to: usize) {
+        if let Some(index) = self.ids.iter().position(|item| item == id) {
+            let id = self.ids.remove(index);
+            self.ids.insert(to.min(self.ids.len()), id);
+        }
+    }
+
     /// The most recently closed conversation that still exists and is not open again already.
     /// Removes it from the history; the caller opens it like any other conversation.
     pub fn take_recently_closed<'a>(
@@ -192,6 +200,34 @@ mod tests {
         );
         task.set_worktree(path.into());
         task
+    }
+
+    #[test]
+    fn a_dragged_tab_keeps_its_new_place_after_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let tasks = [task("/a"), task("/b"), task("/c")];
+        let mut tabs = ConversationTabs::default();
+        for task in &tasks {
+            tabs.open(task, tasks.iter());
+        }
+        let id = |ix: usize| tasks[ix].id().to_owned();
+        tabs.move_tab(tasks[2].id(), 0);
+        assert_eq!(tabs.ids(), [id(2), id(0), id(1)]);
+        tabs.move_tab(tasks[2].id(), 99);
+        assert_eq!(tabs.ids(), [id(0), id(1), id(2)]);
+        tabs.move_tab("missing", 0);
+        assert_eq!(tabs.ids(), [id(0), id(1), id(2)]);
+        tabs.move_tab(tasks[0].id(), 1);
+        tabs.save(root.path());
+        assert_eq!(
+            ConversationTabs::load(root.path()).ids(),
+            [id(1), id(0), id(2)]
+        );
+        assert_eq!(
+            tabs.selected(),
+            Some(tasks[2].id()),
+            "moving does not change the selection"
+        );
     }
 
     #[test]

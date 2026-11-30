@@ -9,6 +9,7 @@ export interface NativeFay {
   setPalette(foreground: number, background: number, ansi: number[]): void;
   hideBanner(): void;
   openTab(id: string): void;
+  moveTab(id: string, to: number): void;
   closeTab(id: string): string | null;
   adjacentTab(backwards: boolean): string | null;
   reopenClosedTab(): string | null;

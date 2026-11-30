@@ -1260,6 +1260,14 @@ impl Fay {
         next
     }
 
+    /// 拖拽排序标签，`to` 按挪走之后的位置算
+    #[napi]
+    pub fn move_tab(&self, id: String, to: u32) {
+        let mut state = self.lock();
+        state.tabs.move_tab(&id, to as usize);
+        self.changed(&state);
+    }
+
     #[napi]
     pub fn adjacent_tab(&self, backwards: bool) -> Option<String> {
         self.lock().tabs.adjacent(backwards)
