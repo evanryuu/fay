@@ -245,6 +245,8 @@ function typeThroughInput(term: Terminal, area: HTMLTextAreaElement) {
   let held = false;
   let settling = false;
   area.addEventListener('keydown', () => (held = true), true);
+  // Option+←、⌘←、⌘A 和鼠标点击会挪走文本框光标；组合输入插到旧字前面时，xterm 按旧长度截取会发出旧字或丢字，所以组合开始时把光标放回末尾
+  area.addEventListener('compositionstart', () => area.setSelectionRange(area.value.length, area.value.length), true);
   area.addEventListener('keyup', () => (held = false), true);
   // 组合结束后 xterm 用一个 0 毫秒定时器读文本框里组合出的字和紧跟着打的字；这个定时器排在它后面，期间文字全交给 xterm
   area.addEventListener('compositionend', () => {
