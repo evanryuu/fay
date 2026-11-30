@@ -91,6 +91,12 @@ pub enum Closure {
 struct ExternalState {
     preview: String,
     sequence: i64,
+    /// hook 报来的记录文件；Fay 里新建、后来在终端里接着聊的会话没有 Task::transcript
+    #[serde(default)]
+    transcript: Option<std::path::PathBuf>,
+    /// 打断标记要写在这个字节数之后才算这一轮被打断
+    #[serde(default)]
+    transcript_len: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -329,11 +335,25 @@ impl Task {
         self.external = Some(ExternalState {
             preview: preview.to_owned(),
             sequence,
+            transcript: None,
+            transcript_len: 0,
         });
         if changed {
             self.transition_at(status, at_ms);
         }
         changed
+    }
+    /// 外部会话的记录文件和打断标记要在其后的字节数；旧版本存下的会话没有记文件，用导入时的记录
+    pub fn external_transcript(&self) -> Option<(&std::path::Path, u64)> {
+        let state = self.external.as_ref()?;
+        let path = state.transcript.as_deref().or(self.transcript.as_deref())?;
+        Some((path, state.transcript_len))
+    }
+    pub fn set_external_transcript(&mut self, path: std::path::PathBuf, len: u64) {
+        if let Some(state) = self.external.as_mut() {
+            state.transcript = Some(path);
+            state.transcript_len = len;
+        }
     }
     pub fn transcript(&self) -> Option<&std::path::Path> {
         self.transcript.as_deref()

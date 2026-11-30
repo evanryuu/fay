@@ -68,6 +68,8 @@ struct View {
     shell_run: u32,
     /// 编辑器里打开的文件，保存时用它确认磁盘上的内容没被别人改过
     document: Option<Document>,
+    /// 外部会话的记录文件上次检查打断标记时的字节数，没变长就不再读
+    transcript_checked: u64,
 }
 
 impl View {
@@ -82,6 +84,7 @@ impl View {
             shell_output: None,
             shell_run: 0,
             document: None,
+            transcript_checked: 0,
         }
     }
 
@@ -761,7 +764,7 @@ impl Fay {
                             let _ = written.recv_timeout(Duration::from_secs(5));
                         }
                     }
-                    Ok(_) => {}
+                    Ok(_) => settle_external_interrupts(&mut fay.lock(), &fay.emit),
                     Err(failure) => {
                         let mut state = fay.lock();
                         state.external_status = workflow::external::sync_failed(&failure);
@@ -1465,6 +1468,8 @@ fn receive_external(
         if outcome.retry_only {
             continue;
         }
+        // 事件可能在打断之后才到、把会话改回运行中，记录文件没变长也要重新看一次末尾
+        state.views[ix].transcript_checked = 0;
         if let Some(ticket) = outcome.notice {
             Fay::send(
                 emit,
@@ -1482,6 +1487,39 @@ fn receive_external(
     }
     Fay::send(emit, state.snapshot());
     Some(written)
+}
+
+/// 外部 Claude Code 被 Esc 打断时收不到事件，只能看记录文件末尾；队列里还有事件时先处理事件
+fn settle_external_interrupts(state: &mut State, emit: &Emit) {
+    let mut changed = false;
+    for view in state.views.iter_mut() {
+        let task = &view.task;
+        // 归档时写库线程会写归档后的副本，这里再存一次没归档的会把它盖掉
+        if !task.is_external()
+            || !task.status().active()
+            || task.is_archived()
+            || view.archiving
+            || view.running()
+        {
+            continue;
+        }
+        let Some((transcript, from)) = task.external_transcript() else {
+            continue;
+        };
+        let len = std::fs::metadata(transcript).map(|m| m.len()).unwrap_or(0);
+        if len == view.transcript_checked {
+            continue;
+        }
+        view.transcript_checked = len;
+        if fay::integrations::external::interrupted_after(transcript, from) {
+            view.task.transition(Status::Interrupted);
+            state.persist.save(&view.task);
+            changed = true;
+        }
+    }
+    if changed {
+        Fay::send(emit, state.snapshot());
+    }
 }
 
 fn reattach(state: &mut State, terminals: Vec<TerminalInfo>) {

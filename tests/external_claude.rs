@@ -485,3 +485,33 @@ fn relaunching_keeps_an_identical_hook_helper_and_replaces_a_changed_one() {
         10
     );
 }
+
+#[test]
+fn an_esc_interrupt_after_the_last_hook_ends_the_turn_but_an_older_one_does_not() {
+    let f = Fixture::new();
+    f.write_history();
+    let append = |line: Value| {
+        let mut text = fs::read_to_string(&f.transcript).unwrap();
+        text.push_str(&(line.to_string() + "\n"));
+        fs::write(&f.transcript, text).unwrap();
+    };
+    let marker = |text: &str| json!({"type":"user","sessionId":f.id,"message":{"role":"user","content":[{"type":"text","text":text}]}});
+
+    let running = f.event("PostToolUse");
+    assert!(!external::interrupted_after(&f.transcript, running.transcript_len));
+    append(marker("[Request interrupted by user]"));
+    append(json!({"type":"file-history-snapshot"}));
+    assert!(
+        external::interrupted_after(&f.transcript, running.transcript_len),
+        "Esc after the last hook leaves only the marker behind"
+    );
+
+    let next_prompt = f.event("UserPromptSubmit");
+    assert!(
+        !external::interrupted_after(&f.transcript, next_prompt.transcript_len),
+        "a new prompt whose hook fires before Claude writes it is still running"
+    );
+    append(json!({"type":"user","sessionId":f.id,"message":{"content":"继续"}}));
+    append(marker("[Request interrupted by user for tool use]"));
+    assert!(external::interrupted_after(&f.transcript, next_prompt.transcript_len));
+}
