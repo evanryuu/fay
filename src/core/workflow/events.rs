@@ -74,6 +74,7 @@ pub fn apply_external_event(
     }
     let phase_changed =
         task.sync_external(event.status, &event.preview, event.sequence, event.at_ms);
+    task.set_external_transcript(event.transcript.clone(), event.transcript_len);
     if phase_changed || event.status == Status::Running {
         task.record_activity(event.at_ms);
     }
@@ -148,6 +149,7 @@ mod tests {
             transcript: "/missing.jsonl".into(),
             status,
             preview: format!("回复 {sequence}"),
+            transcript_len: 0,
         };
         let source =
             history::claude_event_task(&event.home, &event.session, &event.transcript, &event.cwd);
@@ -175,6 +177,18 @@ mod tests {
         );
         task.archive(Closure::Archived);
         assert!(apply_external_event(&mut task, &later, &source, false).is_none());
+    }
+
+    #[test]
+    fn a_session_started_in_fay_and_continued_in_a_terminal_remembers_the_hook_transcript() {
+        let (event, source) = external(Status::Running, 1, "/repo");
+        let mut task = running();
+        assert!(task.transcript().is_none());
+        apply_external_event(&mut task, &event, &source, false).unwrap();
+        assert_eq!(
+            task.external_transcript(),
+            Some((Path::new("/missing.jsonl"), 0))
+        );
     }
 
     #[test]

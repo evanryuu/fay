@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
@@ -252,6 +252,9 @@ pub struct ClaudeEvent {
     pub transcript: PathBuf,
     pub status: Status,
     pub preview: String,
+    /// 新一轮提问时记录文件的字节数：hook 先于提问写进记录，末尾还是上一轮的打断标记；其他事件记 0，免得按 Esc 太快时标记落在长度之前
+    #[serde(default)]
+    pub transcript_len: u64,
 }
 
 impl ClaudeEvent {
@@ -320,6 +323,11 @@ impl ClaudeEvent {
         } else {
             search::brief(value["last_assistant_message"].as_str().unwrap_or_default())
         };
+        let transcript_len = if value["hook_event_name"] == "UserPromptSubmit" {
+            fs::metadata(&transcript).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
         Ok(Some(Self {
             at_ms: crate::session::task::now_ms(),
             sequence: 0,
@@ -329,6 +337,7 @@ impl ClaudeEvent {
             transcript,
             status,
             preview,
+            transcript_len,
         }))
     }
     pub fn conversation(&self) -> Task {
@@ -340,6 +349,44 @@ impl ClaudeEvent {
                 || (!task.imported() && task.id() == self.session))
             && resolved(task.agent_home().unwrap_or(&claude_home())) == self.home
     }
+}
+
+/// 用户按 Esc 打断外部 Claude Code 时没有任何 hook，只会在记录末尾写一条「[Request interrupted by user…]」；from 之前的打断标记属于上一轮
+pub fn interrupted_after(transcript: &Path, from: u64) -> bool {
+    let Ok(mut file) = File::open(transcript) else {
+        return false;
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len <= from {
+        return false;
+    }
+    let mut tail = vec![];
+    if file
+        .seek(SeekFrom::Start(from.max(len.saturating_sub(64 * 1024))))
+        .and_then(|_| file.read_to_end(&mut tail))
+        .is_err()
+    {
+        return false;
+    }
+    let last = tail
+        .split(|byte| *byte == b'\n')
+        .rev()
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|value| {
+            matches!(value["type"].as_str(), Some("user" | "assistant"))
+                && value["isSidechain"] != true
+        });
+    let Some(last) = last else {
+        return false;
+    };
+    let content = &last["message"]["content"];
+    let text = content.as_str().or_else(|| {
+        content
+            .as_array()
+            .and_then(|items| items.iter().find_map(|item| item["text"].as_str()))
+    });
+    last["type"] == "user"
+        && text.is_some_and(|text| text.starts_with("[Request interrupted by user"))
 }
 
 /// Invoked by Claude without starting a window or returning permission decisions.
