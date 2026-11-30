@@ -293,6 +293,8 @@ export interface FayApi {
   switchDaemon(): Promise<void>;
   hideBanner(): void;
   openTab(id: string): void;
+  /** `to` 按挪走之后的位置算 */
+  moveTab(id: string, to: number): void;
   closeTab(id: string): Promise<string | null>;
   adjacentTab(backwards: boolean): Promise<string | null>;
   reopenClosedTab(): Promise<string | null>;

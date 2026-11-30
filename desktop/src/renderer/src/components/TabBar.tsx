@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { DropdownMenu } from 'radix-ui';
 import { ChevronDown, X } from 'lucide-react';
 import type { Snapshot } from '@shared/types';
+import { fay } from '../api';
 import { useActions } from '../actions';
 import { RowIndicator } from './status';
 import { Button, cx, menuContent, menuItem } from './ui';
@@ -11,6 +12,8 @@ export function TabBar({ snapshot, selected, covering }: { snapshot: Snapshot; s
   const actions = useActions();
   const strip = useRef<HTMLDivElement>(null);
   const [overflow, setOverflow] = useState(false);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [drop, setDrop] = useState<{ id: string; after: boolean } | null>(null);
   const tabs = snapshot.tabs
     .map((id) => snapshot.tasks.find((task) => task.id === id))
     .filter((task) => task !== undefined);
@@ -29,12 +32,41 @@ export function TabBar({ snapshot, selected, covering }: { snapshot: Snapshot; s
     strip.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [selected, covering, tabs.length]);
 
+  // 目标位置按挪走被拖的标签之后算，和后端 move_tab 一致；落回原位时返回 null
+  const dropIndex = (): number | null => {
+    if (!dragging || !drop) return null;
+    const ids = tabs.map((task) => task.id);
+    const from = ids.indexOf(dragging);
+    let to = ids.indexOf(drop.id) + (drop.after ? 1 : 0);
+    if (from < to) to -= 1;
+    return from === -1 || to === from ? null : to;
+  };
+  const endDrag = () => {
+    setDragging(null);
+    setDrop(null);
+  };
+  const target = dropIndex() === null ? null : drop;
+
   return (
     <>
       <div
         ref={strip}
         role="tablist"
         aria-label="会话标签"
+        // 放在整条标签栏上：松手落在两个标签的空隙里也按竖线指的位置挪
+        onDragOver={(event) => {
+          if (dragging) event.preventDefault();
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDrop(null);
+        }}
+        onDrop={(event) => {
+          if (!dragging) return;
+          event.preventDefault();
+          const to = dropIndex();
+          if (to !== null) fay.moveTab(dragging, to);
+          endDrag();
+        }}
         className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-1.5 [scrollbar-width:none]"
       >
         {tabs.map((task) => {
@@ -42,9 +74,26 @@ export function TabBar({ snapshot, selected, covering }: { snapshot: Snapshot; s
           return (
             <div
               key={task.id}
+              draggable
+              onDragStart={(event) => {
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('application/x-fay-tab', task.id);
+                setDragging(task.id);
+              }}
+              onDragOver={(event) => {
+                if (!dragging) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = 'move';
+                const rect = event.currentTarget.getBoundingClientRect();
+                const after = event.clientX > rect.left + rect.width / 2;
+                if (drop?.id !== task.id || drop.after !== after) setDrop({ id: task.id, after });
+              }}
+              onDragEnd={endDrag}
               className={cx(
                 'no-drag group flex h-7 max-w-52 min-w-24 shrink-0 items-center gap-1.5 rounded-md pr-1 pl-2 text-[13px]',
                 active ? 'bg-secondary text-foreground' : 'text-muted-foreground hover:bg-secondary-hover',
+                dragging === task.id && 'opacity-50',
+                target?.id === task.id && (target.after ? 'shadow-[inset_-2px_0_0_var(--color-ring)]' : 'shadow-[inset_2px_0_0_var(--color-ring)]'),
               )}
             >
               <button

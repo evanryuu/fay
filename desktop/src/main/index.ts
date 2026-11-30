@@ -136,6 +136,7 @@ function registerIpc() {
   ipcMain.on('rename', (_e, id: string, title: string) => fay?.rename(id, title));
   ipcMain.on('hideBanner', () => fay?.hideBanner());
   ipcMain.on('openTab', (_e, id: string) => fay?.openTab(id));
+  ipcMain.on('moveTab', (_e, id: string, to: number) => fay?.moveTab(id, to));
   handle('closeTab', (id: string) => controller().closeTab(id));
   handle('adjacentTab', (backwards: boolean) => controller().adjacentTab(backwards));
   handle('reopenClosedTab', () => controller().reopenClosedTab());
