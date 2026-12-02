@@ -13,7 +13,8 @@ export interface NativeFay {
   closeTab(id: string): string | null;
   adjacentTab(backwards: boolean): string | null;
   reopenClosedTab(): string | null;
-  repositoryFor(directory: string): string;
+  addProject(directory: string): string;
+  removeProject(path: string): void;
   discover(agent: string): string | null;
   create(repository: string, prompt: string, title: string, base: string, agent: string, executable: string): Promise<string>;
   checkDraft(repository: string, prompt: string, title: string, base: string, agent: string, executable: string): string | null;
@@ -40,6 +41,8 @@ export interface NativeFay {
   openShell(id: string): void;
   files(id: string): Promise<string>;
   searchFiles(id: string, query: string): Promise<string>;
+  changes(id: string): Promise<string>;
+  fileDiff(id: string, base: string, path: string, oldPath: string | null, untracked: boolean): Promise<string>;
   openFile(id: string, relative: string): Promise<string>;
   saveFile(id: string, text: string): Promise<string>;
   voiceAuthorize(): Promise<string>;

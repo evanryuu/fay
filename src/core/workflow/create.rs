@@ -3,7 +3,8 @@ use crate::{
     agent,
     session::{
         history,
-        naming::conversation_title,
+        naming::{conversation_title, directory_conversation},
+        projects,
         task::{AgentKind, Task},
     },
     vcs::worktree,
@@ -33,7 +34,7 @@ pub enum Invalid {
 impl Invalid {
     pub fn message(&self) -> String {
         match self {
-            Self::MissingRepository => "从左侧选择项目，或添加本地仓库。".into(),
+            Self::MissingRepository => "从左侧选择项目，或添加一个项目文件夹。".into(),
             Self::MissingPrompt => "写下这次想让 Agent 完成的任务。".into(),
             Self::MissingExecutable(agent) => {
                 format!(
@@ -87,6 +88,18 @@ pub fn create_worktree(mut task: Task, repository: &Path, base: &str) -> anyhow:
     Ok(task)
 }
 
+/// 会阻塞：Git 仓库从起始分支新建 worktree；普通文件夹没法建 worktree，Agent 直接在文件夹里工作
+pub fn create_conversation(draft: &Draft) -> anyhow::Result<Task> {
+    if projects::can_branch(&draft.repository) {
+        return create_worktree(draft.task(), &draft.repository, draft.base());
+    }
+    let mut task =
+        directory_conversation(&draft.repository, draft.agent, draft.executable.clone())?;
+    let template = draft.task();
+    task.set_prompt(template.prompt().to_owned(), template.title().to_owned());
+    Ok(task)
+}
+
 /// 在项目目录里直接开 CLI，不建 worktree；找不到 CLI 时返回给人看的说明
 pub fn check_directory_executable(agent: AgentKind, executable: &Path) -> Result<(), String> {
     if agent::executable(executable) {
@@ -126,6 +139,23 @@ mod tests {
             agent: AgentKind::Claude,
             executable: "/bin/sh".into(),
         }
+    }
+
+    #[test]
+    fn a_plain_folder_starts_in_place_with_the_typed_task() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        let mut draft = draft();
+        draft.repository = folder.clone();
+        let task = create_conversation(&draft).unwrap();
+        assert_eq!(task.worktree(), folder);
+        assert!(task.uses_existing_directory());
+        assert_eq!(
+            task.prompt(),
+            "修复登录页按钮被遮住的问题\n验收：窄窗口下能点到"
+        );
+        assert_eq!(task.title(), "修复登录页按钮被遮住的问题");
+        assert_eq!(task.branch(), "");
     }
 
     #[test]

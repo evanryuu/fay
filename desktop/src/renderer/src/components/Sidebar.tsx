@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Droplets,
+  FolderPlus,
   Inbox,
   ListFilter,
   ListTodo,
@@ -14,7 +15,7 @@ import {
   Settings2,
   SquarePen,
 } from 'lucide-react';
-import type { Conversation, Snapshot } from '@shared/types';
+import type { Conversation, Project, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
 import { shortAgo } from '../time';
@@ -29,8 +30,9 @@ export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos' | 'boar
 export type Appearance = 'system' | 'light' | 'dark';
 
 type Row =
-  | { kind: 'project'; path: string; count: number; collapsed: boolean; exists: boolean }
+  | { kind: 'project'; path: string; count: number; collapsed: boolean; exists: boolean; project: Project | undefined }
   | { kind: 'conversation'; task: Conversation }
+  | { kind: 'empty'; path: string }
   | { kind: 'more'; path: string; hidden: number };
 
 interface Props {
@@ -53,6 +55,7 @@ interface Props {
 /** 按项目分组、组内按最近活动排序；选中的会话即使排在第五个之后也会露出来 */
 function sidebarRows(
   tasks: Conversation[],
+  projects: Project[],
   archived: boolean,
   selected: string | null,
   collapsed: Set<string>,
@@ -74,11 +77,26 @@ function sidebarRows(
     if (members) members.push(task);
     else groups.set(key, [task]);
   }
+  // 手动添加、还没有会话的项目排在最前，最新添加的在最上面，加完就能看到；筛选时只在项目名匹配时列出
+  const fresh = archived
+    ? []
+    : projects
+        .filter((project) => project.added && !groups.has(project.path))
+        .filter((project) => !filtering || terms.every((term) => baseName(project.path).toLowerCase().includes(term)))
+        .reverse()
+        .map((project): [string, Conversation[]] => [project.path, []]);
+  const info = new Map(projects.map((project) => [project.path, project]));
   const rows: Row[] = [];
-  for (const [path, members] of groups) {
+  for (const [path, members] of [...fresh, ...groups]) {
     const isCollapsed = !filtering && collapsed.has(path);
-    rows.push({ kind: 'project', path, count: members.length, collapsed: isCollapsed, exists: members.some((task) => task.repositoryExists) });
+    const project = info.get(path);
+    const exists = members.length === 0 || members.some((task) => task.repositoryExists);
+    rows.push({ kind: 'project', path, count: members.length, collapsed: isCollapsed, exists, project });
     if (isCollapsed) continue;
+    if (members.length === 0) {
+      rows.push({ kind: 'empty', path });
+      continue;
+    }
     const at = members.findIndex((task) => task.id === selected);
     const shown = filtering || expanded.has(path) ? members.length : Math.max(RECENT_PER_PROJECT, at + 1);
     for (const task of members.slice(0, shown)) rows.push({ kind: 'conversation', task });
@@ -98,8 +116,8 @@ export function Sidebar(props: Props) {
   const [query, setQuery] = useState('');
   const filterButton = useRef<HTMLButtonElement>(null);
   const rows = useMemo(
-    () => sidebarRows(snapshot.tasks, archivedView, selected, collapsed, expanded, query),
-    [snapshot.tasks, archivedView, selected, collapsed, expanded, query],
+    () => sidebarRows(snapshot.tasks, snapshot.projects, archivedView, selected, collapsed, expanded, query),
+    [snapshot.tasks, snapshot.projects, archivedView, selected, collapsed, expanded, query],
   );
   const closeFilter = () => {
     setQuery('');
@@ -156,6 +174,11 @@ export function Sidebar(props: Props) {
             </span>
           </Tip>
         )}
+        {!archivedView && (
+          <IconButton size="xs" label="添加项目" tip="添加项目文件夹，不要求是 Git 仓库" className="-my-0.5" onClick={actions.addProject}>
+            <FolderPlus className="size-3.5" />
+          </IconButton>
+        )}
         <IconButton
           ref={filterButton}
           size="xs"
@@ -201,6 +224,13 @@ export function Sidebar(props: Props) {
                 <ProjectRow key={`p:${row.path}`} row={row} busy={busy} agentLabel={props.agentLabel}
                   // 筛选时所有项目都展开，点了也不改保存的折叠状态，免得清掉关键词后项目莫名收起
                   onToggle={() => !query.trim() && props.toggleCollapsed(row.path)} />
+              );
+            if (row.kind === 'empty')
+              return (
+                <div key={`e:${row.path}`} className="flex h-8 items-center gap-2 px-2 text-xs text-muted-foreground">
+                  <span className="size-4 shrink-0" />
+                  还没有会话
+                </div>
               );
             if (row.kind === 'more')
               return (
@@ -286,7 +316,8 @@ function ProjectRow(props: {
   onToggle(): void;
 }) {
   const actions = useActions();
-  const { path, count, collapsed } = props.row;
+  const { path, count, collapsed, project } = props.row;
+  const git = project?.git ?? true;
   const other = path === '';
   const label = other ? '其他' : baseName(path);
   const header = (
@@ -333,7 +364,7 @@ function ProjectRow(props: {
             在此目录开始 {props.agentLabel} 会话
           </ContextMenu.Item>
           <ContextMenu.Item className={menuItem} disabled={props.busy} onSelect={() => actions.newConversation(path)}>
-            新会话（独立 worktree）…
+            {git ? '新会话（独立 worktree）…' : '新会话…'}
           </ContextMenu.Item>
           <ContextMenu.Separator className={menuSeparator} />
           <ContextMenu.Item className={menuItem} onSelect={() => navigator.clipboard.writeText(path)}>
@@ -342,6 +373,14 @@ function ProjectRow(props: {
           <ContextMenu.Item className={menuItem} disabled={!props.row.exists} onSelect={() => fay.revealPath(path)}>
             在访达中显示
           </ContextMenu.Item>
+          {project?.added && count === 0 && (
+            <>
+              <ContextMenu.Separator className={menuSeparator} />
+              <ContextMenu.Item className={menuItem} onSelect={() => fay.removeProject(path).catch((failure: Error) => actions.showError(failure.message))}>
+                从侧栏移除
+              </ContextMenu.Item>
+            </>
+          )}
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu.Root>

@@ -464,6 +464,15 @@ function pasteText(term: Terminal, text: string) {
   term.paste(text.replace(/\x1b/g, ''));
 }
 
+/** 把文字按粘贴填进终端的输入框并聚焦，不按回车；终端还没创建时返回 false */
+export function pasteInto(key: string, text: string): boolean {
+  const term = entries.get(key)?.term;
+  if (!term) return false;
+  pasteText(term, text);
+  term.focus();
+  return true;
+}
+
 /** 和 ⌘V 一样：有文字就按粘贴发送（CLI 开着括号粘贴模式时会自动包上），只有图片时发 Ctrl-V */
 export async function paste(key: string) {
   const term = entries.get(key)?.term;

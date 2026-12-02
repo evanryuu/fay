@@ -60,6 +60,14 @@ export interface Snapshot {
   daemonError: string | null;
   agents: { kind: AgentKind; label: string }[];
   external: { enabled: boolean; changing: boolean; status: string; label: string };
+  /** 手动添加的项目加上会话所在的项目；git 为 false 的文件夹里 Agent 直接在原地工作 */
+  projects: Project[];
+}
+
+export interface Project {
+  path: string;
+  added: boolean;
+  git: boolean;
 }
 
 export interface Confirmation {
@@ -215,6 +223,35 @@ export interface FileSearch {
   truncated: boolean;
 }
 
+/** 会话目录相对起点的改动；起点是上游默认分支的分叉点，没有上游时是当前提交 */
+export interface Changes {
+  base: { commit: string; label: string | null; commits: number };
+  files: ChangedFile[];
+}
+
+export interface ChangedFile {
+  path: string;
+  oldPath: string | null;
+  status: 'A' | 'M' | 'D' | 'R' | 'T';
+  /** 二进制文件或太大的新文件没有行数 */
+  added: number | null;
+  removed: number | null;
+  untracked: boolean;
+}
+
+export interface DiffLine {
+  kind: ' ' | '+' | '-';
+  old: number | null;
+  new: number | null;
+  text: string;
+}
+
+export interface FileDiff {
+  binary: boolean;
+  hunks: { header: string; lines: DiffLine[] }[];
+  truncated: boolean;
+}
+
 export interface Draft {
   repository: string;
   prompt: string;
@@ -248,6 +285,7 @@ export type Command =
   | { kind: 'previousTab' }
   | { kind: 'save' }
   | { kind: 'searchFiles' }
+  | { kind: 'review' }
   | { kind: 'externalSync' }
   | { kind: 'voice' }
   | { kind: 'appearance'; value: Appearance }
@@ -298,7 +336,9 @@ export interface FayApi {
   closeTab(id: string): Promise<string | null>;
   adjacentTab(backwards: boolean): Promise<string | null>;
   reopenClosedTab(): Promise<string | null>;
-  repositoryFor(directory: string): Promise<string>;
+  /** 加进侧栏；Git 仓库里的子目录会换成仓库根目录，返回实际加进去的路径 */
+  addProject(directory: string): Promise<string>;
+  removeProject(path: string): Promise<void>;
   quitConfirmation(stopAgents: boolean): Promise<Confirmation>;
   finishQuit(stopAgents: boolean): void;
   appearance(): Promise<Appearance>;
@@ -312,6 +352,8 @@ export interface FayApi {
   openShell(id: string): Promise<void>;
   files(id: string): Promise<string[]>;
   searchFiles(id: string, query: string): Promise<FileSearch>;
+  changes(id: string): Promise<Changes>;
+  fileDiff(id: string, base: string, path: string, oldPath: string | null, untracked: boolean): Promise<FileDiff>;
   /** 返回文件内容；保存时控制器用打开时的内容确认磁盘上的文件没被改过 */
   openFile(id: string, relative: string): Promise<string>;
   saveFile(id: string, text: string): Promise<string>;

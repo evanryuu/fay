@@ -225,6 +225,12 @@ impl Task {
     pub fn use_history_title(&mut self) {
         self.placeholder_title = true;
     }
+    /// 从表单开始的会话带着任务：第一次启动 CLI 时交给它，名称用表单里的
+    pub fn set_prompt(&mut self, prompt: String, title: String) {
+        self.prompt = prompt;
+        self.title = title;
+        self.placeholder_title = false;
+    }
     /// 空白名称不改，返回值表示标题是否真的变了
     pub fn rename(&mut self, title: &str) -> bool {
         let title = title.trim();

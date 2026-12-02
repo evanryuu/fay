@@ -140,7 +140,8 @@ function registerIpc() {
   handle('closeTab', (id: string) => controller().closeTab(id));
   handle('adjacentTab', (backwards: boolean) => controller().adjacentTab(backwards));
   handle('reopenClosedTab', () => controller().reopenClosedTab());
-  handle('repositoryFor', (directory: string) => controller().repositoryFor(directory));
+  handle('addProject', (directory: string) => controller().addProject(directory));
+  handle('removeProject', (path: string) => controller().removeProject(path));
   handle('archiveConfirmation', (id: string, closure: string) => {
     const json = controller().archiveConfirmation(id, closure);
     return json ? JSON.parse(json) : null;
@@ -178,6 +179,10 @@ function registerIpc() {
   handle('openShell', (id: string) => controller().openShell(id));
   handle('files', async (id: string) => JSON.parse(await controller().files(id)));
   handle('searchFiles', async (id: string, query: string) => JSON.parse(await controller().searchFiles(id, query)));
+  handle('changes', async (id: string) => JSON.parse(await controller().changes(id)));
+  handle('fileDiff', async (id: string, base: string, path: string, oldPath: string | null, untracked: boolean) =>
+    JSON.parse(await controller().fileDiff(id, base, path, oldPath, untracked)),
+  );
   handle('openFile', (id: string, relative: string) => controller().openFile(id, relative));
   handle('saveFile', (id: string, text: string) => controller().saveFile(id, text));
   handle('voiceAuthorize', async () => {
@@ -236,6 +241,7 @@ function menu() {
         item('保存文件', 'CmdOrCtrl+S', { kind: 'save' }),
         item('搜索会话…', 'CmdOrCtrl+K', { kind: 'search' }),
         item('在文件中搜索…', 'CmdOrCtrl+Shift+F', { kind: 'searchFiles' }),
+        item('查看改动', 'CmdOrCtrl+Shift+D', { kind: 'review' }),
         item('外部 Claude Code 同步…', undefined, { kind: 'externalSync' }),
         // ⌘⇧Space 由界面自己处理：要分清按住和松开，菜单快捷键只有按下
         item('语音输入（⌘⇧Space）', undefined, { kind: 'voice' }),

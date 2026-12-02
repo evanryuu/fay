@@ -23,7 +23,7 @@ pub fn confirmation(task: &Task, closure: Closure) -> Option<Confirmation> {
     let path = task.worktree().display();
     let message = if task.uses_existing_directory() {
         format!(
-            "{title}\n\nFay 会停止这个会话的终端，并归档会话。原目录、文件和 Git 分支都会保留：\n{path}"
+            "{title}\n\nFay 会停止这个会话的终端，并归档会话。原目录和里面的文件都会保留：\n{path}"
         )
     } else {
         format!(

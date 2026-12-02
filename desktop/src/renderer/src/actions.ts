@@ -8,6 +8,8 @@ export interface Actions {
   closeTab(id: string): void;
   newConversation(project?: string | null): void;
   startInDirectory(directory: string | null, requirementKey?: string): void;
+  /** 选一个文件夹加进侧栏，不要求是 Git 仓库 */
+  addProject(): void;
   openSearch(): void;
   openInbox(): void;
   requestArchive(task: Conversation, closure: Closure): void;
@@ -22,6 +24,7 @@ export interface Actions {
   saveFile(id: string): void;
   discardFile(id: string): void;
   toggleCode(id: string): void;
+  toggleReview(id: string): void;
   toggleTerminal(id: string): void;
   /** 收起工作目录终端；进程退出后也只是收起，不会重新打开一个 */
   hideTerminal(id: string): void;

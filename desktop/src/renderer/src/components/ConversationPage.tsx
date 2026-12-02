@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ContextMenu, DropdownMenu } from 'radix-ui';
-import { BellOff, ChevronDown, Copy, Ellipsis, ExternalLink, FolderClosed, GitBranch, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
+import { BellOff, ChevronDown, Copy, Ellipsis, ExternalLink, FolderClosed, GitBranch, GitCompareArrows, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Conversation, SlackFollow, SlackWait, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
@@ -9,6 +9,7 @@ import * as editors from '../editors';
 import * as terminals from '../terminals';
 import { ConversationDropdownItems } from './ConversationMenu';
 import { FilesPanel } from './FilesPanel';
+import { ReviewPanel } from './ReviewPanel';
 import { Split } from './Split';
 import { RowIndicator } from './status';
 import { Button, Hint, IconButton, Tip, cx, menuContent, menuItem, menuLabel, menuSeparator } from './ui';
@@ -16,6 +17,8 @@ import { Button, Hint, IconButton, Tip, cx, menuContent, menuItem, menuLabel, me
 /** 每个会话自己的面板开关，切换会话后保持原样 */
 export interface Panels {
   code: boolean;
+  /** 改动面板和文件面板占同一个位置，打开一个会收起另一个 */
+  review: boolean;
   terminal: boolean;
 }
 
@@ -49,10 +52,13 @@ function Heading({ task, note, snapshot }: { task: Conversation; note?: string; 
           <span className="min-w-0 truncate">{baseName(task.worktree)}</span>
         </span>
       </Tip>
-      <span className="flex min-w-0 flex-1 items-center gap-1 text-xs text-muted-foreground">
-        {!note && <GitBranch className="size-3.5 shrink-0" />}
-        <span className="min-w-0 truncate">{note ?? task.branch}</span>
-      </span>
+      {/* 普通文件夹里的会话没有分支 */}
+      {(note || task.branch) && (
+        <span className="flex min-w-0 flex-1 items-center gap-1 text-xs text-muted-foreground">
+          {!note && <GitBranch className="size-3.5 shrink-0" />}
+          <span className="min-w-0 truncate">{note ?? task.branch}</span>
+        </span>
+      )}
     </div>
   );
 }
@@ -453,6 +459,11 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
       {conversation}
       {code}
     </Split>
+  ) : panels.review ? (
+    <Split key="conversation-review" name="conversation-review" direction="row" size={720} min={320} label="调整改动面板宽度">
+      {conversation}
+      <ReviewPanel task={task} />
+    </Split>
   ) : (
     conversation
   );
@@ -468,6 +479,15 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
         <LinkedItems task={task} />
         <SlackFollows task={task} />
         <div className="flex shrink-0 items-center gap-0.5">
+          <IconButton
+            label={panels.review ? '收起改动' : '查看改动'}
+            tip="改动 · ⌘⇧D"
+            selected={panels.review}
+            aria-pressed={panels.review}
+            onClick={() => actions.toggleReview(task.id)}
+          >
+            <GitCompareArrows className="size-4" />
+          </IconButton>
           <IconButton
             label={panels.code ? '收起文件与编辑器' : '打开文件与编辑器'}
             tip="文件与编辑器"
