@@ -82,6 +82,8 @@ impl Phase {
         match event {
             Event::Running => Self::Running,
             Event::Waiting if self != Self::Completed => Self::Waiting,
+            // 授权框弹出 6 秒后 Claude 才发 Notification，这期间 fay_send 粘进去的回车会被当成「同意」，所以请求一到就先当成在等
+            Event::Request(_) if self != Self::Completed => Self::Waiting,
             Event::Completed => Self::Completed,
             Event::Failed(_) => Self::Failed,
             Event::Exited(_) => Self::Exited,
@@ -379,7 +381,19 @@ enum Incoming {
 
 #[cfg(test)]
 mod tests {
-    use super::WireLine;
+    use super::{Phase, WireLine};
+    use crate::agent::Event;
+
+    #[test]
+    fn a_permission_request_counts_as_waiting_so_fay_send_cannot_answer_the_dialog() {
+        let phase = Phase::Running.after(&Event::Request("运行命令：git push".into()));
+        assert_eq!(phase, Phase::Waiting);
+        assert_eq!(phase.after(&Event::Running), Phase::Running);
+        assert_eq!(
+            Phase::Completed.after(&Event::Request("x".into())),
+            Phase::Completed
+        );
+    }
     use crate::terminal::{Terminal, TerminalPalette};
     use alacritty_terminal::selection::SelectionType;
     use std::time::{Duration, Instant};

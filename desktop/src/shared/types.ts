@@ -26,6 +26,8 @@ export interface Conversation {
   existingDirectory: boolean;
   parent: string | null;
   preview: string | null;
+  /** 等授权时 Claude 想做的事，例如「运行命令：git push」；其他时候为 null */
+  request: string | null;
   running: boolean;
   /** 接着一个终端，进程退出后也保留最后的画面 */
   attached: boolean;

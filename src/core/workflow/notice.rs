@@ -30,7 +30,12 @@ impl Ticket {
             epoch: task.completion_epoch(),
             status: Status::Waiting,
             title: format!("{} · 等待授权", task.title()),
-            body: format!("{} 正在等待你的授权，点击返回会话。", task.agent().label()),
+            body: match task.request() {
+                Some(request) => {
+                    format!("{} 想{request}。点击返回会话确认。", task.agent().label())
+                }
+                None => format!("{} 正在等待你的授权，点击返回会话。", task.agent().label()),
+            },
         }
     }
 

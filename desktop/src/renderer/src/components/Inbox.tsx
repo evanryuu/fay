@@ -51,6 +51,8 @@ export function Inbox({ snapshot, now }: { snapshot: Snapshot; now: number }) {
         {pending.map((task) => {
           const waiting = waitingTime(task.attentionSinceMs, now);
           const reply = previews[task.id] || task.preview || '暂无回复';
+          // 等授权时最要紧的是它想做什么，放在最新回复前面；批准后命令还在跑时状态仍是等待，所以不写「等你确认」
+          const asking = task.request;
           const project = task.repository ? baseName(task.repository) : '无项目';
           const details = `${task.title}\n会话目录：${task.worktree}\nWorktree：${task.checkout}\n最后更新：${localTime(task.lastActivityMs)}\n${waiting}`;
           return (
@@ -58,7 +60,7 @@ export function Inbox({ snapshot, now }: { snapshot: Snapshot; now: number }) {
               <Tip text={details}>
                 <button
                   type="button"
-                  aria-label={`打开待处理会话：${task.title}，${task.statusLabel}，${waiting}${task.unread ? '，未读' : ''}`}
+                  aria-label={`打开待处理会话：${task.title}，${task.statusLabel}${asking ? `，${asking}` : ''}，${waiting}${task.unread ? '，未读' : ''}`}
                   onClick={() => actions.openConversation(task.id)}
                   className="flex min-w-0 flex-1 flex-col gap-1 rounded-md px-3 py-2.5 text-left outline-none hover:bg-secondary-hover focus-visible:ring-2 focus-visible:ring-ring"
                 >
@@ -72,6 +74,7 @@ export function Inbox({ snapshot, now }: { snapshot: Snapshot; now: number }) {
                       {task.statusLabel} · {shortAgo(task.lastActivityMs, now)}
                     </span>
                   </span>
+                  {asking && <span className="w-full truncate pl-5 text-[13px]">{asking}</span>}
                   <span className="line-clamp-2 w-full pl-5 text-[13px] text-muted-foreground">{reply}</span>
                 </button>
               </Tip>

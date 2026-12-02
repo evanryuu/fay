@@ -145,6 +145,9 @@ pub struct Task {
     /// 用户在 Fay 里改过名，原生会话的标题以后都不再覆盖它
     #[serde(default)]
     renamed: bool,
+    /// 等授权时 Claude 想做的事；离开等待状态就清掉
+    #[serde(default)]
+    request: Option<String>,
     /// 最近一次在 CLI 里用 /rename 起的名字；只在它变化时才覆盖标题，否则会盖掉之后在 Fay 里改的名
     #[serde(default)]
     pub(crate) native_title: Option<String>,
@@ -192,6 +195,7 @@ impl Task {
             external: None,
             placeholder_title: false,
             renamed: false,
+            request: None,
             native_title: None,
             parent: None,
             idle_stopped: false,
@@ -224,6 +228,15 @@ impl Task {
     }
     pub fn use_history_title(&mut self) {
         self.placeholder_title = true;
+    }
+    pub fn set_request(&mut self, text: String) {
+        self.request = Some(text);
+    }
+    /// 只在等授权时有值
+    pub fn request(&self) -> Option<&str> {
+        (self.status == Status::Waiting)
+            .then_some(self.request.as_deref())
+            .flatten()
     }
     /// 从表单开始的会话带着任务：第一次启动 CLI 时交给它，名称用表单里的
     pub fn set_prompt(&mut self, prompt: String, title: String) {
@@ -507,6 +520,9 @@ impl Task {
             return;
         }
         self.restore_attention_time();
+        if status != Status::Waiting {
+            self.request = None;
+        }
         if matches!(status, Status::Completed | Status::Waiting) && self.status != status {
             self.completion_epoch = self.completion_epoch.saturating_add(1);
         }
