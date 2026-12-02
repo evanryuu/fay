@@ -661,8 +661,8 @@ export function App() {
       <TodosContext.Provider value={todos}>
       <div className="relative flex h-full flex-col bg-sidebar text-foreground">
         <VoiceBar listening={voice.listening} />
-        <div className="drag flex h-10 shrink-0 items-stretch">
-          <div style={{ width: SIDEBAR_WIDTH }} className="shrink-0" />
+        <div className="flex h-10 shrink-0 items-stretch">
+          <div style={{ width: SIDEBAR_WIDTH }} className="drag shrink-0" />
           <div className="flex min-w-0 flex-1 items-center gap-2 pr-2 pl-1">
             <TabBar snapshot={snapshot} selected={selected} covering={covering} />
             <VoiceButton listening={voice.listening !== null} pressed={voice.pressed} released={voice.released} />
