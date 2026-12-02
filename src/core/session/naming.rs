@@ -23,14 +23,16 @@ pub fn directory_conversation(
     use anyhow::Context;
     let directory = directory.canonicalize().context("项目目录不存在")?;
     anyhow::ensure!(directory.is_dir(), "项目路径不是目录");
-    let output = std::process::Command::new("git")
+    // 不是 Git 仓库的文件夹也能开会话，这时没有分支
+    let branch = std::process::Command::new("git")
         .arg("-C")
         .arg(&directory)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
-        .context("无法读取项目分支")?;
-    anyhow::ensure!(output.status.success(), "项目不是有效的 Git 工作目录");
-    let branch = String::from_utf8(output.stdout)?.trim().to_owned();
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
     let mut task = Task::in_directory("新会话".into(), directory, branch, agent, executable);
     task.use_history_title();
     history::resolve_locations(std::slice::from_mut(&mut task));
@@ -130,13 +132,27 @@ mod tests {
     }
 
     #[test]
-    fn direct_conversation_rejects_missing_or_non_git_directories() {
+    fn direct_conversation_rejects_a_missing_directory() {
         let temp = tempfile::tempdir().unwrap();
-        for directory in [temp.path().to_path_buf(), temp.path().join("missing")] {
-            assert!(
-                directory_conversation(&directory, AgentKind::Claude, "claude".into()).is_err()
-            );
-        }
+        assert!(
+            directory_conversation(
+                &temp.path().join("missing"),
+                AgentKind::Claude,
+                "claude".into()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn direct_conversation_works_in_a_plain_folder_without_a_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        let task = directory_conversation(&folder, AgentKind::Claude, "claude".into()).unwrap();
+        assert_eq!(task.worktree(), folder);
+        assert_eq!(task.repository(), Some(folder.as_path()));
+        assert_eq!(task.branch(), "");
+        assert!(task.uses_existing_directory());
     }
 
     #[test]

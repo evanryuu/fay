@@ -903,7 +903,10 @@ fn child_task(parent: &Task, prompt: &str, title: Option<&str>, in_place: bool) 
             .arg(parent.worktree())
             .args(["rev-parse", "HEAD"])
             .output()?;
-        ensure!(output.status.success(), "读不到发起派发的会话当前的提交");
+        ensure!(
+            output.status.success(),
+            "发起派发的会话不在有提交的 Git 仓库里，不能新建 worktree；可以改用 --here 在同一目录派发"
+        );
         let base = String::from_utf8(output.stdout)?.trim().to_owned();
         let mut task = Task::new(
             title,

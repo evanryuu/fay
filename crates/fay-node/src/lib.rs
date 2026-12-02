@@ -7,14 +7,14 @@ use fay::{
     session::{
         history,
         naming::directory_conversation,
-        search,
+        projects, search,
         tabs::ConversationTabs,
         task::{AgentKind, Closure, Status, Task as Conversation},
     },
     storage::{self, store::Store},
     terminal::TerminalPalette,
     tracker::ItemRef,
-    vcs::worktree,
+    vcs::{changes, worktree},
     workflow::{
         self, archive, create, events, idle, import, notice, persist::Persister, quit, switch,
     },
@@ -130,6 +130,8 @@ struct State {
     stale: bool,
     upgrading: bool,
     banner_hidden: bool,
+    /// 侧栏里手动添加的项目，和 projects.json 保持一致
+    added_projects: Vec<PathBuf>,
     views: Vec<View>,
     exe: PathBuf,
     palette: TerminalPalette,
@@ -170,9 +172,28 @@ impl State {
         let mut order: Vec<usize> = (0..self.views.len()).collect();
         order.sort_by_key(|ix| std::cmp::Reverse(self.views[*ix].task.last_activity_ms()));
         let tasks: Vec<Value> = order.iter().map(|ix| dto(&self.views[*ix])).collect();
+        let mut paths: Vec<PathBuf> = self.added_projects.clone();
+        for view in &self.views {
+            if let Some(repository) = view.task.repository()
+                && !paths.iter().any(|path| path == repository)
+            {
+                paths.push(repository.to_path_buf());
+            }
+        }
+        let projects: Vec<Value> = paths
+            .iter()
+            .map(|path| {
+                json!({
+                    "path": path,
+                    "added": self.added_projects.contains(path),
+                    "git": projects::is_repository(path),
+                })
+            })
+            .collect();
         json!({
             "kind": "snapshot",
             "tasks": tasks,
+            "projects": projects,
             "tabs": self.tabs.ids(),
             "selectedTab": self.tabs.selected(),
             "banner": switch::banner(self.census(), self.upgrading, self.stale, self.banner_hidden),
@@ -501,7 +522,9 @@ impl Fay {
             }));
         });
         let trackers = fay::tracker::registry::Trackers::detect(&store);
+        let added_projects = projects::load(store.root());
         let mut state = State {
+            added_projects,
             store,
             persist,
             daemon,
@@ -1132,6 +1155,32 @@ impl Fay {
         }))
     }
 
+    /// 会话目录所在仓库从起点到工作区的改动文件，返回 {base, files}
+    #[napi]
+    pub fn changes(&self, id: String) -> napi::Result<AsyncTask<Blocking>> {
+        let root = self.worktree(&id)?;
+        Ok(Blocking::spawn(move || {
+            Ok(serde_json::to_string(&changes::changes(&root)?)?)
+        }))
+    }
+
+    /// 一个改动文件的逐行差异，返回 {binary, hunks, truncated}
+    #[napi]
+    pub fn file_diff(
+        &self,
+        id: String,
+        base: String,
+        path: String,
+        old_path: Option<String>,
+        untracked: bool,
+    ) -> napi::Result<AsyncTask<Blocking>> {
+        let root = self.worktree(&id)?;
+        Ok(Blocking::spawn(move || {
+            let diff = changes::file_diff(&root, &base, &path, old_path.as_deref(), untracked)?;
+            Ok(serde_json::to_string(&diff)?)
+        }))
+    }
+
     /// 按文件名和内容搜索，返回 {names, lines: [{path, line, text}], truncated}
     #[napi]
     pub fn search_files(&self, id: String, query: String) -> napi::Result<AsyncTask<Blocking>> {
@@ -1281,13 +1330,33 @@ impl Fay {
         tabs.take_recently_closed(views.iter().map(|view| &view.task))
     }
 
-    /// 选中的目录在某个 Git 仓库里时换成仓库根目录
+    /// 加进侧栏的项目列表；Git 仓库里的子目录会换成仓库根目录，返回实际加进去的路径
     #[napi]
-    pub fn repository_for(&self, directory: String) -> String {
-        let path = PathBuf::from(&directory);
-        history::repository_for(&path)
-            .map(|repository| repository.to_string_lossy().into_owned())
-            .unwrap_or(directory)
+    pub fn add_project(&self, directory: String) -> napi::Result<String> {
+        let path = PathBuf::from(&directory)
+            .canonicalize()
+            .map_err(|_| error("这个文件夹不存在"))?;
+        if !path.is_dir() {
+            return Err(error("请选择文件夹"));
+        }
+        let path = history::repository_for(&path).unwrap_or(path);
+        let mut state = self.lock();
+        if projects::add(state.store.root(), &path).map_err(error)? {
+            state.added_projects.push(path.clone());
+            self.changed(&state);
+        }
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// 只从手动添加的列表里去掉，文件夹和会话都不动
+    #[napi]
+    pub fn remove_project(&self, path: String) -> napi::Result<()> {
+        let mut state = self.lock();
+        let path = PathBuf::from(path);
+        projects::remove(state.store.root(), &path).map_err(error)?;
+        state.added_projects.retain(|item| item != &path);
+        self.changed(&state);
+        Ok(())
     }
 
     /// 设置里「外部 Claude Code」的确认文案；正在切换时返回 null
@@ -1568,9 +1637,7 @@ impl NapiTask for CreateJob {
 
     fn compute(&mut self) -> napi::Result<()> {
         let task = match self.plan.take().ok_or_else(|| error("重复执行"))? {
-            CreatePlan::Worktree(draft) => {
-                create::create_worktree(draft.task(), &draft.repository, draft.base())
-            }
+            CreatePlan::Worktree(draft) => create::create_conversation(&draft),
             CreatePlan::Directory(directory, agent, executable) => {
                 directory_conversation(&directory, agent, executable)
             }

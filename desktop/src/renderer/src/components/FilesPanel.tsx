@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, File, FolderClosed, FolderOpen, RefreshCw, S
 import type { FileSearch } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
+import { useTurnEnded } from './turns';
 import { IconButton, cx } from './ui';
 
 interface Node {
@@ -92,14 +93,7 @@ export function FilesPanel({ id, focusSearch, status, running }: { id: string; f
       .finally(() => setLoading(false));
   };
   useEffect(refresh, [id]);
-  // 一轮完成、失败或 CLI 退出时重新读文件树：Agent 可能改了文件
-  const previous = useRef({ status, running });
-  useEffect(() => {
-    const before = previous.current;
-    const ended = (status !== before.status && (status === 'Completed' || status === 'Failed')) || (before.running && !running);
-    if (ended) refresh();
-    previous.current = { status, running };
-  }, [status, running]);
+  useTurnEnded(status, running, refresh);
 
   // 每次 ⌘⇧F 只聚焦一次；面板因为布局变化重新挂载时不再抢焦点
   useEffect(() => {

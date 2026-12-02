@@ -65,6 +65,8 @@ export function NewConversation(props: Props) {
   const repository = draft.repository.trim();
   const project = baseName(repository);
   const agentLabel = snapshot.agents.find((agent) => agent.kind === draft.agent)?.label ?? draft.agent;
+  /** 普通文件夹建不了 worktree，Agent 直接在文件夹里工作 */
+  const inPlace = repository !== '' && snapshot.projects.find((item) => item.path === repository)?.git === false;
 
   useEffect(() => {
     prompt.current?.focus();
@@ -101,7 +103,7 @@ export function NewConversation(props: Props) {
             />
           </div>
           <div className="flex items-center gap-1 p-2">
-            <Tip text={repository ? `${repository}\n点击更换项目` : '选择本地 Git 仓库'}>
+            <Tip text={repository ? `${repository}\n点击更换项目` : '选择项目文件夹'}>
               <Button size="sm" disabled={creating} onClick={props.onPickRepository}>
                 <FolderClosed className="size-4" />
                 {repository ? project : '选择项目…'}
@@ -128,7 +130,7 @@ export function NewConversation(props: Props) {
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
-            <Tip text="名称、起始分支和 CLI 路径">
+            <Tip text={inPlace ? '名称和 CLI 路径' : '名称、起始分支和 CLI 路径'}>
               <Button
                 size="sm"
                 disabled={creating}
@@ -151,14 +153,17 @@ export function NewConversation(props: Props) {
             )}
             <Button size="sm" variant="primary" disabled={creating} onClick={props.onSubmit}>
               {creating && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
-              {creating ? '正在创建 worktree…' : '开始任务'}
+              {creating ? (inPlace ? '正在启动…' : '正在创建 worktree…') : '开始任务'}
             </Button>
           </div>
         </div>
+        {inPlace && (
+          <div className="px-1 text-xs text-muted-foreground">{project} 不是 Git 仓库，Agent 会直接在这个文件夹里工作，不新建 worktree。</div>
+        )}
         {props.optionsOpen && (
           <div className="flex w-full flex-col gap-3 rounded-xl bg-muted p-4">
             <Field label="自定义名称" value={draft.title} placeholder="例如：为登录页添加测试" disabled={creating} onChange={(title) => props.setDraft({ title })} />
-            <Field label="起始分支" value={draft.base} disabled={creating} onChange={(base) => props.setDraft({ base })} />
+            {!inPlace && <Field label="起始分支" value={draft.base} disabled={creating} onChange={(base) => props.setDraft({ base })} />}
             <Field
               label="CLI 路径"
               value={draft.executable}
@@ -166,7 +171,7 @@ export function NewConversation(props: Props) {
               disabled={creating}
               onChange={(executable) => props.setDraft({ executable })}
             />
-            <div className="text-xs text-muted-foreground">名称默认取任务第一行。新 worktree 不包含原目录未提交的修改。</div>
+            <div className="text-xs text-muted-foreground">名称默认取任务第一行。{!inPlace && '新 worktree 不包含原目录未提交的修改。'}</div>
           </div>
         )}
         {props.todos?.meegle && !props.todos.pending && (

@@ -22,7 +22,7 @@ import { VoiceBar, VoiceButton, useVoice } from './voice';
 /** 侧栏宽度，标题栏左段和侧栏共用这一个值才能对齐 */
 const SIDEBAR_WIDTH = 264;
 
-const CLOSED: Panels = { code: false, terminal: false };
+const CLOSED: Panels = { code: false, review: false, terminal: false };
 
 const initialAppearance: Appearance = (() => {
   const value = new URLSearchParams(location.search).get('appearance');
@@ -167,8 +167,10 @@ export function App() {
         const { agent, executable } = latest.current.draft;
         startingInDirectory.current = true;
         try {
-          const project = directory ?? (await fay.pickDirectory('选择项目目录'));
+          const project = directory ?? (await fay.pickDirectory('选择项目文件夹'));
           if (!project) return;
+          // 只是把项目加进侧栏；CLI 仍在选中的文件夹里启动，选的是子目录也不换成仓库根目录
+          if (!directory) await fay.addProject(project).catch(() => {});
           const id = await fay.startInDirectory(project, agent, executable, requirementKey);
           setError(null);
           focusConversation(id, false);
@@ -176,6 +178,22 @@ export function App() {
           showError((failure as Error).message);
         } finally {
           startingInDirectory.current = false;
+        }
+      },
+      addProject: async () => {
+        const picked = await fay.pickDirectory('添加项目');
+        if (!picked) return;
+        try {
+          const project = await fay.addProject(picked);
+          setCollapsed((current) => {
+            if (!current.has(project)) return current;
+            const next = new Set(current);
+            next.delete(project);
+            return next;
+          });
+          setError(null);
+        } catch (failure) {
+          showError((failure as Error).message);
         }
       },
       openSearch: () => {
@@ -339,7 +357,9 @@ export function App() {
         }
       },
       toggleCode: (id) =>
-        setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), code: !all[id]?.code } })),
+        setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), code: !all[id]?.code, review: false } })),
+      toggleReview: (id) =>
+        setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), review: !all[id]?.review, code: false } })),
       hideTerminal: (id) => {
         setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), terminal: false } }));
         // 隐藏的终端仍持有焦点时快捷键会落空，把焦点交还给 Agent 终端
@@ -443,9 +463,13 @@ export function App() {
         if (selected) actions.select(selected);
       },
       pickRepository: async () => {
-        const picked = await fay.pickDirectory('选择 Git 仓库');
+        const picked = await fay.pickDirectory('选择项目文件夹');
         if (!picked) return;
-        const repository = await fay.repositoryFor(picked);
+        const repository = await fay.addProject(picked).catch((failure: Error) => {
+          setError(failure.message);
+          return null;
+        });
+        if (!repository) return;
         setProjectFilter(repository);
         setDraft({ repository });
         setError(null);
@@ -542,8 +566,15 @@ export function App() {
             const { selected, page } = latest.current;
             const task = latest.current.snapshot?.tasks.find((item) => item.id === selected);
             if (page !== 'conversation' || !task || task.archived || task.archiving || task.external) break;
-            setPanels((all) => ({ ...all, [task.id]: { ...(all[task.id] ?? CLOSED), code: true } }));
+            setPanels((all) => ({ ...all, [task.id]: { ...(all[task.id] ?? CLOSED), code: true, review: false } }));
             setFileFocus((value) => value + 1);
+            break;
+          }
+          case 'review': {
+            const { selected, page } = latest.current;
+            const task = latest.current.snapshot?.tasks.find((item) => item.id === selected);
+            if (page !== 'conversation' || !task || task.archived || task.archiving || task.external) break;
+            actions.toggleReview(task.id);
             break;
           }
           case 'voice':
