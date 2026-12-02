@@ -239,6 +239,7 @@ fn dto(view: &View) -> Value {
         "existingDirectory": task.uses_existing_directory(),
         "parent": task.parent(),
         "preview": task.external_preview(),
+        "request": task.request(),
         "running": view.running(),
         "attached": view.terminal.is_some(),
         "shell": view.shell_open(),

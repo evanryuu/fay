@@ -406,7 +406,7 @@ function ConversationRow(props: { task: Conversation; selected: boolean; inbox: 
           onClick={open}
           aria-label={`${task.title}，${task.agentLabel}，${task.statusLabel}${task.unread ? '，未读' : ''}`}
           aria-current={selected ? 'true' : undefined}
-          title={`${task.title}\n${task.agentLabel} · ${task.statusLabel}\n${task.branch}`}
+          title={[task.title, `${task.agentLabel} · ${task.statusLabel}`, task.request, task.branch].filter(Boolean).join('\n')}
           className={cx(
             'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left hover:bg-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-ring',
             selected && 'bg-list-active hover:bg-list-active',

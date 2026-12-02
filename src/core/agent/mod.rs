@@ -29,6 +29,8 @@ pub enum Event {
     Interrupted,
     /// fay MCP 改了这个会话关联的工作项
     LinksChanged,
+    /// Claude 想做、需要授权的事，例如「运行命令：npm test」；它本身不代表在等，自动批准的 hook 可能直接放行
+    Request(String),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Envelope {
@@ -58,6 +60,9 @@ pub fn apply(task: &mut Task, event: Event) -> Applied {
             }
         }
         Event::LinksChanged => {}
+        // 已经在等时又来一个请求，说明同时弹了两个框；保留先出现、屏幕上正显示的那个
+        Event::Request(text) if task.status() != Status::Waiting => task.set_request(text),
+        Event::Request(_) => {}
         Event::Session(id) => task.set_session(id),
         Event::History(source) => task.sync_history_activity(&source),
         Event::Completed => applied.completed = task.complete(),
@@ -195,12 +200,12 @@ pub fn launch(
             }
             let hook = |event: &str| json!([{ "hooks": [{"type":"command", "command": format!("{} --agent-event {} {}", quote(&helper), quote(&event_file), event), "timeout": 5}] }]);
             let settings = run_root.join("claude-hooks.json");
-            let mut hooks = json!({"SessionStart":hook("session"), "UserPromptSubmit":hook("prompt"), "Stop":hook("completed"), "StopFailure":hook("failed"), "PermissionRequest":hook("waiting"), "PostToolUse":hook("running"), "PostToolUseFailure":hook("running")});
+            let mut hooks = json!({"SessionStart":hook("session"), "UserPromptSubmit":hook("prompt"), "Stop":hook("completed"), "StopFailure":hook("failed"), "PermissionRequest":hook("request"), "PostToolUse":hook("running"), "PostToolUseFailure":hook("running")});
             hooks["UserPromptSubmit"][0]["hooks"]
                 .as_array_mut()
                 .expect("hook() builds a hooks array")
                 .push(json!({"type":"command", "command": format!("{} --prompt-hint {} {}", quote(&helper), quote(data_root), quote(Path::new(task.id()))), "timeout": 5}));
-            hooks["Notification"] = json!([{ "matcher":"permission_prompt|elicitation_dialog", "hooks":[{"type":"command", "command":format!("{} --agent-event {} waiting",quote(&helper),quote(&event_file)), "timeout":5}]}]);
+            hooks["Notification"] = json!([{ "matcher":"permission_prompt|elicitation_dialog|elicitation_url_dialog", "hooks":[{"type":"command", "command":format!("{} --agent-event {} waiting",quote(&helper),quote(&event_file)), "timeout":5}]}]);
             fs::write(
                 &settings,
                 serde_json::to_vec_pretty(&json!({"hooks":hooks}))?,
@@ -330,6 +335,11 @@ export default function (pi: any) {
                                 Some("waiting") => send(Event::Waiting),
                                 Some("completed") => send(Event::Completed),
                                 Some("links") => send(Event::LinksChanged),
+                                Some("request") => {
+                                    if let Some(text) = value["request"].as_str() {
+                                        send(Event::Request(text.to_owned()));
+                                    }
+                                }
                                 Some("failed") => {
                                     send(Event::Failed("CLI 报告本轮失败，请查看终端".into()))
                                 }
@@ -386,15 +396,58 @@ pub fn record_notification(path: &Path, kind: &str, payload: &str) -> Result<()>
     };
     let session = value.get("session_id").or_else(|| value.get("thread-id"));
     let transcript = value.get("transcript_path");
-    let line =
-        serde_json::to_string(&json!({"event":event,"session":session,"transcript":transcript}))?
-            + "\n";
+    let request = (event == "request").then(|| describe_request(&value));
+    let line = serde_json::to_string(
+        &json!({"event":event,"session":session,"transcript":transcript,"request":request}),
+    )? + "\n";
     OpenOptions::new()
         .append(true)
         .open(path)
         .context("无法写入任务通知")?
         .write_all(line.as_bytes())?;
     Ok(())
+}
+
+/// 一行字说清 Claude 想做什么：命令、文件路径或网址，太长的截断
+pub fn describe_request(value: &Value) -> String {
+    let tool = value["tool_name"].as_str().unwrap_or("工具");
+    let input = &value["tool_input"];
+    let cwd = value["cwd"].as_str().unwrap_or_default();
+    let field = |key: &str| input[key].as_str().filter(|text| !text.trim().is_empty());
+    let path = |key: &str| {
+        field(key).map(|path| {
+            Path::new(path)
+                .strip_prefix(cwd)
+                .ok()
+                .filter(|_| !cwd.is_empty())
+                .map(|relative| relative.display().to_string())
+                .unwrap_or_else(|| path.to_owned())
+        })
+    };
+    let text = match tool {
+        "Bash" => field("command").map(|command| format!("运行命令：{command}")),
+        "Edit" | "MultiEdit" => path("file_path").map(|path| format!("修改文件：{path}")),
+        "Write" => path("file_path").map(|path| format!("写入文件：{path}")),
+        "NotebookEdit" => path("notebook_path").map(|path| format!("修改笔记本：{path}")),
+        "Read" => path("file_path").map(|path| format!("读取文件：{path}")),
+        "WebFetch" => field("url").map(|url| format!("打开网页：{url}")),
+        "WebSearch" => field("query").map(|query| format!("搜索：{query}")),
+        "AskUserQuestion" => Some(
+            input["questions"][0]["question"]
+                .as_str()
+                .map(|question| format!("向你提问：{question}"))
+                .unwrap_or_else(|| "向你提问".into()),
+        ),
+        "ExitPlanMode" => Some("请你确认计划".into()),
+        _ => None,
+    }
+    .unwrap_or_else(|| format!("使用 {tool}"));
+    let line = text.lines().next().unwrap_or_default();
+    let mut short: String = line.chars().take(160).collect();
+    if short.chars().count() < text.chars().count() {
+        short.push('…');
+    }
+    short
 }
 
 // Legacy Codex notify also fires for ephemeral title generation (upstream #43384).
@@ -453,6 +506,57 @@ fn codex_cli_notification(events: &Path, notification: &Value) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_permission_request_reads_as_one_short_line() {
+        let ask = |tool: &str, input: Value| {
+            describe_request(&json!({"tool_name": tool, "tool_input": input, "cwd": "/repo"}))
+        };
+        assert_eq!(
+            ask("Bash", json!({"command": "git push origin main"})),
+            "运行命令：git push origin main"
+        );
+        assert_eq!(
+            ask("Edit", json!({"file_path": "/repo/src/a.ts"})),
+            "修改文件：src/a.ts"
+        );
+        assert_eq!(
+            ask("Write", json!({"file_path": "/elsewhere/b.md"})),
+            "写入文件：/elsewhere/b.md"
+        );
+        assert_eq!(ask("mcp__slack__send", json!({})), "使用 mcp__slack__send");
+        assert_eq!(
+            ask(
+                "AskUserQuestion",
+                json!({"questions": [{"question": "用哪个方案？"}]})
+            ),
+            "向你提问：用哪个方案？"
+        );
+        assert_eq!(ask("ExitPlanMode", json!({"plan": "..."})), "请你确认计划");
+        assert_eq!(
+            ask("Bash", json!({"command": "echo one\necho two"})),
+            "运行命令：echo one…"
+        );
+        assert_eq!(
+            ask("Bash", json!({"command": "x".repeat(300)}))
+                .chars()
+                .count(),
+            161
+        );
+    }
+
+    #[test]
+    fn the_permission_request_hook_records_the_request_without_marking_a_wait() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("events.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let payload = json!({"hook_event_name": "PermissionRequest", "session_id": "s", "tool_name": "Bash", "tool_input": {"command": "npm test"}});
+        record_notification(&file, "request", &payload.to_string()).unwrap();
+        let line: Value =
+            serde_json::from_str(std::fs::read_to_string(&file).unwrap().trim()).unwrap();
+        assert_eq!(line["event"], "request");
+        assert_eq!(line["request"], "运行命令：npm test");
+    }
 
     #[test]
     fn claude_counts_as_working_only_while_its_status_bar_offers_esc_to_interrupt() {

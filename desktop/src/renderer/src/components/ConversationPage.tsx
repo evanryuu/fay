@@ -474,6 +474,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
           <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
             <RowIndicator status={task.status} unread={false} pending={false} />
             {task.statusLabel}
+            {task.request && <span className="max-w-96 truncate text-foreground">{task.request}</span>}
           </span>
         )}
         <LinkedItems task={task} />

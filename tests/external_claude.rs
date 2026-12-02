@@ -40,6 +40,13 @@ impl Fixture {
     fn payload(&self, name: &str) -> Value {
         json!({"session_id":self.id,"cwd":self.cwd,"transcript_path":self.transcript,"hook_event_name":name,"tool_name":"Bash","last_assistant_message":"任务完成，测试已通过。"})
     }
+    /// 对话框真的显示出来时 Claude Code 发的通知
+    fn waiting_payload(&self) -> Value {
+        let mut payload = self.payload("Notification");
+        payload["notification_type"] = json!("permission_prompt");
+        payload["message"] = json!("Claude needs your permission to use Bash");
+        payload
+    }
     fn event(&self, name: &str) -> ClaudeEvent {
         ClaudeEvent::parse(&self.home, &self.payload(name).to_string())
             .unwrap()
@@ -54,7 +61,10 @@ impl Fixture {
 fn external_waiting_and_completion_preserve_read_state_until_a_new_phase() {
     let f = Fixture::new();
     f.write_history();
-    let waiting = f.event("PermissionRequest");
+    let waiting = ClaudeEvent::parse(&f.home, &f.waiting_payload().to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.status, Status::Waiting);
     let mut task = waiting.conversation();
     assert_eq!(task.title(), "为登录页添加测试");
     assert_eq!(task.worktree(), f.cwd);
@@ -88,12 +98,7 @@ fn external_waiting_and_completion_preserve_read_state_until_a_new_phase() {
 fn queue_and_state_commit_together_and_waiting_survives_restart() {
     let f = Fixture::new();
     let store = Store::open(&f.root).unwrap();
-    external::record(
-        &f.root,
-        &f.home,
-        &f.payload("PermissionRequest").to_string(),
-    )
-    .unwrap();
+    external::record(&f.root, &f.home, &f.waiting_payload().to_string()).unwrap();
     let pending = store.external_events().unwrap();
     assert_eq!(pending.len(), 1);
     let event: ClaudeEvent = serde_json::from_str(&pending[0].1).unwrap();
@@ -112,6 +117,16 @@ fn queue_and_state_commit_together_and_waiting_survives_restart() {
     assert!(!tasks[0].is_unread());
     external::record(&f.root, &f.home, &f.payload("Stop").to_string()).unwrap();
     assert_eq!(store.external_events().unwrap().len(), 1);
+}
+
+#[test]
+fn a_permission_request_alone_is_not_a_wait_because_another_hook_may_approve_it() {
+    let f = Fixture::new();
+    assert!(
+        ClaudeEvent::parse(&f.home, &f.payload("PermissionRequest").to_string())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -177,6 +192,30 @@ fn installation_keeps_existing_empty_hook_groups() {
         read_settings(&f.home)["hooks"]["Stop"],
         original["hooks"]["Stop"]
     );
+}
+
+#[test]
+fn reconfiguring_removes_the_retired_permission_request_hook_but_keeps_other_apps() {
+    let f = Fixture::new();
+    external::configure(&f.root, &f.home, Path::new("/usr/bin/true"), true).unwrap();
+    let mut settings = read_settings(&f.home);
+    let owned = settings["hooks"]["Stop"][0]["hooks"][0]["command"].clone();
+    assert!(settings["hooks"].get("PermissionRequest").is_none());
+    settings["hooks"]["PermissionRequest"] = json!([
+        {"hooks":[{"type":"command","command":owned}]},
+        {"matcher":"Bash","hooks":[{"type":"command","command":"other-app"}]}
+    ]);
+    fs::write(f.home.join("settings.json"), settings.to_string()).unwrap();
+    external::configure(&f.root, &f.home, Path::new("/usr/bin/true"), true).unwrap();
+    assert_eq!(
+        read_settings(&f.home)["hooks"]["PermissionRequest"],
+        json!([{"matcher":"Bash","hooks":[{"type":"command","command":"other-app"}]}])
+    );
+    let mut settings = read_settings(&f.home);
+    settings["hooks"]["PermissionRequest"] = json!([{"hooks":[{"type":"command","command":owned}]}]);
+    fs::write(f.home.join("settings.json"), settings.to_string()).unwrap();
+    external::configure(&f.root, &f.home, Path::new("/usr/bin/true"), false).unwrap();
+    assert!(read_settings(&f.home)["hooks"].get("PermissionRequest").is_none());
 }
 
 #[test]
@@ -363,12 +402,7 @@ fn disabling_also_ignores_cached_hooks_and_pending_events() {
     let store = Arc::new(Store::open(&f.root).unwrap());
     external::record(&f.root, &f.home, &f.payload("Stop").to_string()).unwrap();
     external::configure(&f.root, &f.home, Path::new("/usr/bin/true"), false).unwrap();
-    external::record(
-        &f.root,
-        &f.home,
-        &f.payload("PermissionRequest").to_string(),
-    )
-    .unwrap();
+    external::record(&f.root, &f.home, &f.waiting_payload().to_string()).unwrap();
     let monitor = Monitor::new(store.clone()).unwrap();
     let (through, events) = monitor.pending().unwrap();
     assert!(through > 0);

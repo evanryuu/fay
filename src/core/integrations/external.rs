@@ -21,7 +21,6 @@ use std::{
 const FLAG: &str = "--external-claude-event";
 const EVENTS: &[&str] = &[
     "UserPromptSubmit",
-    "PermissionRequest",
     "PostToolUse",
     "PostToolUseFailure",
     "Stop",
@@ -29,6 +28,9 @@ const EVENTS: &[&str] = &[
     "Notification",
     "SessionEnd",
 ];
+
+/// 以前装过、现在不再需要的事件：配置时只把 Fay 自己的那一条清掉，不再安装
+const RETIRED: &[&str] = &["PermissionRequest"];
 
 pub fn claude_home() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -100,7 +102,7 @@ pub fn configure(root: &Path, home: &Path, executable: &Path, enabled: bool) -> 
         .entry("hooks")
         .or_insert_with(|| json!({}));
     ensure!(hooks.is_object(), "Claude hooks 配置格式无效，已保留原文件");
-    for event in EVENTS {
+    for event in EVENTS.iter().chain(RETIRED) {
         if let Some(entries) = hooks.get(*event) {
             ensure!(
                 entries.is_array(),
@@ -134,6 +136,28 @@ pub fn configure(root: &Path, home: &Path, executable: &Path, enabled: bool) -> 
                     "permission_prompt|elicitation_dialog|elicitation_url_dialog".into();
             }
             entries.push(entry);
+        }
+    }
+    for event in RETIRED {
+        let object = hooks.as_object_mut().unwrap();
+        let Some(entries) = object.get_mut(*event).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let before = entries.len();
+        entries.retain_mut(|entry| {
+            let Some(handlers) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let count = handlers.len();
+            handlers.retain(|hook| {
+                let command = hook["command"].as_str().unwrap_or_default();
+                command != owned && !orphaned(command)
+            });
+            handlers.len() == count || !handlers.is_empty()
+        });
+        // 只有删掉了 Fay 的那一条才去掉空键，用户自己留着的空数组不动
+        if entries.is_empty() && before > 0 {
+            object.remove(*event);
         }
     }
     // Keep other applications' hooks and all unrelated settings, including future fields.
@@ -265,7 +289,8 @@ impl ClaudeEvent {
         }
         let status = match value["hook_event_name"].as_str() {
             Some("UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure") => Status::Running,
-            Some("PermissionRequest") => Status::Waiting,
+            // 这个 hook 在其他 hook 决定自动批准之前就会触发，只有 Notification 说明对话框真的显示出来了
+            Some("PermissionRequest") => return Ok(None),
             Some("Notification")
                 if matches!(
                     value["notification_type"].as_str(),

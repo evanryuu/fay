@@ -131,6 +131,34 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_notice_says_what_claude_wants_and_the_request_clears_when_work_resumes() {
+        let mut task = running();
+        apply_agent_event(&mut task, Event::Request("运行命令：git push".into()));
+        assert_eq!(task.request(), None);
+        let outcome = apply_agent_event(&mut task, Event::Waiting);
+        assert_eq!(
+            outcome.notice.unwrap().body(),
+            "Claude Code 想运行命令：git push。点击返回会话确认。"
+        );
+        assert_eq!(task.request(), Some("运行命令：git push"));
+        apply_agent_event(&mut task, Event::Request("读取文件：b.md".into()));
+        assert_eq!(task.request(), Some("运行命令：git push"));
+        apply_agent_event(&mut task, Event::Running);
+        assert_eq!(task.request(), None);
+    }
+
+    #[test]
+    fn an_auto_approved_request_never_marks_the_conversation_as_waiting() {
+        let mut task = running();
+        let outcome = apply_agent_event(&mut task, Event::Request("运行命令：npm test".into()));
+        assert!(outcome.notice.is_none());
+        assert_eq!(task.status(), Status::Running);
+        apply_agent_event(&mut task, Event::Running);
+        apply_agent_event(&mut task, Event::Waiting);
+        assert_eq!(task.request(), None);
+    }
+
+    #[test]
     fn events_from_an_earlier_run_or_an_archiving_conversation_are_ignored() {
         let task = running();
         assert!(accepts(&task, task.run(), Some(task.run()), false));
