@@ -67,7 +67,8 @@ export function TabBar({ snapshot, selected, covering }: { snapshot: Snapshot; s
           if (to !== null) fay.moveTab(dragging, to);
           endDrag();
         }}
-        className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-1.5 [scrollbar-width:none]"
+        // 标签放不下时把「不可拖动窗口」标在整条标签栏上：标在每个标签上的话，滚出左边的标签仍然按原位置占着侧栏上方的空白，那里就拖不动窗口
+        className={cx('flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-1.5 [scrollbar-width:none]', overflow && 'no-drag')}
       >
         {tabs.map((task) => {
           const active = !covering && task.id === selected;
@@ -90,7 +91,8 @@ export function TabBar({ snapshot, selected, covering }: { snapshot: Snapshot; s
               }}
               onDragEnd={endDrag}
               className={cx(
-                'no-drag group flex h-7 max-w-52 min-w-24 shrink-0 items-center gap-1.5 rounded-md pr-1 pl-2 text-[13px]',
+                'group flex h-7 max-w-52 min-w-24 shrink-0 items-center gap-1.5 rounded-md pr-1 pl-2 text-[13px]',
+                !overflow && 'no-drag',
                 active ? 'bg-secondary text-foreground' : 'text-muted-foreground hover:bg-secondary-hover',
                 dragging === task.id && 'opacity-50',
                 target?.id === task.id && (target.after ? 'shadow-[inset_-2px_0_0_var(--color-ring)]' : 'shadow-[inset_2px_0_0_var(--color-ring)]'),
