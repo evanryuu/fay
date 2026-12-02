@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { app } from 'electron';
+import type { Draft } from '../shared/types';
 
 /** fay_node.node 导出的控制器；方法名是 napi-rs 把 snake_case 转成的 camelCase */
 export interface NativeFay {
@@ -16,8 +17,8 @@ export interface NativeFay {
   addProject(directory: string): string;
   removeProject(path: string): void;
   discover(agent: string): string | null;
-  create(repository: string, prompt: string, title: string, base: string, agent: string, executable: string): Promise<string>;
-  checkDraft(repository: string, prompt: string, title: string, base: string, agent: string, executable: string): string | null;
+  create(draft: Draft, variant: number | null): Promise<string>;
+  checkDraft(draft: Draft): string | null;
   startInDirectory(directory: string, agent: string, executable: string, requirementKey?: string): Promise<string>;
   openConversation(id: string, resume: boolean): void;
   resume(id: string): void;

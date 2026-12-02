@@ -148,9 +148,9 @@ function registerIpc() {
   });
   handle('archive', (id: string, closure: string) => controller().archive(id, closure));
   handle('unarchive', (id: string) => controller().unarchive(id));
-  handle('create', (d: Draft) => controller().create(d.repository, d.prompt, d.title, d.base, d.agent, d.executable));
+  handle('create', (d: Draft, variant: number | null) => controller().create(d, variant));
   handle('checkDraft', (d: Draft) => {
-    const json = controller().checkDraft(d.repository, d.prompt, d.title, d.base, d.agent, d.executable);
+    const json = controller().checkDraft(d);
     return json ? JSON.parse(json) : null;
   });
   handle('startInDirectory', (dir: string, agent: string, exe: string, requirementKey?: string) => controller().startInDirectory(dir, agent, exe, requirementKey));

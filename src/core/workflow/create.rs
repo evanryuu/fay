@@ -21,6 +21,8 @@ pub struct Draft {
     pub base: String,
     pub agent: AgentKind,
     pub executable: PathBuf,
+    /// 同一个任务同时跑几份时是第几份；「方案 N」放在名称最前面，侧栏和标签截断长名称时也看得见
+    pub variant: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,8 +72,13 @@ impl Draft {
     /// 还没有 worktree 的会话；名称默认取任务第一行，完整任务照样交给 CLI
     pub fn task(&self) -> Task {
         let prompt = self.prompt.trim().to_owned();
+        let title = conversation_title(&self.title, &prompt);
+        let title = match self.variant {
+            Some(n) => format!("方案 {n} · {title}"),
+            None => title,
+        };
         Task::new(
-            conversation_title(&self.title, &prompt),
+            title,
             prompt,
             self.repository.clone(),
             self.agent,
@@ -93,6 +100,11 @@ pub fn create_conversation(draft: &Draft) -> anyhow::Result<Task> {
     if projects::can_branch(&draft.repository) {
         return create_worktree(draft.task(), &draft.repository, draft.base());
     }
+    // 几份都在原地工作就会互相覆盖文件，宁可一份都不建
+    anyhow::ensure!(
+        draft.variant.is_none(),
+        "这个文件夹没有 Git 提交，建不了 worktree，不能同时跑几份；请改成 1 份"
+    );
     let mut task =
         directory_conversation(&draft.repository, draft.agent, draft.executable.clone())?;
     let template = draft.task();
@@ -138,7 +150,26 @@ mod tests {
             base: "  ".into(),
             agent: AgentKind::Claude,
             executable: "/bin/sh".into(),
+            variant: None,
         }
+    }
+
+    #[test]
+    fn parallel_copies_are_refused_where_no_worktree_can_be_made() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut draft = draft();
+        draft.repository = temp.path().canonicalize().unwrap();
+        draft.variant = Some(1);
+        assert!(create_conversation(&draft).is_err());
+    }
+
+    #[test]
+    fn parallel_copies_of_one_task_are_named_by_their_number() {
+        let mut draft = draft();
+        draft.variant = Some(2);
+        assert_eq!(draft.task().title(), "方案 2 · 修复登录页按钮被遮住的问题");
+        draft.title = "登录页".into();
+        assert_eq!(draft.task().title(), "方案 2 · 登录页");
     }
 
     #[test]

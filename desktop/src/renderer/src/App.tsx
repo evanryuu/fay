@@ -9,7 +9,7 @@ import { Banner } from './components/Banner';
 import { ConversationPage, type Panels } from './components/ConversationPage';
 import { useDialogs } from './components/dialogs';
 import { Inbox } from './components/Inbox';
-import { NewConversation } from './components/NewConversation';
+import { NewConversation, runsInPlace } from './components/NewConversation';
 import { Search } from './components/Search';
 import { Sidebar, type Page } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
@@ -35,6 +35,7 @@ export function App() {
   const board = useBoard();
   const voice = useVoice(setError);
   const [createRequirement, setCreateRequirement] = useState(false);
+  const [copies, setCopies] = useState(1);
   const dialogs = useDialogs();
   const now = useMinuteClock();
   const systemDark = useDarkMode();
@@ -71,8 +72,8 @@ export function App() {
 
   const tasks = snapshot?.tasks;
   const find = useCallback((id: string | null) => tasks?.find((task) => task.id === id), [tasks]);
-  const latest = useRef({ snapshot, selected, page, draft, projectFilter, panels, saving, todos });
-  latest.current = { snapshot, selected, page, draft, projectFilter, panels, saving, todos };
+  const latest = useRef({ snapshot, selected, page, draft, projectFilter, panels, saving, todos, copies });
+  latest.current = { snapshot, selected, page, draft, projectFilter, panels, saving, todos, copies };
 
   useEffect(() => {
     fay.appearance().then(setAppearanceState).catch(() => {});
@@ -459,6 +460,7 @@ export function App() {
     () => ({
       cancel: () => {
         const { selected } = latest.current;
+        setCopies(1);
         setPage('conversation');
         if (selected) actions.select(selected);
       },
@@ -493,15 +495,25 @@ export function App() {
           return;
         }
         setError(null);
+        const snapshot = latest.current.snapshot;
+        const count = snapshot && runsInPlace(snapshot, draft.repository) ? 1 : latest.current.copies;
+        // 几份依次建：中途失败时，已经建好的照样打开，错误留在表单上
+        const ids: string[] = [];
         try {
-          const id = await fay.create(draft);
-          setDraft({ title: '', prompt: '' });
-          setCreateRequirement(false);
-          actions.select(id);
-          if (requirement) await requirementFor(id);
+          for (let n = 1; n <= count; n++) ids.push(await fay.create(draft, count > 1 ? n : undefined));
         } catch (failure) {
-          setError((failure as Error).message);
+          const message = (failure as Error).message;
+          setError(ids.length > 0 ? `已经建好 ${ids.length} 份；第 ${ids.length + 1} 份没有建成：${message}` : message);
         }
+        if (ids.length === 0) return;
+        // 建成了至少一份就清空表单，免得再点一次又从方案 1 建起
+        setDraft({ title: '', prompt: '' });
+        setCopies(1);
+        setCreateRequirement(false);
+        actions.select(ids[0]);
+        for (const id of ids.slice(1)) fay.openTab(id);
+        // 需求单只建一张，挂在第一份上
+        if (requirement) await requirementFor(ids[0]);
       },
     }),
     [actions, setDraft, setError, createRequirement, requirementFor],
@@ -656,6 +668,8 @@ export function App() {
         todos={todos}
         createRequirement={createRequirement}
         setCreateRequirement={setCreateRequirement}
+        copies={copies}
+        setCopies={setCopies}
       />
     );
   else if (page === 'todos' && todos)

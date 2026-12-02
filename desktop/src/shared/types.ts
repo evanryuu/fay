@@ -319,7 +319,8 @@ export interface FayApi {
   archiveConfirmation(id: string, closure: Closure): Promise<Confirmation | null>;
   archive(id: string, closure: Closure): Promise<string>;
   unarchive(id: string): Promise<void>;
-  create(draft: Draft): Promise<string>;
+  /** variant：同一个任务同时跑几份时是第几份，从 1 开始 */
+  create(draft: Draft, variant?: number): Promise<string>;
   /** 表单不完整时返回哪一栏、怎么说；field 为 executable 时要展开高级设置 */
   checkDraft(draft: Draft): Promise<{ field: 'repository' | 'prompt' | 'executable'; message: string } | null>;
   startInDirectory(directory: string, agent: AgentKind, executable: string, requirementKey?: string): Promise<string>;
