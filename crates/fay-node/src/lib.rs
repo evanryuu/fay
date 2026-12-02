@@ -261,21 +261,26 @@ fn pane_key(key: &str) -> (&str, bool) {
     }
 }
 
-fn draft(
-    repository: String,
-    prompt: String,
-    title: String,
-    base: String,
-    agent: &str,
-    executable: String,
-) -> napi::Result<create::Draft> {
+/// 新会话表单的内容，字段和界面的 Draft 一一对应
+#[napi(object)]
+pub struct DraftInput {
+    pub repository: String,
+    pub prompt: String,
+    pub title: String,
+    pub base: String,
+    pub agent: String,
+    pub executable: String,
+}
+
+fn draft(input: DraftInput, variant: Option<u32>) -> napi::Result<create::Draft> {
     Ok(create::Draft {
-        repository: repository.trim().into(),
-        prompt,
-        title,
-        base,
-        agent: agent_kind(agent)?,
-        executable: executable.trim().into(),
+        repository: input.repository.trim().into(),
+        prompt: input.prompt,
+        title: input.title,
+        base: input.base,
+        agent: agent_kind(&input.agent)?,
+        executable: input.executable.trim().into(),
+        variant,
     })
 }
 
@@ -669,14 +674,10 @@ impl Fay {
     #[napi]
     pub fn create(
         &self,
-        repository: String,
-        prompt: String,
-        title: String,
-        base: String,
-        agent: String,
-        executable: String,
+        input: DraftInput,
+        variant: Option<u32>,
     ) -> napi::Result<AsyncTask<CreateJob>> {
-        let draft = draft(repository, prompt, title, base, &agent, executable)?;
+        let draft = draft(input, variant)?;
         draft
             .validate()
             .map_err(|invalid| error(invalid.message()))?;
@@ -692,16 +693,8 @@ impl Fay {
 
     /// 表单不完整时返回 {field, message}；field 为 executable 时界面要展开高级设置
     #[napi]
-    pub fn check_draft(
-        &self,
-        repository: String,
-        prompt: String,
-        title: String,
-        base: String,
-        agent: String,
-        executable: String,
-    ) -> napi::Result<Option<String>> {
-        let draft = draft(repository, prompt, title, base, &agent, executable)?;
+    pub fn check_draft(&self, input: DraftInput) -> napi::Result<Option<String>> {
+        let draft = draft(input, None)?;
         Ok(draft.validate().err().map(|invalid| {
             let field = match invalid {
                 create::Invalid::MissingRepository => "repository",

@@ -20,6 +20,15 @@ interface Props {
   todos: Todos | null;
   createRequirement: boolean;
   setCreateRequirement(value: boolean): void;
+  /** 同一个任务同时跑几份，每份一个 worktree */
+  copies: number;
+  setCopies(value: number): void;
+}
+
+/** 普通文件夹建不了 worktree，Agent 直接在文件夹里工作，也就不能同时跑几份 */
+export function runsInPlace(snapshot: Snapshot, repository: string): boolean {
+  const path = repository.trim();
+  return path !== '' && snapshot.projects.find((item) => item.path === path)?.git === false;
 }
 
 /** 表单顶部：说明会话建好后会关联到哪条待办，或者哪条 Slack 待办算处理完 */
@@ -65,8 +74,7 @@ export function NewConversation(props: Props) {
   const repository = draft.repository.trim();
   const project = baseName(repository);
   const agentLabel = snapshot.agents.find((agent) => agent.kind === draft.agent)?.label ?? draft.agent;
-  /** 普通文件夹建不了 worktree，Agent 直接在文件夹里工作 */
-  const inPlace = repository !== '' && snapshot.projects.find((item) => item.path === repository)?.git === false;
+  const inPlace = runsInPlace(snapshot, repository);
 
   useEffect(() => {
     prompt.current?.focus();
@@ -130,7 +138,7 @@ export function NewConversation(props: Props) {
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
-            <Tip text={inPlace ? '名称和 CLI 路径' : '名称、起始分支和 CLI 路径'}>
+            <Tip text={inPlace ? '名称和 CLI 路径' : '名称、起始分支、同时跑几份和 CLI 路径'}>
               <Button
                 size="sm"
                 disabled={creating}
@@ -153,7 +161,7 @@ export function NewConversation(props: Props) {
             )}
             <Button size="sm" variant="primary" disabled={creating} onClick={props.onSubmit}>
               {creating && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
-              {creating ? (inPlace ? '正在启动…' : '正在创建 worktree…') : '开始任务'}
+              {creating ? (inPlace ? '正在启动…' : '正在创建 worktree…') : !inPlace && props.copies > 1 ? `开始 ${props.copies} 份任务` : '开始任务'}
             </Button>
           </div>
         </div>
@@ -164,6 +172,29 @@ export function NewConversation(props: Props) {
           <div className="flex w-full flex-col gap-3 rounded-xl bg-muted p-4">
             <Field label="自定义名称" value={draft.title} placeholder="例如：为登录页添加测试" disabled={creating} onChange={(title) => props.setDraft({ title })} />
             {!inPlace && <Field label="起始分支" value={draft.base} disabled={creating} onChange={(base) => props.setDraft({ base })} />}
+            {!inPlace && (
+              <div className="flex items-center gap-3">
+                <span id="copies-label" className="w-28 shrink-0 text-[13px]">
+                  同时跑几份
+                </span>
+                <div role="group" aria-labelledby="copies-label" className="flex gap-1">
+                  {[1, 2, 3].map((count) => (
+                    <Button
+                      key={count}
+                      size="sm"
+                      variant="outline"
+                      aria-pressed={props.copies === count}
+                      selected={props.copies === count}
+                      className={props.copies === count ? 'border-foreground!' : undefined}
+                      disabled={creating}
+                      onClick={() => props.setCopies(count)}
+                    >
+                      {count} 份
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
             <Field
               label="CLI 路径"
               value={draft.executable}
@@ -171,7 +202,10 @@ export function NewConversation(props: Props) {
               disabled={creating}
               onChange={(executable) => props.setDraft({ executable })}
             />
-            <div className="text-xs text-muted-foreground">名称默认取任务第一行。{!inPlace && '新 worktree 不包含原目录未提交的修改。'}</div>
+            <div className="text-xs text-muted-foreground">
+              名称默认取任务第一行。{!inPlace && '新 worktree 不包含原目录未提交的修改。'}
+              {!inPlace && props.copies > 1 && `每份各用一个 worktree，名称前标「方案 1」到「方案 ${props.copies}」；跑完在各自的改动面板里比较，留下满意的那份。需求单和待办只关联到方案 1。`}
+            </div>
           </div>
         )}
         {props.todos?.meegle && !props.todos.pending && (
