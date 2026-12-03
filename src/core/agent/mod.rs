@@ -100,8 +100,7 @@ pub fn claude_working(screen: &[String]) -> bool {
 
 pub fn discover(kind: AgentKind) -> Option<PathBuf> {
     let name = kind.executable();
-    let mut dirs: Vec<PathBuf> =
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&crate::shell_env::path()).collect();
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         dirs.extend([
@@ -166,8 +165,7 @@ pub fn launch(
     // fay spawn / send / wait 这些命令靠这两个变量找到后台服务和父会话
     command.env("FAY_DATA", data_root);
     command.env("FAY_TASK_ID", task.id());
-    // GUI launches have a smaller PATH than login shells. Include the selected CLI's directory,
-    // and Fay's own so agents can run `fay spawn` and the other orchestration commands.
+    // 用户 shell 里的 PATH 之外，再加上所选 CLI 的目录和 fay 自己的目录，Agent 才能执行 fay spawn 这些编排命令
     let mut paths = vec![
         helper
             .parent()
@@ -178,9 +176,7 @@ pub fn launch(
             .unwrap_or(Path::new("/usr/bin"))
             .to_path_buf(),
     ];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
+    paths.extend(std::env::split_paths(&crate::shell_env::path()));
     paths.extend([
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
