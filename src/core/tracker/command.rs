@@ -29,87 +29,93 @@ impl Default for SystemRunner {
 
 impl Runner for SystemRunner {
     fn run(&self, program: &Path, args: &[String]) -> Result<String> {
-        let deadline = Instant::now() + self.timeout;
-        let mut child = Command::new(program)
-            .args(args)
-            .env("PATH", search_path(program))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Own process group: a Node CLI may spawn helpers, and a timeout must stop them too.
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("无法启动 {}", program.display()))?;
-        // Pipes are drained on threads so a chatty CLI cannot block on a full buffer while we poll.
-        let (sender, receiver) = mpsc::channel();
-        for (stream, pipe) in [
-            (
-                Stream::Out,
-                child
-                    .stdout
-                    .take()
-                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
-            ),
-            (
-                Stream::Err,
-                child
-                    .stderr
-                    .take()
-                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
-            ),
-        ] {
-            let mut pipe = pipe.context("无法读取子进程输出")?;
-            let sender = sender.clone();
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                let _ = sender.send((stream, pipe.read_to_string(&mut text).map(|_| text)));
-            });
-        }
-        let timed_out = || {
-            format!(
-                "{} 超过 {} 秒没有返回",
-                program.display(),
-                self.timeout.as_secs()
-            )
-        };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() > deadline => {
-                    kill_group(&mut child);
-                    bail!(timed_out());
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(error) => {
-                    kill_group(&mut child);
-                    return Err(error).context("无法获取子进程状态");
-                }
-            }
-        };
-        // A helper that inherited the pipes can keep them open after the CLI exits; bound that wait too.
-        let (mut out, mut err) = (String::new(), String::new());
-        for _ in 0..2 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match receiver.recv_timeout(remaining) {
-                Ok((Stream::Out, text)) => out = text.context("读取标准输出失败")?,
-                Ok((Stream::Err, text)) => err = text.context("读取错误输出失败")?,
-                Err(_) => {
-                    kill_group(&mut child);
-                    bail!(timed_out());
-                }
-            }
-        }
-        if !status.success() {
-            let detail = if err.trim().is_empty() { &out } else { &err };
-            bail!(
-                "{} 执行失败（{}）：{}",
-                program.display(),
-                status,
-                detail.trim().chars().take(2000).collect::<String>()
-            );
-        }
-        Ok(out)
+        let mut command = Command::new(program);
+        command.args(args).env("PATH", search_path(program));
+        run_bounded(command, self.timeout)
     }
+}
+
+/// 在时限内跑完命令并返回标准输出；超时会连同它派生的子进程一起结束
+pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> Result<String> {
+    let program = PathBuf::from(command.get_program());
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Own process group: a Node CLI may spawn helpers, and a timeout must stop them too.
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("无法启动 {}", program.display()))?;
+    // Pipes are drained on threads so a chatty CLI cannot block on a full buffer while we poll.
+    let (sender, receiver) = mpsc::channel();
+    for (stream, pipe) in [
+        (
+            Stream::Out,
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ),
+        (
+            Stream::Err,
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ),
+    ] {
+        let mut pipe = pipe.context("无法读取子进程输出")?;
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = sender.send((stream, pipe.read_to_string(&mut text).map(|_| text)));
+        });
+    }
+    let timed_out = || {
+        format!(
+            "{} 超过 {} 秒没有返回",
+            program.display(),
+            timeout.as_secs()
+        )
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() > deadline => {
+                kill_group(&mut child);
+                bail!(timed_out());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                kill_group(&mut child);
+                return Err(error).context("无法获取子进程状态");
+            }
+        }
+    };
+    // A helper that inherited the pipes can keep them open after the CLI exits; bound that wait too.
+    let (mut out, mut err) = (String::new(), String::new());
+    for _ in 0..2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok((Stream::Out, text)) => out = text.context("读取标准输出失败")?,
+            Ok((Stream::Err, text)) => err = text.context("读取错误输出失败")?,
+            Err(_) => {
+                kill_group(&mut child);
+                bail!(timed_out());
+            }
+        }
+    }
+    if !status.success() {
+        let detail = if err.trim().is_empty() { &out } else { &err };
+        bail!(
+            "{} 执行失败（{}）：{}",
+            program.display(),
+            status,
+            detail.trim().chars().take(2000).collect::<String>()
+        );
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -136,14 +142,12 @@ fn search_path(program: &Path) -> std::ffi::OsString {
             .unwrap_or(Path::new("/usr/bin"))
             .to_path_buf(),
     ];
-    dirs.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
+    dirs.extend(std::env::split_paths(&crate::shell_env::path()));
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
-/// Finds a CLI the way a login shell would, including nvm installs that GUI apps never see on PATH.
+/// 按用户 shell 里的 PATH 找命令行工具，nvm 装的也能找到
 pub fn find_executable(name: &str) -> Option<PathBuf> {
     candidate_dirs()
         .into_iter()
@@ -152,39 +156,16 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> =
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&crate::shell_env::path()).collect();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         dirs.extend([
             home.join(".local/bin"),
             home.join(".bun/bin"),
             home.join(".npm-global/bin"),
         ]);
-        dirs.extend(nvm_bins(&home.join(".nvm/versions/node")));
     }
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
     dirs
-}
-
-/// Newest Node version first, so the CLI matches what a fresh shell with `nvm use default` most likely runs.
-fn nvm_bins(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut versions: Vec<(Vec<u64>, PathBuf)> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let numbers = name
-                .trim_start_matches('v')
-                .split('.')
-                .map(|part| part.parse().ok())
-                .collect::<Option<Vec<u64>>>()?;
-            Some((numbers, entry.path().join("bin")))
-        })
-        .collect();
-    versions.sort_by(|a, b| b.0.cmp(&a.0));
-    versions.into_iter().map(|(_, bin)| bin).collect()
 }
 
 #[cfg(test)]
@@ -240,20 +221,6 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nvm_versions_sort_newest_first() {
-        let root = std::env::temp_dir().join(format!("fay-nvm-{}", uuid::Uuid::new_v4()));
-        for version in ["v18.20.8", "v22.9.0", "v22.21.1", "not-a-version"] {
-            std::fs::create_dir_all(root.join(version).join("bin")).unwrap();
-        }
-        let bins = nvm_bins(&root);
-        assert_eq!(bins.len(), 3);
-        assert!(bins[0].ends_with("v22.21.1/bin"));
-        assert!(bins[1].ends_with("v22.9.0/bin"));
-        assert!(bins[2].ends_with("v18.20.8/bin"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     #[test]
     fn system_runner_returns_stdout_and_reports_failures() {

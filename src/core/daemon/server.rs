@@ -154,6 +154,8 @@ pub fn serve(root: &Path) -> Result<()> {
     thread::spawn(move || sweeper.exit_when_idle(&path, lock));
     let watcher = daemon.clone();
     thread::spawn(move || watcher.watch_slack());
+    // 第一次读 shell 的 PATH 要等 shell 启动完，提前读好，开第一个会话时就不用等
+    thread::spawn(crate::shell_env::path);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let daemon = daemon.clone();

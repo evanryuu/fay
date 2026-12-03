@@ -4,6 +4,7 @@ pub mod document;
 pub mod integrations;
 pub mod mcp;
 pub mod session;
+pub mod shell_env;
 pub mod storage;
 pub mod terminal;
 pub mod tracker;
