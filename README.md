@@ -41,7 +41,7 @@ cd desktop && npm run typecheck && npm test
 
 The integration tests use a local interactive terminal fixture, not a real model. They cover native terminal launch, direct permission input, completion without process replacement, Unicode input, raw output replay, and shutdown; `npm test` drives the native controller on a temporary data directory.
 
-GitHub Actions runs formatting, these tests, Clippy and the desktop build on macOS. Local app packaging uses `sh scripts/package-macos.sh`; the output is `outputs/fay.app`, an optimized build with an ad-hoc signature, not a notarized distribution. Only one window runs at a time, because one window owns the background service. Generated applications, archives, toolchains and task data are excluded from Git.
+GitHub Actions runs formatting, these tests, Clippy and the desktop build on macOS. Local app packaging uses `sh scripts/package-macos.sh`; the output is `outputs/fay.app`, an optimized build, not a notarized distribution. It is signed with a self-signed certificate named `Fay Local Signing`, which `scripts/setup-local-signing.sh` creates in the default keychain on the first run and reuses afterwards; its private key cannot be exported, and `/usr/bin/codesign` may use it without asking while other programs need your approval. Because the signing identity stays the same across builds, macOS keeps screen recording, microphone and speech recognition permissions after a rebuild. Keep that certificate: deleting it or creating a new one makes macOS ask for every permission again. Only one window runs at a time, because one window owns the background service. Generated applications, archives, toolchains and task data are excluded from Git.
 
 ## New conversations
 
@@ -83,7 +83,7 @@ When an agent in Fay posts a message to Slack with slackctl and needs an answer,
 
 Hold ⌘⇧Space for longer than 0.3 seconds and speak; releasing the keys ends recording. A shorter press toggles listening until the next press. The title-bar microphone behaves the same with the mouse, and Escape cancels. A bar at the bottom of the window shows the partial transcript. The final text is typed into the terminal or text field that had focus when listening started; Enter is never pressed for you.
 
-Recognition uses macOS speech recognition for Simplified Chinese and is required to run on this Mac, so audio is never sent to Apple; when on-device recognition is unavailable, Fay shows an error instead of falling back to a server. Microphone and speech recognition permissions are requested on first use only, and only from the packaged `fay.app`, whose `Info.plist` carries the required usage descriptions; `npm run dev` reports that voice input needs the packaged app. Ad-hoc signed rebuilds can make macOS ask for these permissions again.
+Recognition uses macOS speech recognition for Simplified Chinese and is required to run on this Mac, so audio is never sent to Apple; when on-device recognition is unavailable, Fay shows an error instead of falling back to a server. Microphone and speech recognition permissions are requested on first use only, and only from the packaged `fay.app`, whose `Info.plist` carries the required usage descriptions; `npm run dev` reports that voice input needs the packaged app.
 
 ## Notifications and search
 
