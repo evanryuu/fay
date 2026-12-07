@@ -13,7 +13,7 @@ mac:
   icon: ../packaging/macos/fay.icns
   category: public.app-category.developer-tools
   minimumSystemVersion: '13.0'
-  # 签名在 scripts/package.mjs 里用 ad-hoc 签名做
+  # 签名在 scripts/package.mjs 里用本机固定证书「Fay Local Signing」做
   identity: null
   extendInfo:
     NSMicrophoneUsageDescription: 按住说话时录音，转成文字填进 Fay 的输入框。录音只在这台电脑上识别。
