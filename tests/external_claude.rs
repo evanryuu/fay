@@ -212,10 +212,15 @@ fn reconfiguring_removes_the_retired_permission_request_hook_but_keeps_other_app
         json!([{"matcher":"Bash","hooks":[{"type":"command","command":"other-app"}]}])
     );
     let mut settings = read_settings(&f.home);
-    settings["hooks"]["PermissionRequest"] = json!([{"hooks":[{"type":"command","command":owned}]}]);
+    settings["hooks"]["PermissionRequest"] =
+        json!([{"hooks":[{"type":"command","command":owned}]}]);
     fs::write(f.home.join("settings.json"), settings.to_string()).unwrap();
     external::configure(&f.root, &f.home, Path::new("/usr/bin/true"), false).unwrap();
-    assert!(read_settings(&f.home)["hooks"].get("PermissionRequest").is_none());
+    assert!(
+        read_settings(&f.home)["hooks"]
+            .get("PermissionRequest")
+            .is_none()
+    );
 }
 
 #[test]
@@ -532,7 +537,10 @@ fn an_esc_interrupt_after_the_last_hook_ends_the_turn_but_an_older_one_does_not(
     let marker = |text: &str| json!({"type":"user","sessionId":f.id,"message":{"role":"user","content":[{"type":"text","text":text}]}});
 
     let running = f.event("PostToolUse");
-    assert!(!external::interrupted_after(&f.transcript, running.transcript_len));
+    assert!(!external::interrupted_after(
+        &f.transcript,
+        running.transcript_len
+    ));
     append(marker("[Request interrupted by user]"));
     append(json!({"type":"file-history-snapshot"}));
     assert!(
@@ -547,5 +555,8 @@ fn an_esc_interrupt_after_the_last_hook_ends_the_turn_but_an_older_one_does_not(
     );
     append(json!({"type":"user","sessionId":f.id,"message":{"content":"继续"}}));
     append(marker("[Request interrupted by user for tool use]"));
-    assert!(external::interrupted_after(&f.transcript, next_prompt.transcript_len));
+    assert!(external::interrupted_after(
+        &f.transcript,
+        next_prompt.transcript_len
+    ));
 }
