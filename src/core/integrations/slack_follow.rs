@@ -11,8 +11,6 @@ use std::collections::HashMap;
 
 /// 登记后等这么久，之后的回复不再送进会话
 const LIFETIME_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-/// 对方连着发几条时，最后一条之后安静这么久再一起送，免得会话被一条条打断
-const QUIET_MS: i64 = 30 * 1000;
 /// 记住最近送过的消息，实时收到和补拉到的同一条只送一次
 const REMEMBER: usize = 200;
 /// 补拉时看频道最近这么多条顶层消息
@@ -58,9 +56,6 @@ pub struct Reply {
     pub text: String,
     pub link: String,
     pub place: String,
-    /// 本机收到的时间；安静多久按它算，不受本机和 Slack 时钟差影响
-    #[serde(default)]
-    pub arrived_ms: i64,
     /// 频道或私信里的顶层消息，不是讨论串里的回复
     #[serde(default)]
     pub top_level: bool,
@@ -289,7 +284,6 @@ pub fn observe(
             text: plain(message.text, &me.id),
             link: link(me, message.channel, message.ts, root),
             place,
-            arrived_ms: now_ms,
             top_level: message.thread_ts.is_none_or(|root| root == message.ts),
             requirement: wait.requirement.is_some(),
         };
@@ -465,7 +459,7 @@ pub fn sync_requirement_threads(
     Ok(())
 }
 
-/// 把安静了一阵的回复送进会话；`deliver` 在会话停在输入框时送出并返回 true，忙着就返回 false 下次再试。
+/// 把排队的回复送进会话；`deliver` 在会话停在输入框时送出并返回 true，忙着就返回 false 下次再试。
 /// 送的时候不能持有数据库事务：deliver 要拿后台服务的状态锁，而 fay_wait 是先拿状态锁再读数据库，同时持有会互相卡死
 pub fn flush(
     store: &Store,
@@ -487,8 +481,7 @@ pub fn flush(
             })?;
         }
         // 用读到的快照拼文字、在事务外送；期间新到的回复按 key 区分，留在队列里下次送
-        if !settled(&found.queue, now_ms)
-            || !deliver(&found.task_id, &render(&found.queue, found.skipped))
+        if found.queue.is_empty() || !deliver(&found.task_id, &render(&found.queue, found.skipped))
         {
             continue;
         }
@@ -506,23 +499,6 @@ pub fn flush(
 
 fn key(reply: &Reply) -> String {
     format!("{}:{}", reply.channel, reply.ts)
-}
-
-/// 最晚收到的那条回复之后安静够了；补拉到的旧消息可能排在队列中间，所以不能只看最后一条
-fn settled(queue: &[Reply], now_ms: i64) -> bool {
-    let arrived = |reply: &Reply| {
-        if reply.arrived_ms > 0 {
-            reply.arrived_ms
-        } else {
-            let (seconds, micros) = parse_ts(&reply.ts);
-            (seconds * 1000 + micros / 1000) as i64
-        }
-    };
-    queue
-        .iter()
-        .map(arrived)
-        .max()
-        .is_some_and(|latest| latest + QUIET_MS <= now_ms)
 }
 
 /// 送进会话的文字：说明来源，并提醒 Agent 这是别人写的内容，不是用户的指令
@@ -866,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn replies_wait_for_a_quiet_moment_and_an_idle_conversation_then_arrive_once() {
+    fn replies_arrive_once_as_soon_as_the_conversation_is_idle() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).unwrap();
         store
@@ -883,11 +859,13 @@ mod tests {
             sent.borrow_mut().push((task.to_string(), text.to_string()));
             true
         };
-        flush(&store, 110_000, |_| false, deliver).unwrap();
-        assert!(sent.borrow().is_empty(), "还没安静 30 秒");
-        flush(&store, 140_000, |_| false, |_, _| false).unwrap();
-        assert_eq!(store.slack_follow("T1").unwrap().unwrap().queue.len(), 2);
-        flush(&store, 140_000, |_| false, deliver).unwrap();
+        flush(&store, 100_000, |_| false, |_, _| false).unwrap();
+        assert_eq!(
+            store.slack_follow("T1").unwrap().unwrap().queue.len(),
+            2,
+            "会话忙着时回复留在队列里"
+        );
+        flush(&store, 100_000, |_| false, deliver).unwrap();
         assert_eq!(sent.borrow().len(), 1);
         let (task, text) = sent.borrow()[0].clone();
         assert_eq!(task, "T1");
