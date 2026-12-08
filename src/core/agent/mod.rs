@@ -202,9 +202,10 @@ pub fn launch(
                 .expect("hook() builds a hooks array")
                 .push(json!({"type":"command", "command": format!("{} --prompt-hint {} {}", quote(&helper), quote(data_root), quote(Path::new(task.id()))), "timeout": 5}));
             hooks["Notification"] = json!([{ "matcher":"permission_prompt|elicitation_dialog|elicitation_url_dialog", "hooks":[{"type":"command", "command":format!("{} --agent-event {} waiting",quote(&helper),quote(&event_file)), "timeout":5}]}]);
+            // 用户全局固定的 light 或 dark 主题可能和 Fay 当前的底色相反（dark 主题在白底上用纯白画提问标题），auto 让 Claude 向终端查询背景色，由 Fay 按当前外观回答
             fs::write(
                 &settings,
-                serde_json::to_vec_pretty(&json!({"hooks":hooks}))?,
+                serde_json::to_vec_pretty(&json!({"hooks":hooks, "theme":"auto"}))?,
             )?;
             command.arg("--settings");
             command.arg(settings);
