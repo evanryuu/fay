@@ -453,6 +453,20 @@ export function App() {
       },
       slackWatch: (enable: boolean) => fay.setSlackWatch(enable).catch(showNotice),
       finishSlack: (key: string) => fay.finishSlackTodo(key).catch(showNotice),
+      finishSlackAll: async (keys: string[], group: string) => {
+        const ok = await dialogs.confirm({
+          title: `把「${group}」里的 ${keys.length} 条标为完成？`,
+          message: '这些讨论里之后有新消息时，会自动回到待办。',
+          confirm: '全部完成',
+          cancel: '取消',
+        });
+        if (!ok) return;
+        try {
+          for (const key of keys) await fay.finishSlackTodo(key);
+        } catch (failure) {
+          showNotice(failure);
+        }
+      },
     };
   }, [actions, dialogs, setDraft, setError]);
 
@@ -682,6 +696,7 @@ export function App() {
         onSite={todoActions.site}
         onSlackWatch={todoActions.slackWatch}
         onFinishSlack={todoActions.finishSlack}
+        onFinishSlackAll={todoActions.finishSlackAll}
       />
     );
   else if (page === 'board' && board) content = <BoardPage snapshot={snapshot} board={board} todos={todos} now={now} />;
@@ -737,7 +752,7 @@ export function App() {
                 setPage('todos');
                 fay.openTodos();
               }}
-              todoCount={todoCount(todos)}
+              todoCount={todoCount(todos, now)}
               onOpenBoard={() => setPage('board')}
             />
           </div>

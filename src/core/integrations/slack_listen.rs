@@ -1,7 +1,9 @@
 //! 用 `slackctl listen` 实时接收新消息；连不上、被拒绝或 slackctl 太旧时退回定时搜索
 use super::{
     slack_follow,
-    slack_todos::{BACKFILL_INTERVAL, Found, Hit, INTERVAL, Watcher, apply, classify, now_seconds},
+    slack_todos::{
+        BACKFILL_INTERVAL, Found, Hit, INTERVAL, Watcher, apply, classify, now_seconds, react,
+    },
 };
 use crate::{
     mcp::slack::{Slack, SlackIdentity, SlackUser},
@@ -198,6 +200,14 @@ impl Live {
                 }
                 false
             }
+            Line::Reaction(value) => {
+                match self.reacted(store, &value) {
+                    Ok(true) => *notify = true,
+                    Ok(false) => {}
+                    Err(error) => eprintln!("Slack 表情没能标记待办：{error:#}"),
+                }
+                false
+            }
             Line::AuthError(error) => {
                 self.disconnect();
                 self.retry_at = Some(Instant::now() + AUTH_RETRY);
@@ -288,6 +298,29 @@ impl Live {
         Ok(())
     }
 
+    /// 只认我自己给消息点的表情；别人点的和给文件点的都不管
+    fn reacted(&mut self, store: &Store, value: &Value) -> Result<bool> {
+        let item = &value["item"];
+        let (Some(user), Some(channel), Some(ts)) = (
+            value["user"].as_str(),
+            item["channel"].as_str(),
+            item["ts"].as_str(),
+        ) else {
+            return Ok(false);
+        };
+        if item["type"].as_str() != Some("message") {
+            return Ok(false);
+        }
+        if self.identity.is_none() {
+            let slack = Slack::detect().ok_or_else(|| anyhow!("没有找到 slackctl 命令"))?;
+            self.identity = Some(slack.identity()?);
+        }
+        if self.identity.as_ref().is_none_or(|me| me.id != user) {
+            return Ok(false);
+        }
+        react(store, channel, ts, now_seconds())
+    }
+
     fn receive(&mut self, store: &Store, watcher: &mut Watcher, value: &Value) -> Result<bool> {
         let channel = value["channel"].as_str().unwrap_or_default();
         if !channel.starts_with('D') && !self.channels.contains_key(channel) {
@@ -326,12 +359,12 @@ struct Listener {
 }
 
 impl Listener {
-    /// 不加 --mentions-or-dms：自己在频道讨论串里的回复也要收到，才能实时把被回复过的待办移走
+    /// 不加 --mentions-or-dms：自己在频道讨论串里的回复也要收到，才能实时把被回复过的待办移走；表情事件默认不输出，要用 --types 点名
     fn start() -> Result<Self> {
         let program =
             find_executable("slackctl").ok_or_else(|| anyhow!("没有找到 slackctl 命令"))?;
         let mut child = Command::new(program)
-            .arg("listen")
+            .args(["listen", "--types", "message,reaction_added"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -388,6 +421,7 @@ impl Drop for Listener {
 enum Line {
     Connected,
     Message(Value),
+    Reaction(Value),
     AuthError(String),
     ConnectError(String),
     Other,
@@ -404,6 +438,7 @@ fn parse(line: &str) -> Line {
         Some("_auth_error") => Line::AuthError(error()),
         Some("_connect_error") => Line::ConnectError(error()),
         Some("message") => Line::Message(value),
+        Some("reaction_added") => Line::Reaction(value),
         _ => Line::Other,
     }
 }
@@ -497,7 +532,7 @@ mod tests {
             Line::AuthError("invalid_auth".into())
         );
         assert_eq!(parse("not json"), Line::Other);
-        assert_eq!(parse(r#"{"type":"reaction_added"}"#), Line::Other);
+        assert_eq!(parse(r#"{"type":"reaction_removed"}"#), Line::Other);
     }
 
     #[test]
@@ -552,6 +587,36 @@ mod tests {
         let reply = json!({"channel":"C1","ts":"3.000001","thread_ts":"2.000001","user":"UME","text":"好","from_self":true});
         let hits = vec![live_hit(&reply, &me(), &channels).unwrap()];
         assert!(apply(&slack, &store, 11, &mut people, hits).unwrap());
+        assert!(!store.slack_todos().unwrap()[0].open());
+    }
+
+    #[test]
+    fn my_reaction_on_a_todo_message_handles_it_but_others_reactions_do_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let runner = Arc::new(
+            ScriptedRunner::default().on(&["user", "get", "UA"], r#"{"real_name":"Alice"}"#),
+        );
+        let slack = Slack::new("/bin/slackctl".into(), runner);
+        let channels = HashMap::from([("C1".to_string(), "dev".to_string())]);
+        let mention = json!({"channel":"C1","ts":"2.000001","thread_ts":"1.000001","user":"UA","text":"<@UME> 看下","is_mention":true});
+        let hits = vec![live_hit(&mention, &me(), &channels).unwrap()];
+        apply(&slack, &store, 10, &mut HashMap::new(), hits).unwrap();
+        let mut live = Live {
+            identity: Some(me()),
+            ..Live::default()
+        };
+        let reaction = |user: &str, ts: &str| {
+            let line = json!({"type":"reaction_added","user":user,"reaction":"+1","item":{"type":"message","channel":"C1","ts":ts}});
+            match parse(&line.to_string()) {
+                Line::Reaction(value) => value,
+                other => panic!("expected a reaction, got {other:?}"),
+            }
+        };
+        assert!(!live.reacted(&store, &reaction("UB", "2.000001")).unwrap());
+        assert!(!live.reacted(&store, &reaction("UME", "9.000001")).unwrap());
+        assert!(store.slack_todos().unwrap()[0].open());
+        assert!(live.reacted(&store, &reaction("UME", "2.000001")).unwrap());
         assert!(!store.slack_todos().unwrap()[0].open());
     }
 }

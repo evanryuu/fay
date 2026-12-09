@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react';
-import { Bell, Check, CircleCheck, RefreshCw } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
+import { Bell, Check, ChevronDown, ChevronRight, CircleCheck, RefreshCw } from 'lucide-react';
 import type { SlackItem, Todos, WorkItem } from '@shared/types';
 import { ago, localTime } from '../time';
 import { ListHeading } from './ListPage';
@@ -13,22 +13,31 @@ interface Props {
   onSite(): void;
   onSlackWatch(enable: boolean): void;
   onFinishSlack(key: string): void;
+  onFinishSlackAll(keys: string[], group: string): void;
+}
+
+/** 超过这么久没有新消息的 Slack 待办收进「较早」 */
+const STALE_MS = 3 * 24 * 60 * 60 * 1000;
+
+/** 真人最近发来的才计数和直接显示；应用通知和较早的折叠起来 */
+function recent(todo: SlackItem, now: number): boolean {
+  return todo.source !== 'app' && now - todo.latestMs < STALE_MS;
 }
 
 /** Meegle 还没读取过时不计它的条数，免得把 0 当成真的没有 */
-export function todoCount(todos: Todos | null): number {
+export function todoCount(todos: Todos | null, now: number): number {
   if (!todos) return 0;
-  return (todos.fetchedMs === null ? 0 : todos.items.length) + todos.slack.length;
+  return (todos.fetchedMs === null ? 0 : todos.items.length) + todos.slack.filter((todo) => recent(todo, now)).length;
 }
 
 /** 还有来源在读取或读取失败时，不能说「没有需要处理的事项」 */
-function summary(todos: Todos): string {
-  const count = todoCount(todos);
+function summary(todos: Todos, now: number): string {
+  const count = todoCount(todos, now);
   const watch = todos.slackWatch;
   if (count > 0) return `${count} 条需要处理`;
   if (todos.refreshing || (watch.enabled && watch.syncedMs === null && watch.error === null)) return '正在读取…';
   if (todos.error || (watch.enabled && watch.error)) return '有来源暂时读不到，见下方说明';
-  return '没有需要处理的事项';
+  return todos.slack.length > 0 ? '最近没有需要处理的事项' : '没有需要处理的事项';
 }
 
 function SectionHeader({ title, status, children }: { title: string; status: string; children?: ReactNode }) {
@@ -168,6 +177,37 @@ function SlackRow({ todo, props }: { todo: SlackItem; props: Props }) {
   );
 }
 
+function SlackGroup({ label, items, folded, props }: { label: string; items: SlackItem[]; folded: boolean; props: Props }) {
+  const [open, setOpen] = useState(!folded);
+  const busy = props.todos.starting !== null || props.creating;
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-3">
+        {folded ? (
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+            className="flex h-6 items-center gap-1 rounded-md px-3 text-xs font-medium text-muted-foreground outline-none hover:bg-secondary-hover focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {label} · {items.length}
+            {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+          </button>
+        ) : (
+          <GroupTitle label={label} count={items.length} />
+        )}
+        <span className="flex-1" />
+        <Tip text="这些讨论里之后有新消息时会自动回来">
+          <Button size="xs" disabled={busy} onClick={() => props.onFinishSlackAll(items.map((todo) => todo.key), label)}>
+            全部完成
+          </Button>
+        </Tip>
+      </div>
+      {open && items.map((todo) => <SlackRow key={todo.key} todo={todo} props={props} />)}
+    </div>
+  );
+}
+
 function SlackSection({ props }: { props: Props }) {
   const { todos, now } = props;
   const watch = todos.slackWatch;
@@ -179,10 +219,12 @@ function SlackSection({ props }: { props: Props }) {
   else status = `每 2 分钟检查一次 · 上次成功 ${ago(watch.syncedMs, now)}`;
   // 只有从没开过时才介绍；暂停后清空了也保留开关，不把人带回介绍页
   const introducing = !watch.enabled && todos.slack.length === 0 && !watch.floor && watch.syncedMs === null;
-  const groups: [SlackItem['source'], string][] = [
-    ['mention', '@我'],
-    ['direct', '私信'],
-    ['app', '应用通知'],
+  const fresh = todos.slack.filter((todo) => recent(todo, now));
+  const groups: [string, SlackItem[], boolean][] = [
+    ['@我', fresh.filter((todo) => todo.source === 'mention'), false],
+    ['私信', fresh.filter((todo) => todo.source === 'direct'), false],
+    ['较早', todos.slack.filter((todo) => todo.source !== 'app' && !recent(todo, now)), true],
+    ['应用通知', todos.slack.filter((todo) => todo.source === 'app'), true],
   ];
   return (
     <section className="flex flex-col gap-3" aria-label="Slack 待办">
@@ -207,7 +249,8 @@ function SlackSection({ props }: { props: Props }) {
           <div className="flex flex-col gap-1 text-[13px] text-muted-foreground">
             <span>@你 的消息、私信和应用通知会出现在这里，按来源分组。</span>
             <span>新消息会实时出现，关掉窗口也会继续接收。</span>
-            <span>你在 Slack 里回复过，或者在这里点「完成」，它就会移走。</span>
+            <span>你在 Slack 里回复过、点过表情，或者在这里点「完成」，它就会移走。</span>
+            <span>应用通知和 3 天没有新消息的会折叠起来，不计入待办数。</span>
           </div>
           {!todos.slackCli && <div className="text-[13px]">需要先安装 slackctl，并运行 slackctl auth import-desktop 登录 Slack。</div>}
           <div>
@@ -222,24 +265,16 @@ function SlackSection({ props }: { props: Props }) {
         <div className="text-[13px] text-muted-foreground">没有用上实时接收：{watch.liveError}。现在每 2 分钟检查一次。</div>
       )}
       {watch.enabled && watch.error && <ErrorNote>这次没能读取 Slack：{watch.error}。稍后会自动重试。</ErrorNote>}
-      {watch.enabled && todos.slack.length === 0 && watch.syncedMs !== null && (
+      {watch.enabled && fresh.length === 0 && watch.syncedMs !== null && (
         <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
           <CircleCheck className="size-4" />
-          没有等你处理的 Slack 消息
+          {todos.slack.length === 0 ? '没有等你处理的 Slack 消息' : '最近没有等你处理的 Slack 消息'}
         </div>
       )}
-      {groups.map(([source, label]) => {
-        const items = todos.slack.filter((todo) => todo.source === source);
-        if (items.length === 0) return null;
-        return (
-          <div key={source} className="flex flex-col gap-2">
-            <GroupTitle label={label} count={items.length} />
-            {items.map((todo) => (
-              <SlackRow key={todo.key} todo={todo} props={props} />
-            ))}
-          </div>
-        );
-      })}
+      {groups.map(
+        ([label, items, folded]) =>
+          items.length > 0 && <SlackGroup key={label} label={label} items={items} folded={folded} props={props} />,
+      )}
     </section>
   );
 }
@@ -247,7 +282,7 @@ function SlackSection({ props }: { props: Props }) {
 export function TodosPage(props: Props) {
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <ListHeading title="待办" description={summary(props.todos)} />
+      <ListHeading title="待办" description={summary(props.todos, props.now)} />
       {props.todos.startError && (
         <div className="px-7 pb-4">
           <ErrorNote>{props.todos.startError}</ErrorNote>
