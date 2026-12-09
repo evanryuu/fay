@@ -420,6 +420,31 @@ fn answer(todos: &mut [SlackTodo], replies: &[Hit]) -> Vec<String> {
     changed
 }
 
+/// 我给待办里的某条消息点了表情，这条及以前的消息算处理完；返回有没有待办变了
+pub(crate) fn react(store: &Store, channel: &str, ts: &str, now: u64) -> Result<bool> {
+    let thread = format!("{channel}:");
+    let mut todos = store.slack_todos()?;
+    let changed: Vec<SlackTodo> = todos
+        .iter_mut()
+        .filter(|todo| todo.key == channel || todo.key.starts_with(&thread))
+        .filter(|todo| todo.messages.iter().any(|m| m.ts == ts))
+        .filter(|todo| {
+            todo.handled
+                .as_deref()
+                .is_none_or(|handled| later(ts, handled))
+        })
+        .map(|todo| {
+            todo.handled = Some(ts.to_string());
+            todo.clone()
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(false);
+    }
+    store.save_slack_todos(&changed, now as i64 * 1000)?;
+    Ok(true)
+}
+
 /// Slack 的标记写法换成看得懂的文字：`<@我>` 变「@我」，`<链接|文字>` 只留文字
 pub(crate) fn plain(text: &str, me: &str) -> String {
     let mut out = String::new();
