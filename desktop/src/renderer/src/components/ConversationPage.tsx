@@ -193,7 +193,7 @@ function SlackFollows({ task }: { task: Conversation }) {
   );
 }
 
-function MoreMenu({ task, busy }: { task: Conversation; busy: boolean }) {
+function MoreMenu({ task, busy, snapshot }: { task: Conversation; busy: boolean; snapshot: Snapshot }) {
   return (
     <DropdownMenu.Root>
       <Tip text="会话操作">
@@ -205,7 +205,7 @@ function MoreMenu({ task, busy }: { task: Conversation; busy: boolean }) {
       </Tip>
       <DropdownMenu.Portal>
         <DropdownMenu.Content align="end" sideOffset={4} className={menuContent}>
-          <ConversationDropdownItems task={task} busy={busy} />
+          <ConversationDropdownItems task={task} busy={busy} snapshot={snapshot} />
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
@@ -396,7 +396,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
     return (
       <div className="flex h-full min-h-0 flex-col">
         <PageHeader heading={<Heading task={task} snapshot={snapshot} note={task.finished ? '已完成并归档 · 只读' : '已归档 · 只读'} />}>
-          <MoreMenu task={task} busy={busy} />
+          <MoreMenu task={task} busy={busy} snapshot={snapshot} />
           <Button variant="outline" size="sm" onClick={() => actions.unarchive(task.id)}>
             取消归档
           </Button>
@@ -412,7 +412,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
     return (
       <div className="flex h-full min-h-0 flex-col">
         <PageHeader heading={<Heading task={task} snapshot={snapshot} note="外部 Claude Code" />}>
-          <MoreMenu task={task} busy={busy} />
+          <MoreMenu task={task} busy={busy} snapshot={snapshot} />
           <Button variant="outline" size="sm" onClick={() => actions.resumeExternal(task.id)}>
             在 Fay 中继续…
           </Button>
@@ -508,7 +508,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
           >
             <SquareTerminal className="size-4" />
           </IconButton>
-          <MoreMenu task={task} busy={busy} />
+          <MoreMenu task={task} busy={busy} snapshot={snapshot} />
         </div>
       </PageHeader>
       <div className="min-h-0 flex-1">

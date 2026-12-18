@@ -18,6 +18,7 @@ import {
 import type { Conversation, Project, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
+import { movePin, pinnedTasks } from '../pins';
 import { shortAgo } from '../time';
 import { ConversationContextItems } from './ConversationMenu';
 import { RowIndicator, StatusIcon } from './status';
@@ -52,10 +53,11 @@ interface Props {
   onOpenBoard(): void;
 }
 
-/** 按项目分组、组内按最近活动排序；选中的会话即使排在第五个之后也会露出来 */
+/** 按项目分组、组内按最近活动排序，固定的会话只在「固定」分组里出现；选中的会话即使排在第五个之后也会露出来 */
 function sidebarRows(
   tasks: Conversation[],
   projects: Project[],
+  pinned: Set<string>,
   archived: boolean,
   selected: string | null,
   collapsed: Set<string>,
@@ -71,7 +73,7 @@ function sidebarRows(
   };
   const groups = new Map<string, Conversation[]>();
   for (const task of tasks) {
-    if (task.archived !== archived || (filtering && !matches(task))) continue;
+    if (task.archived !== archived || pinned.has(task.id) || (filtering && !matches(task))) continue;
     const key = task.repository ?? '';
     const members = groups.get(key);
     if (members) members.push(task);
@@ -115,9 +117,11 @@ export function Sidebar(props: Props) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [query, setQuery] = useState('');
   const filterButton = useRef<HTMLButtonElement>(null);
+  const pinned = useMemo(() => pinnedTasks(snapshot), [snapshot]);
   const rows = useMemo(
-    () => sidebarRows(snapshot.tasks, snapshot.projects, archivedView, selected, collapsed, expanded, query),
-    [snapshot.tasks, snapshot.projects, archivedView, selected, collapsed, expanded, query],
+    () =>
+      sidebarRows(snapshot.tasks, snapshot.projects, new Set(pinned.map((task) => task.id)), archivedView, selected, collapsed, expanded, query),
+    [snapshot.tasks, snapshot.projects, pinned, archivedView, selected, collapsed, expanded, query],
   );
   const closeFilter = () => {
     setQuery('');
@@ -165,6 +169,9 @@ export function Sidebar(props: Props) {
         />
         <NavRow icon={<Droplets />} label="需求" selected={page === 'board'} onClick={props.onOpenBoard} />
       </div>
+      {!archivedView && pinned.length > 0 && (
+        <PinnedSection snapshot={snapshot} tasks={pinned} selected={page === 'conversation' ? selected : null} busy={busy} now={now} />
+      )}
       <div className="mt-4 mb-1 flex h-5 items-center gap-2 px-4 text-xs font-medium text-muted-foreground">
         <span className="flex-1">{archivedView ? '已归档会话' : '会话'}</span>
         {syncing && (
@@ -252,6 +259,8 @@ export function Sidebar(props: Props) {
                 inbox={page === 'inbox'}
                 busy={busy}
                 now={now}
+                snapshot={snapshot}
+                pinned={false}
               />
             );
           })}
@@ -387,9 +396,100 @@ function ProjectRow(props: {
   );
 }
 
-function ConversationRow(props: { task: Conversation; selected: boolean; inbox: boolean; busy: boolean; now: number }) {
+/** 侧栏顶部的「固定」分组；拖动或菜单里的上移、下移调整顺序 */
+function PinnedSection(props: { snapshot: Snapshot; tasks: Conversation[]; selected: string | null; busy: boolean; now: number }) {
+  const { tasks } = props;
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [drop, setDrop] = useState<{ id: string; after: boolean } | null>(null);
+  // 目标位置按挪走被拖的会话之后算，和后端 move_pin 一致；落回原位时返回 null
+  const dropIndex = (): number | null => {
+    if (!dragging || !drop) return null;
+    const ids = tasks.map((task) => task.id);
+    const from = ids.indexOf(dragging);
+    let to = ids.indexOf(drop.id) + (drop.after ? 1 : 0);
+    if (from < to) to -= 1;
+    return from === -1 || to === from ? null : to;
+  };
+  const endDrag = () => {
+    setDragging(null);
+    setDrop(null);
+  };
+  const target = dropIndex() === null ? null : drop;
+  return (
+    <section aria-label="固定的会话" className="mt-4 flex min-h-0 shrink-0 flex-col">
+      <div className="mb-1 flex h-5 items-center px-4 text-xs font-medium text-muted-foreground">固定</div>
+      <div
+        className="max-h-[40vh] overflow-y-auto px-2"
+        // 放在整个分组上：松手落在两行之间的空隙里也按横线指的位置挪
+        onDragOver={(event) => {
+          if (dragging) event.preventDefault();
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDrop(null);
+        }}
+        onDrop={(event) => {
+          if (!dragging) return;
+          event.preventDefault();
+          const to = dropIndex();
+          if (to !== null) movePin(props.snapshot, dragging, to);
+          endDrag();
+        }}
+      >
+        {tasks.map((task, index) => (
+          <div
+            key={task.id}
+            draggable
+            onDragStart={(event) => {
+              event.dataTransfer.effectAllowed = 'move';
+              event.dataTransfer.setData('application/x-fay-pin', task.id);
+              setDragging(task.id);
+            }}
+            onDragOver={(event) => {
+              if (!dragging) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = 'move';
+              const rect = event.currentTarget.getBoundingClientRect();
+              const after = event.clientY > rect.top + rect.height / 2;
+              if (drop?.id !== task.id || drop.after !== after) setDrop({ id: task.id, after });
+            }}
+            onDragEnd={endDrag}
+            className={cx(
+              'rounded-md',
+              dragging === task.id && 'opacity-50',
+              target?.id === task.id && (target.after ? 'shadow-[inset_0_-2px_0_var(--color-ring)]' : 'shadow-[inset_0_2px_0_var(--color-ring)]'),
+            )}
+          >
+            <ConversationRow
+              task={task}
+              selected={props.selected === task.id}
+              inbox={false}
+              busy={props.busy}
+              now={props.now}
+              snapshot={props.snapshot}
+              pinned
+              shortcut={index < 9 ? `⌘${index + 1}` : undefined}
+            />
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function ConversationRow(props: {
+  task: Conversation;
+  selected: boolean;
+  inbox: boolean;
+  busy: boolean;
+  now: number;
+  snapshot: Snapshot;
+  /** 固定分组里的行不缩进，标题下面多一行项目名，因为离开了项目分组 */
+  pinned: boolean;
+  shortcut?: string;
+}) {
   const actions = useActions();
-  const { task, selected } = props;
+  const { task, selected, pinned } = props;
+  const project = task.repository ? baseName(task.repository) : '其他';
   const open = () => {
     if (props.inbox) {
       actions.openConversation(task.id);
@@ -404,23 +504,27 @@ function ConversationRow(props: { task: Conversation; selected: boolean; inbox: 
         <button
           type="button"
           onClick={open}
-          aria-label={`${task.title}，${task.agentLabel}，${task.statusLabel}${task.unread ? '，未读' : ''}`}
+          aria-label={[task.title, pinned && project, task.agentLabel, task.statusLabel, task.unread && '未读', props.shortcut].filter(Boolean).join('，')}
           aria-current={selected ? 'true' : undefined}
-          title={[task.title, `${task.agentLabel} · ${task.statusLabel}`, task.request, task.branch].filter(Boolean).join('\n')}
+          title={[task.title, `${task.agentLabel} · ${task.statusLabel}`, task.request, task.branch, props.shortcut].filter(Boolean).join('\n')}
           className={cx(
-            'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left hover:bg-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            'flex w-full items-center gap-2 rounded-md px-2 text-left hover:bg-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            pinned ? 'py-1.5' : 'h-8',
             selected && 'bg-list-active hover:bg-list-active',
           )}
         >
-          <span className="size-3.5 shrink-0" />
-          <span
-            className={cx(
-              'min-w-0 flex-1 truncate',
-              task.unread && 'font-semibold',
-              !task.unread && !selected && 'opacity-90',
-            )}
-          >
-            {task.title}
+          {!pinned && <span className="size-3.5 shrink-0" />}
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span
+              className={cx(
+                'truncate',
+                task.unread && 'font-semibold',
+                !task.unread && !selected && 'opacity-90',
+              )}
+            >
+              {task.title}
+            </span>
+            {pinned && <span className="truncate text-xs text-muted-foreground">{project}</span>}
           </span>
           <span className="flex shrink-0 items-center gap-1.5">
             <RowIndicator status={task.status} unread={task.unread} pending={task.pending} />
@@ -430,7 +534,7 @@ function ConversationRow(props: { task: Conversation; selected: boolean; inbox: 
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
         <ContextMenu.Content className={menuContent}>
-          <ConversationContextItems task={task} busy={props.busy || task.archiving} />
+          <ConversationContextItems task={task} busy={props.busy || task.archiving} snapshot={props.snapshot} />
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu.Root>

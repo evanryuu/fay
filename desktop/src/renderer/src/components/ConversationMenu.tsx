@@ -1,17 +1,31 @@
 import { ContextMenu, DropdownMenu } from 'radix-ui';
-import type { Conversation } from '@shared/types';
+import type { Conversation, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
+import { movePin, pinnedTasks } from '../pins';
 import { menuItem, menuSeparator } from './ui';
 
 /** 「⋯」菜单和侧栏右键菜单是同一份，改一处两边都变 */
-export function useConversationItems(task: Conversation, busy: boolean) {
+export function useConversationItems(task: Conversation, busy: boolean, snapshot: Snapshot) {
   const actions = useActions();
   const todos = useTodosState();
   const canComplete = !task.external;
   // 归档页和外部会话页不显示关联栏，关联了也看不到，所以不提供
   const linkable = !task.archived && canComplete;
+  const pinned = snapshot.pins.includes(task.id);
+  const shown = pinnedTasks(snapshot);
+  const at = shown.findIndex((item) => item.id === task.id);
   const items: ({ label: string; disabled?: boolean; run: () => void } | 'separator')[] = [
+    // 归档的会话不在「固定」分组里显示，所以不提供固定；已经固定的仍可取消
+    { label: pinned ? '取消固定' : '固定', disabled: !pinned && task.archived, run: () => fay.setPinned(task.id, !pinned) },
+  ];
+  if (at !== -1)
+    items.push(
+      { label: '上移', disabled: at === 0, run: () => movePin(snapshot, task.id, at - 1) },
+      { label: '下移', disabled: at === shown.length - 1, run: () => movePin(snapshot, task.id, at + 1) },
+    );
+  items.push(
+    'separator',
     { label: '重命名…', run: () => actions.rename(task) },
     {
       label: task.pending ? '标记已处理' : '加入待处理',
@@ -29,7 +43,7 @@ export function useConversationItems(task: Conversation, busy: boolean) {
     { label: '复制工作目录路径', run: () => navigator.clipboard.writeText(task.worktree) },
     { label: '在访达中显示', disabled: !task.worktreeExists, run: () => fay.revealPath(task.worktree) },
     'separator',
-  ];
+  );
   if (task.archived) {
     items.push({ label: '取消归档', disabled: busy, run: () => actions.unarchive(task.id) });
   } else {
@@ -40,8 +54,8 @@ export function useConversationItems(task: Conversation, busy: boolean) {
   return items;
 }
 
-export function ConversationContextItems({ task, busy }: { task: Conversation; busy: boolean }) {
-  const items = useConversationItems(task, busy);
+export function ConversationContextItems({ task, busy, snapshot }: { task: Conversation; busy: boolean; snapshot: Snapshot }) {
+  const items = useConversationItems(task, busy, snapshot);
   return (
     <>
       {items.map((item, index) =>
@@ -57,8 +71,8 @@ export function ConversationContextItems({ task, busy }: { task: Conversation; b
   );
 }
 
-export function ConversationDropdownItems({ task, busy }: { task: Conversation; busy: boolean }) {
-  const items = useConversationItems(task, busy);
+export function ConversationDropdownItems({ task, busy, snapshot }: { task: Conversation; busy: boolean; snapshot: Snapshot }) {
+  const items = useConversationItems(task, busy, snapshot);
   return (
     <>
       {items.map((item, index) =>

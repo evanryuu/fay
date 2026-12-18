@@ -135,11 +135,9 @@ function registerIpc() {
   ipcMain.on('setPending', (_e, id: string, pending: boolean) => fay?.setPending(id, pending));
   ipcMain.on('rename', (_e, id: string, title: string) => fay?.rename(id, title));
   ipcMain.on('hideBanner', () => fay?.hideBanner());
-  ipcMain.on('openTab', (_e, id: string) => fay?.openTab(id));
-  ipcMain.on('moveTab', (_e, id: string, to: number) => fay?.moveTab(id, to));
-  handle('closeTab', (id: string) => controller().closeTab(id));
-  handle('adjacentTab', (backwards: boolean) => controller().adjacentTab(backwards));
-  handle('reopenClosedTab', () => controller().reopenClosedTab());
+  ipcMain.on('selectConversation', (_e, id: string) => fay?.selectConversation(id));
+  ipcMain.on('setPinned', (_e, id: string, pinned: boolean) => fay?.setPinned(id, pinned));
+  ipcMain.on('movePin', (_e, id: string, to: number) => fay?.movePin(id, to));
   handle('addProject', (directory: string) => controller().addProject(directory));
   handle('removeProject', (path: string) => controller().removeProject(path));
   handle('archiveConfirmation', (id: string, closure: string) => {
@@ -245,11 +243,8 @@ function menu() {
         item('外部 Claude Code 同步…', undefined, { kind: 'externalSync' }),
         // ⌘⇧Space 由界面自己处理：要分清按住和松开，菜单快捷键只有按下
         item('语音输入（⌘⇧Space）', undefined, { kind: 'voice' }),
-        item('关闭会话标签', 'CmdOrCtrl+W', { kind: 'closeTab' }),
-        item('重新打开关闭的会话标签', 'CmdOrCtrl+Shift+T', { kind: 'reopenTab' }),
-        // macOS 上 Ctrl+Tab 的菜单快捷键不可靠，按键由界面处理，菜单里只显示
-        { ...item('下一个会话标签', 'Ctrl+Tab', { kind: 'nextTab' }), registerAccelerator: false },
-        { ...item('上一个会话标签', 'Ctrl+Shift+Tab', { kind: 'previousTab' }), registerAccelerator: false },
+        // macOS 上 Ctrl+Tab 的菜单快捷键不可靠，还要分清松开 Ctrl 的时机，按键由界面处理，菜单里只显示
+        { ...item('切换到上一个查看的会话', 'Ctrl+Tab', { kind: 'recent' }), registerAccelerator: false },
         { type: 'separator' },
         {
           label: '外观',
@@ -284,8 +279,10 @@ function menu() {
       submenu: [
         { role: 'minimize', label: '最小化' },
         { role: 'zoom', label: '缩放' },
-        item('下一个会话标签', 'CmdOrCtrl+Alt+Right', { kind: 'nextTab' }),
-        item('上一个会话标签', 'CmdOrCtrl+Alt+Left', { kind: 'previousTab' }),
+        {
+          label: '打开固定的会话',
+          submenu: Array.from({ length: 9 }, (_, index) => item(`第 ${index + 1} 个`, `CmdOrCtrl+${index + 1}`, { kind: 'pinned', index })),
+        },
         ...(app.isPackaged ? [] : [{ type: 'separator' as const }, { role: 'toggleDevTools' as const }, { role: 'reload' as const }]),
       ],
     },

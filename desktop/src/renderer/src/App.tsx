@@ -12,7 +12,7 @@ import { Inbox } from './components/Inbox';
 import { NewConversation, runsInPlace } from './components/NewConversation';
 import { Search } from './components/Search';
 import { Sidebar, type Page } from './components/Sidebar';
-import { TabBar } from './components/TabBar';
+import { pinnedTasks } from './pins';
 import { TodosPage, todoCount } from './components/TodosPage';
 import { BoardPage } from './board/BoardPage';
 import { Button } from './components/ui';
@@ -73,6 +73,10 @@ export function App() {
   const tasks = snapshot?.tasks;
   const find = useCallback((id: string | null) => tasks?.find((task) => task.id === id), [tasks]);
   const latest = useRef({ snapshot, selected, page, draft, projectFilter, panels, saving, todos, copies });
+  /** 最近查看的会话，最近的在前；Ctrl+Tab 按这个顺序往回切 */
+  const recent = useRef<string[]>([]);
+  /** 按住 Ctrl 连按 Tab 时冻结的顺序和走到第几个；松开 Ctrl 才把停下的会话挪到最前 */
+  const cycle = useRef<{ ids: string[]; at: number } | null>(null);
   latest.current = { snapshot, selected, page, draft, projectFilter, panels, saving, todos, copies };
 
   useEffect(() => {
@@ -133,7 +137,8 @@ export function App() {
       } else {
         setArchivedView(false);
       }
-      fay.openTab(id);
+      fay.selectConversation(id);
+      if (!cycle.current) recent.current = [id, ...recent.current.filter((item) => item !== id)];
       setSelected(id);
       setPage('conversation');
       fay.openConversation(id, resume);
@@ -142,15 +147,6 @@ export function App() {
     return {
       select,
       openConversation: (id) => focusConversation(id, true),
-      closeTab: async (id) => {
-        const next = await fay.closeTab(id);
-        const { selected, page } = latest.current;
-        if (selected !== id) return;
-        // 关标签从不在自动选中的相邻会话里启动 CLI
-        if (page !== 'conversation') setSelected(next);
-        else if (next) select(next);
-        else setSelected(null);
-      },
       newConversation: (project) => {
         // 正在新建会话时 ⌘N 和欢迎页按钮都不起作用
         if (latest.current.snapshot?.creating) return;
@@ -525,7 +521,6 @@ export function App() {
         setCopies(1);
         setCreateRequirement(false);
         actions.select(ids[0]);
-        for (const id of ids.slice(1)) fay.openTab(id);
         // 需求单只建一张，挂在第一份上
         if (requirement) await requirementFor(ids[0]);
       },
@@ -554,6 +549,17 @@ export function App() {
     [dialogs, setError],
   );
 
+  /** Ctrl+Tab 的候选：最近查看过的在前，还不够时按最近活动补上没归档的会话 */
+  const recentIds = useCallback(() => {
+    const tasks = latest.current.snapshot?.tasks ?? [];
+    const exists = new Set(tasks.map((task) => task.id));
+    const byActivity = tasks
+      .filter((task) => !task.archived)
+      .sort((a, b) => b.lastActivityMs - a.lastActivityMs)
+      .map((task) => task.id);
+    return [...new Set([...recent.current.filter((id) => exists.has(id)), ...byActivity])];
+  }, []);
+
   useEffect(
     () =>
       fay.onCommand(async (command: Command) => {
@@ -567,20 +573,16 @@ export function App() {
           case 'search':
             actions.openSearch();
             break;
-          case 'closeTab': {
-            const { selected, page } = latest.current;
-            if (page === 'conversation' && selected) actions.closeTab(selected);
-            break;
-          }
-          case 'reopenTab': {
-            const id = await fay.reopenClosedTab();
+          case 'recent': {
+            const ids = recentIds();
+            const id = ids.find((item) => item !== latest.current.selected);
             if (id) actions.openConversation(id);
             break;
           }
-          case 'nextTab':
-          case 'previousTab': {
-            const id = await fay.adjacentTab(command.kind === 'previousTab');
-            if (id) actions.openConversation(id);
+          case 'pinned': {
+            const snapshot = latest.current.snapshot;
+            const task = snapshot && pinnedTasks(snapshot)[command.index];
+            if (task) actions.openConversation(task.id);
             break;
           }
           case 'save': {
@@ -617,28 +619,53 @@ export function App() {
             break;
         }
       }),
-    [actions, setAppearance, requestQuit, voice],
+    [actions, setAppearance, requestQuit, voice, recentIds],
   );
 
-  // Ctrl+Tab 切换标签：在终端之前截住，xterm 会把它当成 Tab 发给 CLI
+  // Ctrl+Tab 切到上一个查看的会话：在终端之前截住，xterm 会把它当成 Tab 发给 CLI
   useEffect(() => {
-    const down = async (event: KeyboardEvent) => {
+    // 途经的会话只切换显示，松开 Ctrl 停下的那个才接着启动 CLI，免得连按几下拉起一串已经停掉的 CLI
+    const commit = () => {
+      const current = cycle.current;
+      if (!current) return;
+      cycle.current = null;
+      const id = current.ids[current.at];
+      if (id) actions.openConversation(id);
+    };
+    const down = (event: KeyboardEvent) => {
       if (event.key !== 'Tab' || !event.ctrlKey || event.metaKey || event.altKey) return;
       event.preventDefault();
       event.stopPropagation();
-      const id = await fay.adjacentTab(event.shiftKey);
-      if (id) actions.openConversation(id);
+      if (!cycle.current) {
+        const ids = recentIds();
+        cycle.current = { ids, at: ids.indexOf(latest.current.selected ?? '') };
+      }
+      const { ids, at } = cycle.current;
+      if (ids.length === 0) return;
+      const step = event.shiftKey ? ids.length - 1 : 1;
+      const next = at === -1 ? (event.shiftKey ? ids.length - 1 : 0) : (at + step) % ids.length;
+      cycle.current.at = next;
+      actions.select(ids[next]);
+    };
+    const up = (event: KeyboardEvent) => {
+      if (event.key === 'Control') commit();
     };
     window.addEventListener('keydown', down, true);
-    return () => window.removeEventListener('keydown', down, true);
-  }, [actions]);
+    window.addEventListener('keyup', up, true);
+    window.addEventListener('blur', commit);
+    return () => {
+      window.removeEventListener('keydown', down, true);
+      window.removeEventListener('keyup', up, true);
+      window.removeEventListener('blur', commit);
+    };
+  }, [actions, recentIds]);
 
-  // 启动后第一份状态到了就切回上次选中的标签；只切换显示，不启动已经退出的 CLI
+  // 启动后第一份状态到了就切回上次选中的会话；只切换显示，不启动已经退出的 CLI
   const restored = useRef(false);
   useEffect(() => {
     if (!snapshot || restored.current) return;
     restored.current = true;
-    const id = snapshot.selectedTab;
+    const id = snapshot.selected;
     if (id && latest.current.selected === null && latest.current.page === 'conversation' && snapshot.tasks.some((task) => task.id === id)) {
       actions.select(id);
     }
@@ -646,7 +673,6 @@ export function App() {
 
   if (!snapshot) return <div className="h-full bg-sidebar" />;
 
-  const covering = page !== 'conversation';
   const task = find(selected);
   const shownError = error ?? (daemonErrorHidden ? null : snapshot.daemonError);
   let content;
@@ -724,7 +750,7 @@ export function App() {
         <div className="flex h-10 shrink-0 items-stretch">
           <div style={{ width: SIDEBAR_WIDTH }} className="drag shrink-0" />
           <div className="flex min-w-0 flex-1 items-center gap-2 pr-2 pl-1">
-            <TabBar snapshot={snapshot} selected={selected} covering={covering} />
+            <div className="drag min-w-0 flex-1 self-stretch" />
             <VoiceButton listening={voice.listening !== null} pressed={voice.pressed} released={voice.released} />
           </div>
         </div>

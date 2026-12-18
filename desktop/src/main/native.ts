@@ -9,11 +9,9 @@ export interface NativeFay {
   snapshot(): string;
   setPalette(foreground: number, background: number, ansi: number[]): void;
   hideBanner(): void;
-  openTab(id: string): void;
-  moveTab(id: string, to: number): void;
-  closeTab(id: string): string | null;
-  adjacentTab(backwards: boolean): string | null;
-  reopenClosedTab(): string | null;
+  selectConversation(id: string): void;
+  setPinned(id: string, pinned: boolean): void;
+  movePin(id: string, to: number): void;
   addProject(directory: string): string;
   removeProject(path: string): void;
   discover(agent: string): string | null;
