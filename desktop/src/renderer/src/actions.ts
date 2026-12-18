@@ -5,7 +5,6 @@ import type { Closure, Conversation, Todos } from '@shared/types';
 export interface Actions {
   select(id: string): void;
   openConversation(id: string): void;
-  closeTab(id: string): void;
   newConversation(project?: string | null): void;
   startInDirectory(directory: string | null, requirementKey?: string): void;
   /** 选一个文件夹加进侧栏，不要求是 Git 仓库 */

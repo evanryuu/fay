@@ -66,10 +66,15 @@ exec python3 "${join(repo, 'tests/fixtures/tui.py')}" "$@"
   assert.ok(events.some((event) => event.kind === 'notice' && event.id === id));
   assert.ok(task(id).unread);
 
-  fay.openTab(id);
+  fay.selectConversation(id);
   fay.openConversation(id, false);
   assert.ok(!task(id).unread);
-  assert.deepEqual(JSON.parse(fay.snapshot()).tabs, [id]);
+  assert.equal(JSON.parse(fay.snapshot()).selected, id);
+  assert.deepEqual(JSON.parse(fay.snapshot()).pins, [], 'selecting a conversation does not pin it');
+  fay.setPinned(id, true);
+  assert.deepEqual(JSON.parse(fay.snapshot()).pins, [id]);
+  fay.setPinned(id, false);
+  assert.deepEqual(JSON.parse(fay.snapshot()).pins, []);
 
   assert.equal(fay.archiveConfirmation(id, 'archived'), null);
   assert.equal(await fay.archive(id, 'archived'), '会话已归档，原目录已保留。');

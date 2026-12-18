@@ -7,8 +7,8 @@ use fay::{
     session::{
         history,
         naming::directory_conversation,
+        pins::Pins,
         projects, search,
-        tabs::ConversationTabs,
         task::{AgentKind, Closure, Status, Task as Conversation},
     },
     storage::{self, store::Store},
@@ -138,7 +138,7 @@ struct State {
     importing: bool,
     indexing: bool,
     creating: usize,
-    tabs: ConversationTabs,
+    pins: Pins,
     todo: todos::TodoState,
     external_enabled: bool,
     /// 正在装或拆外部 Claude Code 的 hook
@@ -194,8 +194,8 @@ impl State {
             "kind": "snapshot",
             "tasks": tasks,
             "projects": projects,
-            "tabs": self.tabs.ids(),
-            "selectedTab": self.tabs.selected(),
+            "pins": self.pins.ids(),
+            "selected": self.pins.selected(),
             "banner": switch::banner(self.census(), self.upgrading, self.stale, self.banner_hidden),
             "switchEffects": switch::effects(self.census()),
             "history": self.history,
@@ -320,7 +320,7 @@ impl Fay {
     }
 
     fn changed(&self, state: &State) {
-        state.tabs.save(state.store.root());
+        state.pins.save(state.store.root());
         Self::send(&self.emit, state.snapshot());
     }
 
@@ -547,7 +547,7 @@ impl Fay {
             importing: false,
             indexing: false,
             creating: 0,
-            tabs: ConversationTabs::default(),
+            pins: Pins::default(),
             todo: todos::TodoState::new(trackers),
             external_enabled: false,
             external_changing: true,
@@ -556,10 +556,10 @@ impl Fay {
             board_checked: None,
         };
         reattach(&mut state, terminals);
-        // 重开窗口时恢复上次打开的标签
-        state.tabs = ConversationTabs::load(state.store.root());
-        let State { tabs, views, .. } = &mut state;
-        tabs.sync(views.iter().map(|view| &view.task));
+        // 重开窗口时恢复固定的会话和上次选中的会话
+        state.pins = Pins::load(state.store.root());
+        let State { pins, views, .. } = &mut state;
+        pins.sync(views.iter().map(|view| &view.task));
         // 侧栏的待办数和会话页的关联在打开窗口时就要有
         let store = state.store.clone();
         state.todo.reload_slack(&store);
@@ -804,13 +804,13 @@ impl Fay {
                     return;
                 }
                 let now = fay::session::task::now_ms();
-                let open: BTreeSet<String> = state.tabs.ids().iter().cloned().collect();
                 let mut stopped = Vec::new();
                 let State {
                     views,
                     persist,
                     store,
                     daemon,
+                    pins,
                     ..
                 } = &mut *state;
                 for view in views.iter_mut() {
@@ -824,7 +824,8 @@ impl Fay {
                     let id = view.task.id().to_owned();
                     let screen = terminal.screen();
                     let situation = idle::Situation {
-                        tab_open: open.contains(&id),
+                        kept: pins.keeps(&id),
+                        left_ms: pins.left_ms(&id),
                         waiting_for_slack: store
                             .slack_follow(&id)
                             .ok()
@@ -1282,46 +1283,38 @@ impl Fay {
         })
     }
 
-    /// 打开或切到一个会话的标签
+    /// 记下当前选中的会话：重开窗口时切回它，空闲时也不停它的 CLI
     #[napi]
-    pub fn open_tab(&self, id: String) {
+    pub fn select_conversation(&self, id: String) {
         let mut state = self.lock();
-        let Some(ix) = state.index(&id) else {
+        if state.index(&id).is_none() {
             return;
-        };
-        let State { tabs, views, .. } = &mut *state;
-        tabs.open(&views[ix].task, views.iter().map(|view| &view.task));
+        }
+        state.pins.select(&id, fay::session::task::now_ms());
         self.changed(&state);
     }
 
-    /// 关掉标签，后台任务继续运行；返回接着要显示的会话
+    /// 固定到侧栏「固定」分组，或取消固定
     #[napi]
-    pub fn close_tab(&self, id: String) -> Option<String> {
+    pub fn set_pinned(&self, id: String, pinned: bool) {
         let mut state = self.lock();
-        let next = state.tabs.close(&id);
-        self.changed(&state);
-        next
-    }
-
-    /// 拖拽排序标签，`to` 按挪走之后的位置算
-    #[napi]
-    pub fn move_tab(&self, id: String, to: u32) {
-        let mut state = self.lock();
-        state.tabs.move_tab(&id, to as usize);
+        if pinned {
+            if state.index(&id).is_none() {
+                return;
+            }
+            state.pins.pin(&id);
+        } else {
+            state.pins.unpin(&id);
+        }
         self.changed(&state);
     }
 
+    /// 拖拽排序固定的会话，`to` 按挪走之后的位置算
     #[napi]
-    pub fn adjacent_tab(&self, backwards: bool) -> Option<String> {
-        self.lock().tabs.adjacent(backwards)
-    }
-
-    /// ⌘⇧T：最近关掉、还存在且没有重新打开的会话
-    #[napi]
-    pub fn reopen_closed_tab(&self) -> Option<String> {
+    pub fn move_pin(&self, id: String, to: u32) {
         let mut state = self.lock();
-        let State { tabs, views, .. } = &mut *state;
-        tabs.take_recently_closed(views.iter().map(|view| &view.task))
+        state.pins.move_pin(&id, to as usize);
+        self.changed(&state);
     }
 
     /// 加进侧栏的项目列表；Git 仓库里的子目录会换成仓库根目录，返回实际加进去的路径
@@ -1786,8 +1779,8 @@ impl NapiTask for ImportJob {
                         import::merge(&mut view.task, task, running);
                     }
                 }
-                let State { tabs, views, .. } = &mut *state;
-                tabs.sync(views.iter().map(|view| &view.task));
+                let State { pins, views, .. } = &mut *state;
+                pins.sync(views.iter().map(|view| &view.task));
                 scan.status()
             }
             Err(failure) => format!("导入失败：{failure:#}"),

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Search as SearchIcon } from 'lucide-react';
-import type { SearchHit, Snapshot } from '@shared/types';
+import type { Conversation, SearchHit, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
 import { shortAgo } from '../time';
@@ -11,6 +11,9 @@ import { Button, Tip } from './ui';
 const RESULT_LIMIT = 100;
 
 const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
+
+/** 没输关键词时的排序：等授权或标了待处理的在前，未读其次，其余保持最近活动的顺序 */
+const urgency = (task: Conversation) => (task.status === 'Waiting' || task.pending ? 0 : task.unread ? 1 : 2);
 
 export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: number; onClose(): void }) {
   const actions = useActions();
@@ -56,7 +59,7 @@ export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: nu
           .search(query)
           .then((hits) => {
             if (revision.current !== current) return;
-            setResults(hits);
+            setResults(query.trim() ? hits : [...hits].sort((a, b) => urgency(a.task) - urgency(b.task)));
             setLoading(false);
           })
           .catch((failure: Error) => {

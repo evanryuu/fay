@@ -48,10 +48,10 @@ export interface Conversation {
 
 export interface Snapshot {
   tasks: Conversation[];
-  /** 打开的会话标签，按打开顺序 */
-  tabs: string[];
-  /** 选中的标签；重开窗口时界面切回它 */
-  selectedTab: string | null;
+  /** 侧栏「固定」分组里的会话，按用户排的顺序 */
+  pins: string[];
+  /** 选中的会话；重开窗口时界面切回它 */
+  selected: string | null;
   banner: string | null;
   switchEffects: string[];
   history: string | null;
@@ -281,10 +281,10 @@ export type Command =
   | { kind: 'open'; id: string }
   | { kind: 'new' }
   | { kind: 'search' }
-  | { kind: 'closeTab' }
-  | { kind: 'reopenTab' }
-  | { kind: 'nextTab' }
-  | { kind: 'previousTab' }
+  /** 切到上一个查看的会话，和 Ctrl+Tab 一样 */
+  | { kind: 'recent' }
+  /** ⌘1 到 ⌘9：打开「固定」分组里的第 index + 1 个 */
+  | { kind: 'pinned'; index: number }
   | { kind: 'save' }
   | { kind: 'searchFiles' }
   | { kind: 'review' }
@@ -333,12 +333,11 @@ export interface FayApi {
   refreshSearchIndex(): Promise<number | null>;
   switchDaemon(): Promise<void>;
   hideBanner(): void;
-  openTab(id: string): void;
+  /** 记下选中的会话：重开窗口时切回它，空闲时也不停它的 CLI */
+  selectConversation(id: string): void;
+  setPinned(id: string, pinned: boolean): void;
   /** `to` 按挪走之后的位置算 */
-  moveTab(id: string, to: number): void;
-  closeTab(id: string): Promise<string | null>;
-  adjacentTab(backwards: boolean): Promise<string | null>;
-  reopenClosedTab(): Promise<string | null>;
+  movePin(id: string, to: number): void;
   /** 加进侧栏；Git 仓库里的子目录会换成仓库根目录，返回实际加进去的路径 */
   addProject(directory: string): Promise<string>;
   removeProject(path: string): Promise<void>;

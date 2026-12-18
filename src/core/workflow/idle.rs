@@ -1,7 +1,7 @@
-//! 关了标签、停在输入框很久的会话停掉后台的 CLI，省得一直占内存和 CPU；再打开会话时自动接着聊
+//! 没固定、没在看、停在输入框很久的会话停掉后台的 CLI，省得一直占内存和 CPU；再打开会话时自动接着聊
 use crate::session::task::{Status, Task};
 
-/// 关了标签之后空闲这么久才停
+/// 空闲这么久才停
 pub const IDLE_STOP_MS: i64 = 30 * 60 * 1000;
 
 /// 调试版可以用 FAY_IDLE_STOP_MS 改短，端到端测试不用等半小时；正式版只用 IDLE_STOP_MS
@@ -16,9 +16,12 @@ fn idle_stop_ms() -> i64 {
     IDLE_STOP_MS
 }
 
-/// 停 CLI 之前要知道的会话情况：标签开没开着、是不是在等 Slack 回复、终端最后一屏
+/// 停 CLI 之前要知道的会话情况：是不是固定了或正在看、是不是在等 Slack 回复、终端最后一屏
 pub struct Situation<'a> {
-    pub tab_open: bool,
+    /// 固定在侧栏，或者是当前选中的会话
+    pub kept: bool,
+    /// 用户上次从这个会话切走的时间；比 Agent 最后的动静晚时，空闲从这时起算
+    pub left_ms: Option<i64>,
     pub waiting_for_slack: bool,
     pub screen: &'a [String],
 }
@@ -38,10 +41,10 @@ pub fn background_shells(screen: &[String]) -> bool {
     })
 }
 
-/// 可以停掉 CLI：标签没开着、没在等 Slack 回复、不是派发出来的子任务（父会话可能还要给它发消息）、没有后台命令、
+/// 可以停掉 CLI：没固定也不是当前选中的、没在等 Slack 回复、不是派发出来的子任务（父会话可能还要给它发消息）、没有后台命令、
 /// 不是外部会话、停在输入框（没在干活也没在等授权）、超过空闲时限没有动静。窗口看到的状态可能落后，调用方停之前还要问一次后台服务
 pub fn should_stop(task: &Task, situation: &Situation, now_ms: i64) -> bool {
-    !situation.tab_open
+    !situation.kept
         && !situation.waiting_for_slack
         && task.parent().is_none()
         && !background_shells(situation.screen)
@@ -51,7 +54,11 @@ pub fn should_stop(task: &Task, situation: &Situation, now_ms: i64) -> bool {
             task.status(),
             Status::Ready | Status::Completed | Status::Failed | Status::Interrupted
         )
-        && now_ms - task.last_activity_ms() >= idle_stop_ms()
+        && now_ms
+            - task
+                .last_activity_ms()
+                .max(situation.left_ms.unwrap_or(i64::MIN))
+            >= idle_stop_ms()
 }
 
 #[cfg(test)]
@@ -71,7 +78,8 @@ mod tests {
 
     fn closed() -> Situation<'static> {
         Situation {
-            tab_open: false,
+            kept: false,
+            left_ms: None,
             waiting_for_slack: false,
             screen: &[],
         }
@@ -84,17 +92,17 @@ mod tests {
     }
 
     #[test]
-    fn only_long_idle_conversations_without_an_open_tab_are_stopped() {
+    fn only_long_idle_conversations_that_are_neither_pinned_nor_selected_are_stopped() {
         let idle = finished(task());
         let quiet = idle.last_activity_ms() + IDLE_STOP_MS;
         assert!(should_stop(&idle, &closed(), quiet));
         let open = Situation {
-            tab_open: true,
+            kept: true,
             ..closed()
         };
         assert!(
             !should_stop(&idle, &open, quiet),
-            "an open tab keeps the CLI"
+            "a pinned or selected conversation keeps the CLI"
         );
         let slack = Situation {
             waiting_for_slack: true,
@@ -103,6 +111,14 @@ mod tests {
         assert!(
             !should_stop(&idle, &slack, quiet),
             "a Slack reply is still expected"
+        );
+        let just_left = Situation {
+            left_ms: Some(quiet - 1),
+            ..closed()
+        };
+        assert!(
+            !should_stop(&idle, &just_left, quiet),
+            "a conversation the user just switched away from gets the full idle time again"
         );
         let footer = ["  auto mode on · 3 shells · esc to interrupt".to_string()];
         let shells = Situation {

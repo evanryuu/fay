@@ -17,7 +17,7 @@ export function Welcome() {
           搜索会话
         </Button>
       </div>
-      <div className="text-xs text-muted-foreground">⌘N 新会话 · ⌘K 搜索 · ⌘W 关闭标签</div>
+      <div className="text-xs text-muted-foreground">⌘N 新会话 · ⌘K 搜索 · ⌃Tab 上一个会话</div>
     </div>
   );
 }

@@ -8,11 +8,11 @@ A macOS workspace that embeds the original Claude Code, Codex and pi terminal in
 - A hand-drawn puppy brand, a native macOS icon, and a reversible hover illustration on the welcome page; its line motion can be disabled from the context menu.
 - A quiet, Codex-like layout: a full-height sidebar with conversations grouped by project, a one-line conversation header, and the terminal filling the rest. Light and dark themes share one set of neutral colors (`desktop/src/renderer/src/styles.css`); macOS Reduce Motion is respected.
 - Tasks keep running while another task is selected or the window is minimized.
-- Pending and unread are independent. Opening a conversation clears unread status, while closing its tab or resuming its CLI keeps it pending. Mark handled to remove it from the inbox without archiving; add it back from the conversation header.
+- Pending and unread are independent. Opening a conversation clears unread status, while switching away or resuming its CLI keeps it pending. Mark handled to remove it from the inbox without archiving; add it back from the conversation header.
 - The pending inbox is a compact list: title, project, status, last update and the latest assistant reply; the working directory, worktree and pending age are in the row tooltip. Unread items appear first; missing replies display “暂无回复”.
-- CLI hooks report completion and permission waits into the inbox and macOS Notification Center with a default sound. Clicking a task notification opens its worktree and conversation tab.
+- CLI hooks report completion and permission waits into the inbox and macOS Notification Center with a default sound. Clicking a task notification opens that conversation.
 - External local Claude Code sessions also report completion and permission requests to Fay, with persistent unread indicators. External sessions open as saved text until you explicitly continue them in Fay.
-- Global conversation search (Command-K) opens with the 20 most recently active conversations, including archived history, showing titles, projects and update times. Keywords search all task names, descriptions and saved user/assistant messages; clearing the query returns to recent history. Listing results does not launch a CLI.
+- Global conversation search (Command-K) opens with the 20 most recently active conversations, including archived history; those waiting for permission or marked pending come first, then unread ones, showing titles, projects and update times. Keywords search all task names, descriptions and saved user/assistant messages; clearing the query returns to recent history. Listing results does not launch a CLI.
 - Archive any conversation while keeping its searchable history. Mark complete to remove a clean, exclusive Fay-created worktree and archive the conversation. Imported sessions and sessions started in existing directories only archive; their directories are preserved.
 - Optional file tree, syntax-highlighted text editor, and independent worktree shell; both terminal panes have comfortable content padding.
 - Terminals render with xterm.js from the background service's raw output; reopening the window replays the recent output. Terminal queries are answered once, by the background service.
@@ -51,11 +51,13 @@ The settings button in the task box opens an optional custom name, starting Git 
 
 The sidebar lists every project with its five most recently active conversations; “显示其余 N 个” lists the rest and the chevron collapses a project. Each row shows a spinner while the Agent works, an amber dot while it waits for permission, a red dot after a failure and a blue dot for unread output. “已归档” at the bottom switches the list to archived conversations; the settings button beside it holds session sync, external Claude Code sync and appearance.
 
-## Conversation tabs
+## Pinned conversations
 
-Opened conversations stay in one global title-bar tab list, in opening order, across all projects and worktrees. Projects and the conversations inside them follow their most recently active conversation; reading or archiving a conversation does not move it to the top. Rename, pending, Meegle, copy-path, Finder and archive commands live in the “⋯” menu of the conversation header and in the row's context menu; interrupt (Ctrl-C) and copying the visible screen are in the terminal's context menu.
+There is no tab strip: the sidebar is the only conversation list. Projects and the conversations inside them follow their most recently active conversation; reading or archiving a conversation does not move it to the top. Pin, rename, pending, Meegle, copy-path, Finder and archive commands live in the “⋯” menu of the conversation header and in the row's context menu; interrupt (Ctrl-C) and copying the visible screen are in the terminal's context menu.
 
-Open a conversation from the sidebar, search or pending inbox to select its tab. A notification selects the exact conversation and its worktree, reopening a closed tab when necessary without hiding other tabs. Long tab lists scroll horizontally and have a full-label menu. Tabs show unread dots. Closing a tab only closes the view; its CLI continues in the background and remains available in the sidebar. Command-W closes the current tab; Control-Tab and Control-Shift-Tab cycle through all opened tabs. Use archive or completion to stop and archive a task.
+Pinned conversations move out of their project into the “固定” group at the top of the sidebar, with the project name under each title. Drag them, or use “上移” and “下移” in their context menu, to change the order; Command-1 to Command-9 open the first nine. Archived conversations are not shown there. Control-Tab switches to the previously viewed conversation; keep Control held and press Tab again to go further back, and Control-Shift-Tab goes forward.
+
+A conversation's CLI keeps running after you switch away. A conversation that is neither pinned nor selected and has sat idle at its prompt for 30 minutes has its CLI stopped to save memory; opening it again resumes the CLI. Use archive or completion to stop and archive a task.
 
 ## CLI requirements
 
