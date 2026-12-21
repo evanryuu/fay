@@ -2,7 +2,7 @@ use crate::session::task::Task;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeMap, fs, path::Path};
 
-/// 侧栏「固定」分组和当前选中的会话；只管显示和空闲停止的豁免，从不启动或停止 CLI
+/// 侧栏「置顶」分区和当前选中的会话；只管显示和空闲停止的豁免，从不启动或停止 CLI
 #[derive(Default)]
 pub struct Pins {
     ids: Vec<String>,

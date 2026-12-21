@@ -48,7 +48,7 @@ export interface Conversation {
 
 export interface Snapshot {
   tasks: Conversation[];
-  /** 侧栏「固定」分组里的会话，按用户排的顺序 */
+  /** 侧栏「置顶」分区里的会话，按用户排的顺序 */
   pins: string[];
   /** 选中的会话；重开窗口时界面切回它 */
   selected: string | null;
@@ -283,7 +283,7 @@ export type Command =
   | { kind: 'search' }
   /** 切到上一个查看的会话，和 Ctrl+Tab 一样 */
   | { kind: 'recent' }
-  /** ⌘1 到 ⌘9：打开「固定」分组里的第 index + 1 个 */
+  /** ⌘1 到 ⌘9：打开「置顶」分区里的第 index + 1 个 */
   | { kind: 'pinned'; index: number }
   | { kind: 'save' }
   | { kind: 'searchFiles' }
