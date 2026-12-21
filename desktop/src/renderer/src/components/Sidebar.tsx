@@ -104,12 +104,38 @@ function conversationList(tasks: Conversation[], pinned: Set<string>, archived: 
 
 const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
 
+type Section = 'pinned' | 'projects' | 'recent';
+const SECTIONS_KEY = 'fay.sidebar.collapsed';
+
+/** 收起了哪些分区，存在本机 localStorage 里，重开 Fay 还记得；读不到就全部展开 */
+function useCollapsedSections() {
+  const [collapsed, setCollapsed] = useState<Set<Section>>(() => {
+    try {
+      return new Set(JSON.parse(localStorage.getItem(SECTIONS_KEY) ?? '[]') as Section[]);
+    } catch {
+      return new Set();
+    }
+  });
+  const setSection = (section: Section, value: boolean) =>
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (value) next.add(section);
+      else next.delete(section);
+      try {
+        localStorage.setItem(SECTIONS_KEY, JSON.stringify([...next]));
+      } catch {}
+      return next;
+    });
+  return { collapsed, setSection };
+}
+
 export function Sidebar(props: Props) {
   const { snapshot, page, selected, archivedView, now } = props;
   const actions = useActions();
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [filterOpen, setFilterOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const sections = useCollapsedSections();
   const filterButton = useRef<HTMLButtonElement>(null);
   const filtering = query.trim() !== '';
   const pinned = useMemo(() => pinnedTasks(snapshot), [snapshot]);
@@ -130,6 +156,7 @@ export function Sidebar(props: Props) {
   const unread = snapshot.tasks.filter((task) => task.unread).length;
   const archivedCount = snapshot.tasks.filter((task) => task.archived).length;
   const busy = snapshot.creating || snapshot.tasks.some((task) => task.archiving);
+  const recentCollapsed = sections.collapsed.has('recent') && !archivedView && !filterOpen;
   const syncing = snapshot.importing ? '正在同步本机会话' : snapshot.indexing ? '正在更新会话正文，用于搜索' : null;
   const toggleExpanded = (path: string) =>
     setExpanded((current) => {
@@ -169,16 +196,28 @@ export function Sidebar(props: Props) {
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         {!archivedView && !filtering && pinned.length > 0 && (
-          <PinnedSection snapshot={snapshot} tasks={pinned} selected={page === 'conversation' ? selected : null} busy={busy} now={now} />
+          <PinnedSection
+            snapshot={snapshot}
+            tasks={pinned}
+            selected={page === 'conversation' ? selected : null}
+            busy={busy}
+            now={now}
+            collapsed={sections.collapsed.has('pinned')}
+            onToggle={() => sections.setSection('pinned', !sections.collapsed.has('pinned'))}
+          />
         )}
         {!archivedView && !filtering && (
           <section aria-label="项目">
-            <SectionHeader label="项目">
+            <SectionHeader
+              label="项目"
+              collapsed={sections.collapsed.has('projects')}
+              onToggle={() => sections.setSection('projects', !sections.collapsed.has('projects'))}
+            >
               <IconButton size="xs" label="添加项目" tip="添加项目文件夹，不要求是 Git 仓库" className="-mr-1.5" onClick={actions.addProject}>
                 <FolderPlus className="size-3.5" />
               </IconButton>
             </SectionHeader>
-            {projects.map((row) => {
+            {!sections.collapsed.has('projects') && projects.map((row) => {
               if (row.kind === 'project')
                 return <ProjectRow key={`p:${row.path}`} row={row} busy={busy} agentLabel={props.agentLabel} onToggle={() => props.toggleProject(row.path)} />;
               if (row.kind === 'empty')
@@ -218,6 +257,9 @@ export function Sidebar(props: Props) {
         <section aria-label={archivedView ? '已归档会话' : '会话'}>
           <SectionHeader
             label={archivedView ? '已归档会话' : '会话'}
+            // 已归档视图和筛选时只有这一块有内容，不让收起
+            collapsed={recentCollapsed}
+            onToggle={archivedView || filterOpen ? undefined : () => sections.setSection('recent', !recentCollapsed)}
             below={
               filterOpen && (
                 <div className="pb-1">
@@ -261,7 +303,7 @@ export function Sidebar(props: Props) {
               <ListFilter className="size-3.5" />
             </IconButton>
           </SectionHeader>
-          {conversations.length === 0 ? (
+          {recentCollapsed ? null : conversations.length === 0 ? (
             <div className="px-2 py-2 text-[13px] text-muted-foreground">
               {filtering ? `没有匹配「${query.trim()}」的会话` : archivedView ? '还没有归档的会话' : '新会话会出现在这里'}
             </div>
@@ -306,12 +348,33 @@ export function Sidebar(props: Props) {
   );
 }
 
-/** 分区标题，滚动时贴在顶部，右边放这个分区的操作按钮；below 跟着标题一起贴顶，比如筛选框 */
-function SectionHeader(props: { label: string; children?: React.ReactNode; below?: React.ReactNode }) {
+/** 分区标题，滚动时贴在顶部，点标题收起或展开，右边放这个分区的操作按钮；below 跟着标题一起贴顶，比如筛选框 */
+function SectionHeader(props: {
+  label: string;
+  collapsed?: boolean;
+  onToggle?(): void;
+  children?: React.ReactNode;
+  below?: React.ReactNode;
+}) {
+  const Chevron = props.collapsed ? ChevronRight : ChevronDown;
   return (
     <div className="sticky top-0 z-10 mt-2 bg-sidebar">
-      <div className="flex h-7 items-center gap-2 px-2 text-xs font-medium text-muted-foreground">
-        <span className="flex-1">{props.label}</span>
+      <div className="flex h-7 items-center gap-2 pr-2 text-xs font-medium text-muted-foreground">
+        {props.onToggle ? (
+          <div className="flex-1">
+            <button
+              type="button"
+              aria-expanded={!props.collapsed}
+              onClick={props.onToggle}
+              className="flex h-6 items-center gap-1 rounded-md px-2 hover:bg-secondary-hover hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {props.label}
+              <Chevron className="size-3" />
+            </button>
+          </div>
+        ) : (
+          <span className="flex-1 px-2">{props.label}</span>
+        )}
         {props.children}
       </div>
       {props.below}
@@ -425,7 +488,15 @@ function ProjectRow(props: {
 }
 
 /** 侧栏最上面的「置顶」分区；拖动或菜单里的上移、下移调整顺序 */
-function PinnedSection(props: { snapshot: Snapshot; tasks: Conversation[]; selected: string | null; busy: boolean; now: number }) {
+function PinnedSection(props: {
+  snapshot: Snapshot;
+  tasks: Conversation[];
+  selected: string | null;
+  busy: boolean;
+  now: number;
+  collapsed: boolean;
+  onToggle(): void;
+}) {
   const { tasks } = props;
   const [dragging, setDragging] = useState<string | null>(null);
   const [drop, setDrop] = useState<{ id: string; after: boolean } | null>(null);
@@ -445,60 +516,62 @@ function PinnedSection(props: { snapshot: Snapshot; tasks: Conversation[]; selec
   const target = dropIndex() === null ? null : drop;
   return (
     <section aria-label="置顶的会话">
-      <SectionHeader label="置顶" />
-      <div
-        // 放在整个分组上：松手落在两行之间的空隙里也按横线指的位置挪
-        onDragOver={(event) => {
-          if (dragging) event.preventDefault();
-        }}
-        onDragLeave={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDrop(null);
-        }}
-        onDrop={(event) => {
-          if (!dragging) return;
-          event.preventDefault();
-          const to = dropIndex();
-          if (to !== null) movePin(props.snapshot, dragging, to);
-          endDrag();
-        }}
-      >
-        {tasks.map((task, index) => (
-          <div
-            key={task.id}
-            draggable
-            onDragStart={(event) => {
-              event.dataTransfer.effectAllowed = 'move';
-              event.dataTransfer.setData('application/x-fay-pin', task.id);
-              setDragging(task.id);
-            }}
-            onDragOver={(event) => {
-              if (!dragging) return;
-              event.preventDefault();
-              event.dataTransfer.dropEffect = 'move';
-              const rect = event.currentTarget.getBoundingClientRect();
-              const after = event.clientY > rect.top + rect.height / 2;
-              if (drop?.id !== task.id || drop.after !== after) setDrop({ id: task.id, after });
-            }}
-            onDragEnd={endDrag}
-            className={cx(
-              'rounded-md',
-              dragging === task.id && 'opacity-50',
-              target?.id === task.id && (target.after ? 'shadow-[inset_0_-2px_0_var(--color-ring)]' : 'shadow-[inset_0_2px_0_var(--color-ring)]'),
-            )}
-          >
-            <ConversationRow
-              task={task}
-              selected={props.selected === task.id}
-              inbox={false}
-              busy={props.busy}
-              now={props.now}
-              snapshot={props.snapshot}
-              showProject
-              shortcut={index < 9 ? `⌘${index + 1}` : undefined}
-            />
-          </div>
-        ))}
-      </div>
+      <SectionHeader label="置顶" collapsed={props.collapsed} onToggle={props.onToggle} />
+      {!props.collapsed && (
+        <div
+          // 放在整个分组上：松手落在两行之间的空隙里也按横线指的位置挪
+          onDragOver={(event) => {
+            if (dragging) event.preventDefault();
+          }}
+          onDragLeave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDrop(null);
+          }}
+          onDrop={(event) => {
+            if (!dragging) return;
+            event.preventDefault();
+            const to = dropIndex();
+            if (to !== null) movePin(props.snapshot, dragging, to);
+            endDrag();
+          }}
+        >
+          {tasks.map((task, index) => (
+            <div
+              key={task.id}
+              draggable
+              onDragStart={(event) => {
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('application/x-fay-pin', task.id);
+                setDragging(task.id);
+              }}
+              onDragOver={(event) => {
+                if (!dragging) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = 'move';
+                const rect = event.currentTarget.getBoundingClientRect();
+                const after = event.clientY > rect.top + rect.height / 2;
+                if (drop?.id !== task.id || drop.after !== after) setDrop({ id: task.id, after });
+              }}
+              onDragEnd={endDrag}
+              className={cx(
+                'rounded-md',
+                dragging === task.id && 'opacity-50',
+                target?.id === task.id && (target.after ? 'shadow-[inset_0_-2px_0_var(--color-ring)]' : 'shadow-[inset_0_2px_0_var(--color-ring)]'),
+              )}
+            >
+              <ConversationRow
+                task={task}
+                selected={props.selected === task.id}
+                inbox={false}
+                busy={props.busy}
+                now={props.now}
+                snapshot={props.snapshot}
+                showProject
+                shortcut={index < 9 ? `⌘${index + 1}` : undefined}
+              />
+            </div>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
