@@ -280,7 +280,7 @@ function menu() {
         { role: 'minimize', label: '最小化' },
         { role: 'zoom', label: '缩放' },
         {
-          label: '打开固定的会话',
+          label: '打开置顶的会话',
           submenu: Array.from({ length: 9 }, (_, index) => item(`第 ${index + 1} 个`, `CmdOrCtrl+${index + 1}`, { kind: 'pinned', index })),
         },
         ...(app.isPackaged ? [] : [{ type: 'separator' as const }, { role: 'toggleDevTools' as const }, { role: 'reload' as const }]),

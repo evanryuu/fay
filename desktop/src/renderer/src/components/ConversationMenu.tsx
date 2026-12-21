@@ -16,8 +16,8 @@ export function useConversationItems(task: Conversation, busy: boolean, snapshot
   const shown = pinnedTasks(snapshot);
   const at = shown.findIndex((item) => item.id === task.id);
   const items: ({ label: string; disabled?: boolean; run: () => void } | 'separator')[] = [
-    // 归档的会话不在「固定」分组里显示，所以不提供固定；已经固定的仍可取消
-    { label: pinned ? '取消固定' : '固定', disabled: !pinned && task.archived, run: () => fay.setPinned(task.id, !pinned) },
+    // 归档的会话不在「置顶」分区里显示，所以不提供置顶；已经置顶的仍可取消
+    { label: pinned ? '取消置顶' : '置顶', disabled: !pinned && task.archived, run: () => fay.setPinned(task.id, !pinned) },
   ];
   if (at !== -1)
     items.push(

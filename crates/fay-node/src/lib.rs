@@ -1294,7 +1294,7 @@ impl Fay {
         self.changed(&state);
     }
 
-    /// 固定到侧栏「固定」分组，或取消固定
+    /// 置顶到侧栏「置顶」分区，或取消置顶
     #[napi]
     pub fn set_pinned(&self, id: String, pinned: bool) {
         let mut state = self.lock();

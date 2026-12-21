@@ -44,7 +44,7 @@ export function App() {
   const [underSearch, setUnderSearch] = useState<Page>('conversation');
   const [selected, setSelected] = useState<string | null>(null);
   const [archivedView, setArchivedView] = useState(false);
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [openProjects, setOpenProjects] = useState<Set<string>>(new Set());
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
   // 主进程在网址里带上保存的外观，第一帧就用对的颜色，深色用户不会先看到一下浅色
   const [appearance, setAppearanceState] = useState<Appearance>(initialAppearance);
@@ -128,12 +128,6 @@ export function App() {
       if (task) {
         setArchivedView(task.archived);
         setProjectFilter(task.repository);
-        setCollapsed((current) => {
-          if (!current.has(task.repository ?? '')) return current;
-          const next = new Set(current);
-          next.delete(task.repository ?? '');
-          return next;
-        });
       } else {
         setArchivedView(false);
       }
@@ -182,12 +176,7 @@ export function App() {
         if (!picked) return;
         try {
           const project = await fay.addProject(picked);
-          setCollapsed((current) => {
-            if (!current.has(project)) return current;
-            const next = new Set(current);
-            next.delete(project);
-            return next;
-          });
+          setOpenProjects((current) => new Set(current).add(project));
           setError(null);
         } catch (failure) {
           showError((failure as Error).message);
@@ -762,9 +751,9 @@ export function App() {
               selected={selected}
               archivedView={archivedView}
               setArchivedView={setArchivedView}
-              collapsed={collapsed}
-              toggleCollapsed={(path) =>
-                setCollapsed((current) => {
+              openProjects={openProjects}
+              toggleProject={(path) =>
+                setOpenProjects((current) => {
                   const next = new Set(current);
                   if (!next.delete(path)) next.add(path);
                   return next;
