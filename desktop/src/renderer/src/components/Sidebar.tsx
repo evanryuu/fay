@@ -21,7 +21,7 @@ import type { Conversation, Project, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
 import { movePin, pinnedTasks } from '../pins';
-import { shortAgo } from '../time';
+import { ago, shortAgo } from '../time';
 import { ConversationContextItems } from './ConversationMenu';
 import { RowIndicator, StatusIcon } from './status';
 import { Button, Hint, IconButton, Tip, cx, menuContent, menuItem, menuLabel, menuSeparator } from './ui';
@@ -583,7 +583,7 @@ function ConversationRow(props: {
   busy: boolean;
   now: number;
   snapshot: Snapshot;
-  /** 置顶和会话分区里的行不缩进，标题下面多一行项目名；项目分区里的行缩进，不重复项目名 */
+  /** 置顶和会话分区里的行不缩进，行尾显示项目名、时间放进悬停提示；项目分区里的行缩进，不重复项目名 */
   showProject: boolean;
   shortcut?: string;
 }) {
@@ -608,29 +608,30 @@ function ConversationRow(props: {
             onClick={open}
             aria-label={[task.title, showProject && project, task.agentLabel, task.statusLabel, task.unread && '未读', props.shortcut].filter(Boolean).join('，')}
             aria-current={selected ? 'true' : undefined}
-            title={[task.title, `${task.agentLabel} · ${task.statusLabel}`, task.request, task.branch, props.shortcut].filter(Boolean).join('\n')}
+            title={[task.title, `${project} · 最近活动 ${ago(task.lastActivityMs, props.now)}`, `${task.agentLabel} · ${task.statusLabel}`, task.request, task.branch, props.shortcut].filter(Boolean).join('\n')}
             className={cx(
-              'flex w-full items-center gap-2 rounded-md px-2 text-left hover:bg-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-ring',
-              showProject ? 'py-1.5' : 'h-8',
+              'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left hover:bg-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-ring',
               selected && 'bg-list-active hover:bg-list-active',
             )}
           >
             {!showProject && <span className="size-3.5 shrink-0" />}
-            <span className="flex min-w-0 flex-1 flex-col">
-              <span
-                className={cx(
-                  'truncate',
-                  task.unread && 'font-semibold',
-                  !task.unread && !selected && 'opacity-90',
-                )}
-              >
-                {task.title}
-              </span>
-              {showProject && <span className="truncate text-xs text-muted-foreground">{project}</span>}
+            <span
+              className={cx(
+                'min-w-0 flex-1 truncate',
+                task.unread && 'font-semibold',
+                !task.unread && !selected && 'opacity-90',
+              )}
+            >
+              {task.title}
             </span>
             <span className={cx('flex shrink-0 items-center gap-1.5', !task.archived && 'group-hover:invisible')}>
               <RowIndicator status={task.status} unread={task.unread} pending={task.pending} />
-              <Hint>{shortAgo(task.lastActivityMs, props.now)}</Hint>
+              {/* 已归档的会话要按时间找，行尾仍然显示时间 */}
+              {showProject && !task.archived ? (
+                <span className="max-w-20 truncate text-xs text-muted-foreground">{project}</span>
+              ) : (
+                <Hint>{shortAgo(task.lastActivityMs, props.now)}</Hint>
+              )}
             </span>
           </button>
           {/* 不进 Tab 顺序，免得每行多一个停顿；键盘和读屏用户用右键菜单或「⋯」菜单里的「置顶」 */}
