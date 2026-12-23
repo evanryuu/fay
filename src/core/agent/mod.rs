@@ -165,6 +165,7 @@ pub fn launch(
     // fay spawn / send / wait 这些命令靠这两个变量找到后台服务和父会话
     command.env("FAY_DATA", data_root);
     command.env("FAY_TASK_ID", task.id());
+    command.env(crate::shell_env::INHERITED_PATH, crate::shell_env::path());
     // 用户 shell 里的 PATH 之外，再加上所选 CLI 的目录和 fay 自己的目录，Agent 才能执行 fay spawn 这些编排命令
     let mut paths = vec![
         helper
