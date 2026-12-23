@@ -5,15 +5,23 @@ use std::{ffi::OsString, process::Command, sync::OnceLock, time::Duration};
 
 const MARKER: &str = "__FAY_SHELL_PATH__";
 
+/// 启动 Agent 时把读好的 PATH 放进这个变量，Agent 每条消息都要跑的 hook 和 fay 的 MCP 就不用再等几秒启动登录 shell
+pub const INHERITED_PATH: &str = "FAY_SHELL_PATH";
+
 /// 用户交互式登录 shell 里的 PATH 加上 fay 进程自己的 PATH；第一次调用会等 shell 启动完，之后直接返回
 pub fn path() -> OsString {
     static PATH: OnceLock<OsString> = OnceLock::new();
     PATH.get_or_init(|| {
         let own = std::env::var_os("PATH").unwrap_or_default();
-        let login = login_path().unwrap_or_else(|error| {
-            eprintln!("读取 shell 里的 PATH 失败，只用 fay 进程自己的 PATH：{error:#}");
-            OsString::new()
-        });
+        let inherited = std::env::var_os(INHERITED_PATH)
+            .filter(|path| !path.is_empty())
+            .map(Ok);
+        let login = inherited
+            .unwrap_or_else(login_path)
+            .unwrap_or_else(|error| {
+                eprintln!("读取 shell 里的 PATH 失败，只用 fay 进程自己的 PATH：{error:#}");
+                OsString::new()
+            });
         let dirs = std::env::split_paths(&login).chain(std::env::split_paths(&own));
         std::env::join_paths(dirs).unwrap_or(own)
     })
