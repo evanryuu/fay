@@ -99,6 +99,7 @@ export type ChatEvent = { seq: number } & (
   | { kind: 'answered'; request: string; decision: ChatDecision; message: string | null }
   | { kind: 'permissionCancelled'; request: string }
   | { kind: 'compacting' | 'compacted' | 'reset' }
+  | { kind: 'task'; text: string }
   | { kind: 'turnEnd'; ok: boolean; interrupted: boolean; message: string | null }
   | { kind: 'usage'; used: number; window: number }
   | { kind: 'refused'; message: string }
@@ -111,6 +112,7 @@ export type ChatEntry =
   | { kind: 'assistant'; text: string }
   | { kind: 'thinking'; text: string }
   | { kind: 'tool'; id: string; name: string; input: Record<string, unknown>; result: string | null; error: boolean; patch: ChatPatch | null }
+  | { kind: 'task'; text: string }
   | { kind: 'interrupted' | 'compacted' };
 
 export type ChatCommand =

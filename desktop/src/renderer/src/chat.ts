@@ -63,6 +63,8 @@ export function fromHistory(entries: ChatEntry[]): Item[] {
         return { ...entry, streaming: false };
       case 'tool':
         return { ...entry, denied: false };
+      case 'task':
+        return { kind: 'notice', tone: 'muted', text: entry.text };
       case 'interrupted':
         return { kind: 'notice', tone: 'muted', text: '已停止' };
       case 'compacted':
@@ -142,6 +144,11 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
     }
     case 'permissionCancelled':
       return { ...chat, asks: chat.asks.filter((ask) => ask.request !== event.request) };
+    case 'task': {
+      // 通知可能在打字中途到，插在正在打的那段前面，后面的片段才能接着拼
+      const at = last?.kind === 'assistant' && last.streaming ? items.length - 1 : items.length;
+      return { ...chat, items: [...items.slice(0, at), { kind: 'notice', tone: 'muted', text: event.text }, ...items.slice(at)] };
+    }
     case 'compacting':
       return { ...chat, busy: true, compacting: true };
     case 'compacted':

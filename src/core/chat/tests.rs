@@ -316,3 +316,60 @@ fn a_model_change_reply_does_not_touch_the_permission_mode() {
         }]
     );
 }
+
+#[test]
+fn messages_the_system_wraps_in_tags_show_what_the_user_would_recognize() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s-1.jsonl");
+    let user = |content: &str| json!({"type":"user","sessionId":"s-1","message":{"role":"user","content":content}});
+    let queued = |prompt: Value, meta: bool| json!({"type":"attachment","sessionId":"s-1","attachment":{"type":"queued_command","prompt":prompt,"isMeta":meta}});
+    let task = "<task-notification>\n<task-id>a1</task-id>\n<status>stopped</status>\n<summary>Background agent \"Review\" stopped</summary>\n<note>…</note>\n</task-notification>";
+    let saved = [
+        user(task),
+        queued(task.into(), false),
+        queued("顺便改下标题".into(), false),
+        queued(json!([{"type":"text","text":"看图"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]), false),
+        queued("<agent-message>子 Agent 交回的报告</agent-message>".into(), true),
+        user("\n\n<pasted_content id=\"c742\">\n第一行\n第二行\n</pasted_content id=\"c742\">\n\n帮我看看"),
+        user("<command-message>work-report</command-message>\n<command-name>/work-report</command-name>\n<command-args>写下日报</command-args>"),
+        user("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>"),
+    ]
+    .map(|line| line.to_string())
+    .join("\n");
+    std::fs::write(&path, &saved).unwrap();
+    let said = |text: &str| transcript::Entry::User {
+        text: text.into(),
+        images: vec![],
+    };
+    let stopped = || transcript::Entry::Task {
+        text: "Background agent \"Review\" stopped".into(),
+    };
+    assert_eq!(
+        transcript::read(&path, "s-1", saved.len() as u64).unwrap(),
+        [
+            stopped(),
+            stopped(),
+            said("顺便改下标题"),
+            transcript::Entry::User {
+                text: "看图".into(),
+                images: vec![Image {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                }],
+            },
+            said("第一行\n第二行\n\n帮我看看"),
+            said("/work-report 写下日报"),
+        ]
+    );
+}
+
+#[test]
+fn a_finished_background_task_reports_its_summary() {
+    let line = r#"{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed","summary":"Background command \"等四秒\" completed (exit code 0)"}"#;
+    assert_eq!(
+        events(&parse(line)),
+        [ChatEvent::Task {
+            text: "Background command \"等四秒\" completed (exit code 0)".into()
+        }]
+    );
+}

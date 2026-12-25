@@ -64,6 +64,15 @@ test('saved conversations keep stops and compactions', () => {
   assert.deepEqual(items.map((item) => item.kind), ['user', 'notice', 'notice']);
 });
 
+test('a finished background task shows as one line, not as something the user said', () => {
+  const text = 'Background agent "Review" completed';
+  const expected = [{ kind: 'notice', tone: 'muted', text }];
+  assert.deepEqual(fromHistory([{ kind: 'task', text }]), expected);
+  assert.deepEqual(play([{ kind: 'task', text }]).items, expected);
+  const typing = play([{ kind: 'textDelta', text: '好' }, { kind: 'task', text }, { kind: 'textDelta', text: '的' }, { kind: 'text', text: '好的' }]);
+  assert.deepEqual(typing.items, [...expected, { kind: 'assistant', text: '好的', streaming: false }]);
+});
+
 test('a slash completes only at the start and an at-sign after a space', () => {
   assert.deepEqual(typing('/com', 4), { sign: '/', query: 'com', from: 0 });
   assert.equal(typing('看 /com', 6), null);
