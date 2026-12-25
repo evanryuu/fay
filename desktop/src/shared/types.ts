@@ -72,10 +72,23 @@ export interface ChatSlashCommand {
   name: string;
   description: string;
   argumentHint: string;
+  /** CLI 自带的；其中能当技能用的还会带 menuDescription 或 source */
+  builtin?: boolean;
+  menuDescription?: string;
+  source?: string;
 }
 
 /** 改文件的工具带回来的逐行改动，每行以空格、+ 或 - 开头 */
 export type ChatPatch = { oldStart: number; newStart: number; lines: string[] }[];
+
+/** 正在后台运行的一个 shell */
+export interface ChatShell {
+  id: string;
+  /** 启动它的那次工具调用 */
+  toolUse: string;
+  description: string;
+  startedMs: number;
+}
 
 /** 子 Agent 的进展 */
 export interface ChatAgent {
@@ -109,6 +122,7 @@ export type ChatEvent = { seq: number } & (
   | { kind: 'permissionCancelled'; request: string }
   | { kind: 'compacting' | 'compacted' | 'reset' }
   | { kind: 'task'; text: string }
+  | { kind: 'shells'; running: ChatShell[] }
   | ({ kind: 'agent'; id: string } & ChatAgent)
   | { kind: 'turnEnd'; ok: boolean; interrupted: boolean; message: string | null }
   | { kind: 'usage'; used: number; window: number }
@@ -129,6 +143,7 @@ export type ChatCommand =
   | { kind: 'send'; text: string; images: ChatImage[] }
   | { kind: 'answer'; request: string; decision: ChatDecision; input?: Record<string, unknown>; message?: string }
   | { kind: 'interrupt' }
+  | { kind: 'stopShell'; id: string }
   | { kind: 'model'; model: string }
   | { kind: 'effort'; effort: string }
   | { kind: 'mode'; mode: string };
@@ -479,6 +494,8 @@ export interface FayApi {
   chat(id: string, command: ChatCommand): Promise<void>;
   /** 要先 attach */
   chatHistory(id: string): Promise<ChatEntry[]>;
+  /** 一个后台 shell 目前输出的末尾一段，还没有输出时是空的 */
+  chatShell(id: string, shell: string): Promise<string>;
   /** 一个子 Agent 到目前为止的对话，toolUse 是派它的那次工具调用；还没有记录时是空数组 */
   chatAgent(id: string, toolUse: string): Promise<ChatEntry[]>;
   /** 把打开的 Claude 会话换到图形界面或终端，正在进行的这一轮会被打断 */

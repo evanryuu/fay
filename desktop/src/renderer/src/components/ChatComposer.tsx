@@ -189,7 +189,7 @@ export function ChatComposer({ task, chat, focusToken, run }: Props) {
   useEffect(() => {
     if (mentioning) fay.files(id).then(setFiles, () => setFiles([]));
   }, [id, mentioning]);
-  const suggestions = token && dismissed !== tokenKey ? suggest(token.sign, token.query, chat.commands, files ?? []) : [];
+  const suggestions = token && dismissed !== tokenKey ? suggest(token, chat.commands, files ?? []) : [];
   const at = Math.min(picked, suggestions.length - 1);
   useEffect(() => {
     list.current?.children[at]?.scrollIntoView({ block: 'nearest' });
@@ -251,7 +251,7 @@ export function ChatComposer({ task, chat, focusToken, run }: Props) {
         setPicked((at + step + suggestions.length) % suggestions.length);
         return;
       }
-      const exact = suggestions[at]!.insert.trim() === text.trim();
+      const exact = suggestions[at]!.insert.trim() === tokenKey;
       if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey && !exact)) {
         event.preventDefault();
         complete(suggestions[at]!.insert);
@@ -302,7 +302,7 @@ export function ChatComposer({ task, chat, focusToken, run }: Props) {
                   complete(item.insert);
                 }}
               >
-                <span className="shrink-0">{item.label}</span>
+                <span className="max-w-[60%] shrink-0 truncate">{item.label}</span>
                 <span className="chat-muted truncate">{item.hint}</span>
               </div>
             ))}

@@ -592,6 +592,67 @@
   margin: 0 auto;
   padding: 0 16px 8px;
 }
+.chat-shells {
+  margin-bottom: 8px;
+  border: 1px solid var(--c-border);
+  border-radius: 12px;
+  background: var(--c-surface);
+  font-size: 13px;
+}
+.chat-shells-head {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 12px;
+  text-align: left;
+}
+.chat-shells .chat-chevron {
+  flex-shrink: 0;
+}
+.chat-shells-list {
+  max-height: 40vh;
+  overflow: hidden auto;
+  padding: 2px 8px 8px;
+}
+.chat-shell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.chat-shell-name {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 4px;
+  text-align: left;
+}
+.chat-shell-stop {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  color: var(--c-secondary);
+}
+.chat-shell-stop:hover:not(:disabled) {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+.chat-shell-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 4px 8px 25px;
+}
+.chat-shell-detail .chat-output {
+  max-height: 180px;
+  font-size: 12px;
+}
 .chat-composer {
   position: relative;
   border-radius: 14px;

@@ -237,6 +237,7 @@ function registerIpc() {
   handle('unlinkWorkItem', (id: string, key: string) => controller().unlinkWorkItem(id, key));
   handle('chat', (id: string, command: ChatCommand) => controller().chat(id, JSON.stringify(command)));
   handle('chatHistory', async (id: string) => JSON.parse(await controller().chatHistory(id)));
+  handle('chatShell', (id: string, shell: string) => controller().chatShell(id, shell));
   handle('chatAgent', async (id: string, toolUse: string) => JSON.parse(await controller().chatAgent(id, toolUse)));
   handle('switchView', (id: string, chat: boolean) => controller().switchView(id, chat));
   handle('chatView', () => controller().chatView());

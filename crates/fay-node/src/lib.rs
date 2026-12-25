@@ -1171,6 +1171,25 @@ impl Fay {
         })
     }
 
+    /// 一个后台 shell 目前输出的末尾一段
+    #[napi]
+    pub fn chat_shell(&self, id: String, shell: String) -> AsyncTask<TextJob> {
+        let state = self.lock();
+        let path = state
+            .index(&id)
+            .and_then(|ix| state.views[ix].output.clone())
+            .and_then(|kept| match &*kept.lock().unwrap() {
+                Output::Chat(log) => log.shells().into_iter().find(|known| known.id == shell),
+                Output::Raw(_) => None,
+            })
+            .and_then(|shell| shell.output);
+        AsyncTask::new(TextJob {
+            store: state.store.clone(),
+            kind: TextKind::ShellOutput(path),
+            result: None,
+        })
+    }
+
     /// 一个子 Agent 到目前为止的对话，JSON 数组；还没有记录时是空数组
     #[napi]
     pub fn chat_agent(&self, id: String, tool_use: String) -> AsyncTask<TextJob> {
@@ -2231,6 +2250,7 @@ impl NapiTask for IndexJob {
 }
 
 enum TextKind {
+    ShellOutput(Option<PathBuf>),
     /// 派出子 Agent 的那次工具调用
     Agent(Option<Conversation>, String),
     Transcript(Option<Conversation>),
@@ -2262,6 +2282,9 @@ impl NapiTask for TextJob {
                 .as_ref()
                 .map_or(Ok(vec![]), |task| merge_requests::list(store.root(), task))
                 .map(|list| json!(list).to_string()),
+            TextKind::ShellOutput(path) => path
+                .as_deref()
+                .map_or(Ok(String::new()), chat::shell_output),
             TextKind::Agent(Some(task), tool_use) => search::claude_files(store.root(), task)
                 .and_then(|files| chat::transcript::read_agent(&files, tool_use))
                 .map(|entries| json!(entries).to_string()),

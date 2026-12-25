@@ -7,6 +7,7 @@ import * as chats from '../chats';
 import { AskCard, type Answer } from './ChatAsk';
 import { ChatComposer } from './ChatComposer';
 import { Agents, RowView, duration } from './ChatRows';
+import { ShellList } from './ChatShells';
 import { Button, cx } from './ui';
 
 /** 先只画最近这么多行，往上翻到头再加，几百条消息的会话打开也不卡 */
@@ -170,6 +171,7 @@ export function ChatPane({ task, focusToken }: { task: Conversation; focusToken:
             }}
           />
         )}
+        {chat.shells.length > 0 && <ShellList id={id} chat={chat} run={run} />}
         {running ? (
           <ChatComposer key={id} task={task} chat={chat} focusToken={focusToken} run={run} />
         ) : (
