@@ -154,6 +154,7 @@ function registerIpc() {
   handle('startInDirectory', (dir: string, agent: string, exe: string, requirementKey?: string) => controller().startInDirectory(dir, agent, exe, requirementKey));
   handle('discover', (agent: string) => controller().discover(agent));
   handle('transcript', (id: string) => controller().transcript(id));
+  handle('mergeRequests', async (id: string) => JSON.parse(await controller().mergeRequests(id)));
   handle('preview', (id: string) => controller().preview(id));
   handle('search', async (query: string) => JSON.parse(await controller().search(query)));
   handle('importHistory', () => controller().importHistory());

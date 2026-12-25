@@ -207,13 +207,14 @@ body {
 /* 终端用 xterm 自己的滚动条，颜色在 terminals.ts 的主题里设，这里只改成同样的细圆角 */
 .xterm .xterm-scrollable-element > .scrollbar > .slider {
   box-sizing: border-box;
-  border: 3px solid transparent;
+  border: 4px solid transparent;
   border-radius: 999px;
-  background-clip: padding-box;
+  /* xterm 运行时插入的 background 会把 background-clip 重置，不加 !important 透明边框就露出底色，滑块变成 14 像素宽 */
+  background-clip: padding-box !important;
 }
 .xterm .xterm-scrollable-element > .scrollbar > .slider:hover,
 .xterm .xterm-scrollable-element > .scrollbar > .slider.active {
-  border-width: 2px;
+  border-width: 3px;
 }
 
 /* 输入法还没上屏的拼音：用终端自己的颜色加下划线，不用 xterm 默认的黑底白字 */

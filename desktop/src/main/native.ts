@@ -32,6 +32,7 @@ export interface NativeFay {
   wheel(key: string, lines: number, row: number, col: number, modifiers: number): void;
   click(key: string, row: number, col: number): void;
   transcript(id: string): Promise<string>;
+  mergeRequests(id: string): Promise<string>;
   preview(id: string): Promise<string>;
   search(query: string): Promise<string>;
   importHistory(): Promise<string | null>;

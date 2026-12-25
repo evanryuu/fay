@@ -180,6 +180,54 @@ fn codex_database(root: &Path, task: &Task) -> Result<Option<Connection>> {
     Ok(Some(connection))
 }
 
+/// 一个 Claude 会话的全部记录文件；用过 /clear 的会话有好几份
+fn claude_transcripts(root: &Path, task: &Task) -> Result<Vec<PathBuf>> {
+    let id = task.session().unwrap_or(task.id());
+    uuid::Uuid::parse_str(id).context("Claude 会话 ID 无效")?;
+    let mut sessions = BTreeSet::from([id.to_owned(), task.id().to_owned()]);
+    if let Ok(entries) = fs::read_dir(root.join("sessions").join(task.id())) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("events-") || !name.ends_with(".jsonl") {
+                continue;
+            }
+            let file = fs::File::open(entry.path())?;
+            for line in BufReader::new(file).lines() {
+                let value: Value = serde_json::from_str(&line?).unwrap_or(Value::Null);
+                if let Some(session) = value["session"].as_str()
+                    && uuid::Uuid::parse_str(session).is_ok()
+                {
+                    sessions.insert(session.to_owned());
+                }
+            }
+        }
+    }
+    let projects = home("CLAUDE_CONFIG_DIR", ".claude").join("projects");
+    if !projects.exists() {
+        return Ok(vec![]);
+    }
+    let mut paths = vec![];
+    for entry in fs::read_dir(projects)? {
+        let directory = entry?.path();
+        for session in &sessions {
+            let path = directory.join(format!("{session}.jsonl"));
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Claude 会话的记录文件，包括导入会话自己指明的那一份；其他 Agent 返回空
+pub fn claude_files(root: &Path, task: &Task) -> Result<Vec<PathBuf>> {
+    match (task.agent(), task.transcript()) {
+        (AgentKind::Claude, Some(path)) => Ok(vec![path.to_path_buf()]),
+        (AgentKind::Claude, None) => claude_transcripts(root, task),
+        _ => Ok(vec![]),
+    }
+}
+
 fn conversation(root: &Path, task: &Task, include_text: bool) -> Result<Option<Conversation>> {
     // Multiple native threads can share an existing directory. Wait for this task's ID.
     if task.agent() == AgentKind::Codex
@@ -206,43 +254,7 @@ fn conversation(root: &Path, task: &Task, include_text: bool) -> Result<Option<C
         );
     }
     let paths = match task.agent() {
-        AgentKind::Claude => {
-            let id = task.session().unwrap_or(task.id());
-            uuid::Uuid::parse_str(id).context("Claude 会话 ID 无效")?;
-            let mut sessions = BTreeSet::from([id.to_owned(), task.id().to_owned()]);
-            if let Ok(entries) = fs::read_dir(root.join("sessions").join(task.id())) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if !name.starts_with("events-") || !name.ends_with(".jsonl") {
-                        continue;
-                    }
-                    let file = fs::File::open(entry.path())?;
-                    for line in BufReader::new(file).lines() {
-                        let value: Value = serde_json::from_str(&line?).unwrap_or(Value::Null);
-                        if let Some(session) = value["session"].as_str()
-                            && uuid::Uuid::parse_str(session).is_ok()
-                        {
-                            sessions.insert(session.to_owned());
-                        }
-                    }
-                }
-            }
-            let projects = home("CLAUDE_CONFIG_DIR", ".claude").join("projects");
-            if !projects.exists() {
-                return Ok(None);
-            }
-            let mut paths = vec![];
-            for entry in fs::read_dir(projects)? {
-                let directory = entry?.path();
-                for session in &sessions {
-                    let path = directory.join(format!("{session}.jsonl"));
-                    if path.is_file() {
-                        paths.push(path);
-                    }
-                }
-            }
-            paths
-        }
+        AgentKind::Claude => claude_transcripts(root, task)?,
         AgentKind::Codex => {
             let Some(connection) = codex_database(root, task)? else {
                 return Ok(None);

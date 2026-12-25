@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ContextMenu, DropdownMenu } from 'radix-ui';
-import { BellOff, ChevronDown, Copy, Ellipsis, ExternalLink, FolderClosed, GitBranch, GitCompareArrows, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
+import { BellOff, ChevronDown, Copy, Ellipsis, ExternalLink, FolderClosed, GitBranch, GitCompareArrows, GitPullRequest, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
 import { toast } from 'sonner';
-import type { Conversation, SlackFollow, SlackWait, Snapshot } from '@shared/types';
+import type { Conversation, MergeRequest, SlackFollow, SlackWait, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
 import * as editors from '../editors';
 import * as terminals from '../terminals';
+import { ago } from '../time';
 import { ConversationDropdownItems } from './ConversationMenu';
 import { FilesPanel } from './FilesPanel';
 import { ReviewPanel } from './ReviewPanel';
@@ -186,6 +187,42 @@ function SlackFollows({ task }: { task: Conversation }) {
                 </DropdownMenu.Item>
               </Tip>
             </DropdownMenu.Group>
+          ))}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+}
+
+/** 标题栏右侧：这个会话提过的 MR / PR，点一条在浏览器里打开；Codex 的记录里命令是加密的，认不出来，所以只给 Claude 会话显示 */
+function MergeRequests({ task }: { task: Conversation }) {
+  const [items, setItems] = useState<MergeRequest[]>([]);
+  const load = useCallback(() => fay.mergeRequests(task.id).then(setItems).catch(() => {}), [task.id]);
+  const supported = task.agent === 'Claude';
+  useEffect(() => {
+    if (supported) void load();
+    // 会话每停下来或继续一次就重新读一遍，新提的不用等重新打开
+  }, [supported, load, task.status, task.lastActivityMs]);
+  if (!supported) return null;
+  return (
+    <DropdownMenu.Root onOpenChange={(open) => open && void load()}>
+      <Tip text="这个会话提过的 MR / PR">
+        <DropdownMenu.Trigger asChild>
+          <Button size="sm" aria-label={`这个会话提过 ${items.length} 个 MR / PR`} className="shrink-0">
+            <GitPullRequest className="size-4" />
+            {items.length > 0 && items.length}
+          </Button>
+        </DropdownMenu.Trigger>
+      </Tip>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content align="end" sideOffset={4} className={cx(menuContent, 'max-h-96 w-80 overflow-y-auto')}>
+          <DropdownMenu.Label className={menuLabel}>{items.length > 0 ? '这个会话提过的 MR / PR' : '这个会话还没有提过 MR / PR'}</DropdownMenu.Label>
+          {items.map((item) => (
+            <DropdownMenu.Item key={item.url} className={menuItem} title={item.url} onSelect={() => fay.openExternal(item.url)}>
+              <span className="min-w-0 flex-1 truncate">{item.repository}</span>
+              <span className="shrink-0">{item.url.includes('/-/merge_requests/') ? '!' : '#'}{item.number}</span>
+              <span className="shrink-0 text-xs text-muted-foreground">{ago(Date.parse(item.createdAt), Date.now())}</span>
+            </DropdownMenu.Item>
           ))}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
@@ -396,6 +433,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
     return (
       <div className="flex h-full min-h-0 flex-col">
         <PageHeader heading={<Heading task={task} snapshot={snapshot} note={task.finished ? '已完成并归档 · 只读' : '已归档 · 只读'} />}>
+          <MergeRequests task={task} />
           <MoreMenu task={task} busy={busy} snapshot={snapshot} />
           <Button variant="outline" size="sm" onClick={() => actions.unarchive(task.id)}>
             取消归档
@@ -412,6 +450,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
     return (
       <div className="flex h-full min-h-0 flex-col">
         <PageHeader heading={<Heading task={task} snapshot={snapshot} note="外部 Claude Code" />}>
+          <MergeRequests task={task} />
           <MoreMenu task={task} busy={busy} snapshot={snapshot} />
           <Button variant="outline" size="sm" onClick={() => actions.resumeExternal(task.id)}>
             在 Fay 中继续…
@@ -480,6 +519,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
         <LinkedItems task={task} />
         <SlackFollows task={task} />
         <div className="flex shrink-0 items-center gap-0.5">
+          <MergeRequests task={task} />
           <IconButton
             label={panels.review ? '收起改动' : '查看改动'}
             tip="改动 · ⌘⇧D"
