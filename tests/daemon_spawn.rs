@@ -89,7 +89,7 @@ fn a_conversation_spawns_waits_for_and_answers_a_child_agent() {
     );
     assert!(task.worktree().starts_with(root.join("worktrees")));
     assert_eq!(terminal.kind, Kind::Agent);
-    // 需求面板靠这条记录在父子会话之间画连线
+    // 总管页靠这条记录知道父子会话有过来往
     let channels = store.channels().unwrap();
     assert_eq!(channels.len(), 1);
     assert_eq!(channels[0].last_from, parent.id());

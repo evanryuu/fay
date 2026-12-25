@@ -14,6 +14,8 @@ export interface Conversation {
   attentionSinceMs: number | null;
   lastActivityMs: number;
   repository: string | null;
+  /** 所在项目的路径，手动移动过的以移动后的为准；不属于任何项目时为 null */
+  project: string | null;
   worktree: string;
   checkout: string;
   branch: string;
@@ -42,7 +44,6 @@ export interface Conversation {
   /** 恢复不了 CLI（导入的会话原文件没了），会话页显示保存的正文 */
   launchBlocked: boolean;
   worktreeExists: boolean;
-  repositoryExists: boolean;
   archiving: boolean;
   /** 用户设成「总管别管」 */
   overseerExcluded?: boolean;
@@ -90,14 +91,41 @@ export interface Snapshot {
   daemonError: string | null;
   agents: { kind: AgentKind; label: string }[];
   external: { enabled: boolean; changing: boolean; status: string; label: string };
-  /** 手动添加的项目加上会话所在的项目；git 为 false 的文件夹里 Agent 直接在原地工作 */
+  /** 手动添加的、会话所在的和写过内容的项目 */
   projects: Project[];
+  projectInstructionsLimit: number;
 }
 
+/** 字段和 crates/fay-node/src/projects.rs 的 projects_json() 对应 */
 export interface Project {
   path: string;
+  /** 没改过名时是文件夹名 */
+  name: string;
   added: boolean;
+  /** 为 false 时 Agent 直接在文件夹里工作，不建 worktree */
   git: boolean;
+  exists: boolean;
+  archived: boolean;
+  instructions: string;
+  files: ProjectFile[];
+  /** 旧的在前 */
+  memories: ProjectMemory[];
+}
+
+export interface ProjectFile {
+  path: string;
+  directory: boolean;
+  exists: boolean;
+  /** 粘贴的文字存成的文件，移除时一起删掉 */
+  pasted: boolean;
+}
+
+export interface ProjectMemory {
+  id: number;
+  at_ms: number;
+  /** 记下这条的会话；用户自己写的为 null */
+  task_id: string | null;
+  text: string;
 }
 
 export interface MergeRequest {
@@ -187,29 +215,7 @@ export interface Todos {
   setup: string;
 }
 
-/** 需求面板上的一个需求，字段和 crates/fay-node/src/board.rs 的 board_json() 对应 */
-export interface BoardRequirement {
-  key: string;
-  /** 本地主题；否则是 Meegle 单 */
-  local: boolean;
-  source: string;
-  title: string;
-  url: string | null;
-  /** 用户写的底稿 */
-  brief: string;
-  notes: { at_ms: number; task_id: string; text: string }[];
-  revision: number;
-  /** 这个时间之前算刚放上面板，还没有会话也显示 */
-  recentUntilMs: number;
-  /** 项目管理工具里的当前节点或状态 */
-  stage: string | null;
-  /** 流程已经走完，面板默认不显示 */
-  finished: boolean;
-  /** 交给 Agent 的记忆全文 */
-  text: string;
-}
-
-/** 会话在等回复的一条 Slack 消息或一个需求讨论串，字段和 crates/fay-node/src/todos.rs 的 slack_follow() 对应 */
+/** 会话在等回复的一条 Slack 消息或一个需求单的讨论串，字段和 crates/fay-node/src/todos.rs 的 slack_follow() 对应 */
 export interface SlackWait {
   channel: string;
   postedTs: string;
@@ -231,22 +237,13 @@ export interface SlackFollow {
 }
 
 /** 两个会话之间的来往，a、b 不分方向 */
-export interface BoardChannel {
+export interface Channel {
   a: string;
   b: string;
   count: number;
   last: string;
   last_from: string;
   last_ms: number;
-}
-
-export interface Board {
-  requirements: BoardRequirement[];
-  /** 会话 ID → 所属需求的编号；不属于任何需求的会话不在里面 */
-  assignments: Record<string, string>;
-  /** 会话之前待过的需求 */
-  history: Record<string, string[]>;
-  channels: BoardChannel[];
 }
 
 /** 弹窗里给人看的一条结果 */
@@ -305,7 +302,7 @@ export type FayEvent =
   | { kind: 'dismiss'; tag: string }
   | { kind: 'error'; message: string }
   | ({ kind: 'todos' } & Todos)
-  | ({ kind: 'board' } & Board)
+  | { kind: 'channels'; channels: Channel[] }
   | { kind: 'voice'; id: number; partial?: string; final?: string; failed?: string }
   /** 终端写入失败的原因显示在那个终端下面；message 为 null 时已经恢复 */
   | { kind: 'terminalError'; key: string; message: string | null }
@@ -359,7 +356,7 @@ export interface FayApi {
   create(draft: Draft, variant?: number): Promise<string>;
   /** 表单不完整时返回哪一栏、怎么说；field 为 executable 时要展开高级设置 */
   checkDraft(draft: Draft): Promise<{ field: 'repository' | 'prompt' | 'executable'; message: string } | null>;
-  startInDirectory(directory: string, agent: AgentKind, executable: string, requirementKey?: string): Promise<string>;
+  startInDirectory(directory: string, agent: AgentKind, executable: string): Promise<string>;
   discover(agent: AgentKind): Promise<string | null>;
   transcript(id: string): Promise<string>;
   /** 会话里提过的 MR / PR，最近的在前 */
@@ -379,11 +376,25 @@ export interface FayApi {
   /** 加进侧栏；Git 仓库里的子目录会换成仓库根目录，返回实际加进去的路径 */
   addProject(directory: string): Promise<string>;
   removeProject(path: string): Promise<void>;
+  /** 名称留空就用文件夹名 */
+  renameProject(path: string, name: string): Promise<void>;
+  archiveProject(path: string, archived: boolean): Promise<void>;
+  setProjectInstructions(path: string, text: string): Promise<void>;
+  addProjectFiles(path: string, files: string[]): Promise<void>;
+  addProjectText(path: string, title: string, text: string): Promise<void>;
+  removeProjectFile(path: string, file: string): Promise<void>;
+  /** replaces 是要换掉的那条的编号，不传就是新加一条 */
+  rememberProject(path: string, text: string, replaces?: number): Promise<void>;
+  forgetProject(path: string, id: number): Promise<void>;
+  /** path 为 null 是移出项目 */
+  moveToProject(id: string, path: string | null): Promise<void>;
   quitConfirmation(stopAgents: boolean): Promise<Confirmation>;
   finishQuit(stopAgents: boolean): void;
   appearance(): Promise<Appearance>;
   setAppearance(value: Appearance): Promise<void>;
   pickDirectory(title: string): Promise<string | null>;
+  /** 选文件和文件夹，可以多选；取消时是空数组 */
+  pickPaths(title: string): Promise<string[]>;
   revealPath(path: string): void;
   /** 用默认浏览器打开 http(s) 链接 */
   openExternal(url: string): void;
@@ -406,7 +417,7 @@ export interface FayApi {
   externalConfirmation(): Promise<Confirmation | null>;
   /** 返回新的状态说明 */
   toggleExternal(): Promise<string>;
-  board(): Promise<Board>;
+  channels(): Promise<Channel[]>;
   /** 会话在等的 Slack 回复 */
   slackFollow(id: string): Promise<SlackFollow>;
   /** 不再等这一条；需求的讨论串之后也不会自动加回来 */
@@ -418,16 +429,6 @@ export interface FayApi {
   checkOverseer(): Promise<void>;
   tellOverseer(id: string, text: string): Promise<void>;
   setOverseerExcluded(id: string, excluded: boolean): Promise<void>;
-  /** 返回新主题的编号 */
-  createTopic(title: string, brief: string): Promise<string>;
-  editRequirement(key: string, title: string, brief: string): Promise<void>;
-  archiveTopic(key: string): Promise<void>;
-  /** 后台刷新需求在项目管理工具里的状态，5 分钟内刷新过就跳过 */
-  refreshBoard(): void;
-  /** key 为 null 是放回自由区 */
-  moveConversation(id: string, key: string | null): Promise<void>;
-  /** 粘贴 Meegle 工作项链接放上面板，返回它的编号 */
-  addTrackerRequirement(url: string): Promise<string>;
   todos(): Promise<Todos>;
   openTodos(): void;
   refreshTodos(): void;

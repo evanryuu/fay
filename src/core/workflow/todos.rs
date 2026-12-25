@@ -3,7 +3,7 @@ use crate::{
     integrations::slack_todos::SlackTodo,
     mcp::slack::Slack,
     session::task::now_ms,
-    storage::store::Store,
+    storage::store::{Closed, Store},
     tracker::{
         ItemRef, TrackerKind, WorkItem, WriteMode,
         link::{Link, LinkSource},
@@ -11,7 +11,7 @@ use crate::{
         registry::Trackers,
     },
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub const MEEGLE_SETUP: &str = "在「待办」页 Meegle 标题右侧点「Meegle 地址…」，填写你们团队的 Meegle 地址。还需要安装并登录 meegle 命令行工具：npm install -g @lark-project/meegle，然后运行 meegle auth login。";
 
@@ -93,6 +93,51 @@ pub fn refresh(store: &Store, trackers: &Trackers, before: &[Option<String>]) ->
         fetched_ms: now,
         error,
     })
+}
+
+/// 单子关了这么久就不再查；在这之前重新打开的能跟着恢复
+const REOPEN_WINDOW_MS: i64 = 14 * 86_400_000;
+
+/// 会阻塞。查没归档的会话关联的需求单是不是走完流程或被删除了；读不到的保持原样
+pub fn refresh_closed(store: &Store, trackers: &Trackers, open: &HashSet<String>) {
+    let (Ok(assignments), Ok(closed)) = (store.assignments(), store.closed_items()) else {
+        return;
+    };
+    let keys: HashSet<String> = assignments
+        .into_iter()
+        .filter(|(task_id, _)| open.contains(task_id))
+        .map(|(_, key)| key)
+        .collect();
+    let now = now_ms();
+    for key in keys {
+        if closed
+            .get(&key)
+            .is_some_and(|closed| closed.at_ms < now - REOPEN_WINDOW_MS)
+        {
+            continue;
+        }
+        let Some((item, tracker)) = ItemRef::parse_key(&key)
+            .and_then(|item| Some((item.clone(), trackers.get(item.tracker)?)))
+        else {
+            continue;
+        };
+        let deleted = match tracker.item(&item) {
+            Ok(detail) if !detail.finished => {
+                let _ = store.set_item_closed(&item, None);
+                continue;
+            }
+            Ok(_) => false,
+            Err(error) if crate::tracker::is_not_found(&error) => true,
+            Err(_) => continue,
+        };
+        let _ = store.set_item_closed(
+            &item,
+            Some(Closed {
+                deleted,
+                at_ms: now,
+            }),
+        );
+    }
 }
 
 /// 填 Meegle 地址的输入框里：留空是删掉地址，也可以直接粘贴工作项链接，只取网站地址

@@ -128,7 +128,8 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requirement: Option<String>,
+    /// 所在项目的路径，手动移动过的以移动后的为准
+    pub project: Option<PathBuf>,
     /// 最近一条回复的开头，只有在运行的会话才读
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
@@ -367,7 +368,7 @@ enum Request {
     Send {
         task: String,
         text: String,
-        /// 发消息的会话；需求面板用它画会话之间的连线，旧调用方不传
+        /// 发消息的会话；总管页用它判断和哪些会话有来往，旧调用方不传
         #[serde(default)]
         from: Option<String>,
     },

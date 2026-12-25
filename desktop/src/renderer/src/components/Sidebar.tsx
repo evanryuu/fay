@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
-  Droplets,
   FolderPlus,
   Inbox,
   ListFilter,
@@ -21,9 +20,12 @@ import type { Conversation, Project, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
 import { movePin, pinnedTasks } from '../pins';
+import { hasContent, projectName } from '../projects';
 import { archiving } from '../store';
 import { ago, shortAgo } from '../time';
-import { ConversationContextItems } from './ConversationMenu';
+import { useConversationItems } from './ConversationMenu';
+import { MenuItems } from './MenuItems';
+import { useProjectItems } from './ProjectPage';
 import { OverseerCard } from './OverseerPage';
 import { RowIndicator, StatusIcon } from './status';
 import { Button, Hint, IconButton, Tip, cx, menuContent, menuItem, menuLabel, menuSeparator } from './ui';
@@ -31,19 +33,22 @@ import { Button, Hint, IconButton, Tip, cx, menuContent, menuItem, menuLabel, me
 /** 每个项目默认只列最近的几个会话，其余的点「显示其余」再展开 */
 const RECENT_PER_PROJECT = 5;
 
-export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos' | 'board' | 'overseer';
+export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos' | 'project' | 'overseer';
 export type Appearance = 'system' | 'light' | 'dark';
 
 type Row =
-  | { kind: 'project'; path: string; count: number; collapsed: boolean; exists: boolean; project: Project | undefined }
+  | { kind: 'project'; path: string; count: number; collapsed: boolean; project: Project | undefined }
   | { kind: 'conversation'; task: Conversation }
   | { kind: 'empty'; path: string }
-  | { kind: 'more'; path: string; hidden: number };
+  | { kind: 'more'; path: string; hidden: number }
+  | { kind: 'archived'; count: number };
 
 interface Props {
   snapshot: Snapshot;
   page: Page;
   selected: string | null;
+  /** 正在看的项目页 */
+  project: string | null;
   archivedView: boolean;
   setArchivedView(value: boolean): void;
   openProjects: Set<string>;
@@ -54,31 +59,31 @@ interface Props {
   setAppearance(value: Appearance): void;
   onOpenTodos(): void;
   todoCount: number;
-  onOpenBoard(): void;
   onOpenOverseer(): void;
 }
 
 /** 「项目」分区：每个项目一行，默认收起；展开后列出项目里最近的几个会话，置顶的也在内 */
-function projectRows(tasks: Conversation[], projects: Project[], open: Set<string>, expanded: Set<string>): Row[] {
+function projectRows(tasks: Conversation[], projects: Project[], open: Set<string>, expanded: Set<string>, showArchived: boolean): Row[] {
   const groups = new Map<string, Conversation[]>();
   for (const task of tasks) {
     if (task.archived) continue;
-    const key = task.repository ?? '';
+    const key = task.project ?? '';
     const members = groups.get(key);
     if (members) members.push(task);
     else groups.set(key, [task]);
   }
-  // 手动添加、还没有会话的项目排在最前，最新添加的在最上面，加完就能看到
+  // 没有会话的项目排在最前，最新添加的在最上面，加完就能看到
   const fresh = projects
-    .filter((project) => project.added && !groups.has(project.path))
+    .filter((project) => !groups.has(project.path) && (project.added || project.archived || hasContent(project)))
     .reverse()
     .map((project): [string, Conversation[]] => [project.path, []]);
   const info = new Map(projects.map((project) => [project.path, project]));
   const rows: Row[] = [];
-  for (const [path, members] of [...fresh, ...groups]) {
+  const all = [...fresh, ...groups];
+  const archived = all.filter(([path]) => info.get(path)?.archived);
+  for (const [path, members] of [...all.filter(([path]) => !info.get(path)?.archived), ...(showArchived ? archived : [])]) {
     const collapsed = !open.has(path);
-    const exists = members.length === 0 || members.some((task) => task.repositoryExists);
-    rows.push({ kind: 'project', path, count: members.length, collapsed, exists, project: info.get(path) });
+    rows.push({ kind: 'project', path, count: members.length, collapsed, project: info.get(path) });
     if (collapsed) continue;
     if (members.length === 0) {
       rows.push({ kind: 'empty', path });
@@ -89,23 +94,22 @@ function projectRows(tasks: Conversation[], projects: Project[], open: Set<strin
     if (members.length > shown) rows.push({ kind: 'more', path, hidden: members.length - shown });
     else if (expanded.has(path) && members.length > RECENT_PER_PROJECT) rows.push({ kind: 'more', path, hidden: 0 });
   }
+  if (archived.length > 0) rows.push({ kind: 'archived', count: archived.length });
   return rows;
 }
 
 /** 「会话」分区：按最近活动排，新会话在最上面；置顶的只在置顶分区，筛选时置顶分区不显示，所以也列出来 */
-function conversationList(tasks: Conversation[], pinned: Set<string>, archived: boolean, query: string): Conversation[] {
+function conversationList(snapshot: Snapshot, pinned: Set<string>, archived: boolean, query: string): Conversation[] {
   // 筛选时每个词都要出现在标题、项目名或分支里
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = (task: Conversation) => {
-    const text = `${task.title} ${baseName(task.repository ?? '其他')} ${task.branch}`.toLowerCase();
+    const text = `${task.title} ${projectName(snapshot, task) ?? '其他'} ${task.branch}`.toLowerCase();
     return terms.every((term) => text.includes(term));
   };
-  return tasks.filter(
+  return snapshot.tasks.filter(
     (task) => task.archived === archived && (terms.length > 0 ? matches(task) : archived || !pinned.has(task.id)),
   );
 }
-
-const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
 
 type Section = 'pinned' | 'projects' | 'recent';
 const SECTIONS_KEY = 'fay.sidebar.collapsed';
@@ -136,6 +140,7 @@ export function Sidebar(props: Props) {
   const { snapshot, page, selected, archivedView, now } = props;
   const actions = useActions();
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [showArchived, setShowArchived] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [query, setQuery] = useState('');
   const sections = useCollapsedSections();
@@ -143,12 +148,12 @@ export function Sidebar(props: Props) {
   const filtering = query.trim() !== '';
   const pinned = useMemo(() => pinnedTasks(snapshot), [snapshot]);
   const projects = useMemo(
-    () => projectRows(snapshot.tasks, snapshot.projects, props.openProjects, expanded),
-    [snapshot.tasks, snapshot.projects, props.openProjects, expanded],
+    () => projectRows(snapshot.tasks, snapshot.projects, props.openProjects, expanded, showArchived),
+    [snapshot.tasks, snapshot.projects, props.openProjects, expanded, showArchived],
   );
   const conversations = useMemo(
-    () => conversationList(snapshot.tasks, new Set(pinned.map((task) => task.id)), archivedView, query),
-    [snapshot.tasks, pinned, archivedView, query],
+    () => conversationList(snapshot, new Set(pinned.map((task) => task.id)), archivedView, query),
+    [snapshot, pinned, archivedView, query],
   );
   const closeFilter = () => {
     setQuery('');
@@ -198,7 +203,6 @@ export function Sidebar(props: Props) {
           onClick={props.onOpenTodos}
           trailing={props.todoCount > 0 && <Hint>{props.todoCount}</Hint>}
         />
-        <NavRow icon={<Droplets />} label="需求" selected={page === 'board'} onClick={props.onOpenBoard} />
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         {!archivedView && !filtering && pinned.length > 0 && (
@@ -225,13 +229,26 @@ export function Sidebar(props: Props) {
             </SectionHeader>
             {!sections.collapsed.has('projects') && projects.map((row) => {
               if (row.kind === 'project')
-                return <ProjectRow key={`p:${row.path}`} row={row} busy={busy} agentLabel={props.agentLabel} onToggle={() => props.toggleProject(row.path)} />;
+                return <ProjectRow key={`p:${row.path}`} row={row} selected={props.project === row.path} busy={busy} agentLabel={props.agentLabel} onToggle={() => props.toggleProject(row.path)} />;
               if (row.kind === 'empty')
                 return (
                   <div key={`e:${row.path}`} className="flex h-8 items-center gap-2 px-2 text-xs text-muted-foreground">
                     <span className="size-4 shrink-0" />
                     还没有会话
                   </div>
+                );
+              if (row.kind === 'archived')
+                return (
+                  <button
+                    key="archived"
+                    type="button"
+                    aria-expanded={showArchived}
+                    onClick={() => setShowArchived(!showArchived)}
+                    className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-muted-foreground hover:bg-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <span className="size-4 shrink-0" />
+                    {showArchived ? '收起已归档的项目' : `已归档的项目 ${row.count} 个`}
+                  </button>
                 );
               if (row.kind === 'more')
                 return (
@@ -417,46 +434,69 @@ function NavRow(props: {
 
 function ProjectRow(props: {
   row: Extract<Row, { kind: 'project' }>;
+  selected: boolean;
   busy: boolean;
   agentLabel: string;
   onToggle(): void;
 }) {
+  const { count, collapsed, project } = props.row;
+  const label = project?.name ?? '其他';
+  const Chevron = collapsed ? ChevronRight : ChevronDown;
+  const toggle = `${collapsed ? '展开' : '收起'}项目 ${label}，${count} 个会话`;
+  const ring = 'outline-none focus-visible:ring-2 focus-visible:ring-ring';
+  // 没有项目的会话只是归在一起，没有页面可开
+  if (!project)
+    return (
+      <button type="button" onClick={props.onToggle} aria-label={toggle} aria-expanded={!collapsed} className={cx('flex h-8 w-full items-center gap-2 rounded-md px-2 text-left hover:bg-secondary-hover', ring)}>
+        <Chevron className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
+        {collapsed && <Hint>{count}</Hint>}
+      </button>
+    );
+  return <ProjectEntry {...props} project={project} toggle={toggle} />;
+}
+
+function ProjectEntry(props: { row: Extract<Row, { kind: 'project' }>; project: Project; toggle: string; selected: boolean; busy: boolean; agentLabel: string; onToggle(): void }) {
   const actions = useActions();
-  const { path, count, collapsed, project } = props.row;
-  const git = project?.git ?? true;
-  const other = path === '';
-  const label = other ? '其他' : baseName(path);
-  const header = (
-    <button
-      type="button"
-      onClick={props.onToggle}
-      aria-label={`${collapsed ? '展开' : '收起'}项目 ${label}，${count} 个会话`}
-      aria-expanded={!collapsed}
-      title={other ? undefined : path}
-      className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left hover:bg-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      {collapsed ? (
-        <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-      ) : (
-        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-      )}
-      <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
-      {collapsed && <Hint>{count}</Hint>}
-    </button>
-  );
-  if (other) return <div className="flex">{header}</div>;
+  const { project, selected } = props;
+  const { count, collapsed } = props.row;
+  const items = useProjectItems(project, count, props.busy, props.agentLabel);
+  const Chevron = collapsed ? ChevronRight : ChevronDown;
   return (
     <ContextMenu.Root>
       <ContextMenu.Trigger asChild>
-        <div className="group relative flex">
-          {header}
+        <div className={cx('group relative flex h-8 items-center rounded-md hover:bg-secondary-hover', selected && 'bg-list-active hover:bg-list-active', project.archived && 'opacity-60')}>
+          <button
+            type="button"
+            onClick={props.onToggle}
+            aria-label={props.toggle}
+            aria-expanded={!collapsed}
+            className="flex h-8 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <Chevron className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => actions.openProject(project.path)}
+            aria-label={`打开项目 ${project.name}`}
+            aria-current={selected ? 'page' : undefined}
+            title={project.path}
+            className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md pr-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="min-w-0 flex-1 truncate font-medium">{project.name}</span>
+            {collapsed && (
+              <span className="group-hover:invisible group-focus-within:invisible">
+                <Hint>{count}</Hint>
+              </span>
+            )}
+          </button>
           <div className="invisible absolute top-1 right-1 group-hover:visible group-focus-within:visible">
             <IconButton
               size="xs"
-              label={`在项目 ${label} 目录新建会话`}
-              tip={`在 ${label} 中直接开始 ${props.agentLabel} 会话`}
-              disabled={props.busy}
-              onClick={() => actions.startInDirectory(path)}
+              label={`在项目 ${project.name} 目录新建会话`}
+              tip={`在 ${project.name} 中直接开始 ${props.agentLabel} 会话`}
+              disabled={props.busy || !project.exists}
+              onClick={() => actions.startInDirectory(project.path)}
             >
               <Plus className="size-3.5" />
             </IconButton>
@@ -466,27 +506,7 @@ function ProjectRow(props: {
       <ContextMenu.Portal>
         {/* 悬停才出现的「+」在这里也有，键盘和读屏用户不依赖悬停 */}
         <ContextMenu.Content className={menuContent}>
-          <ContextMenu.Item className={menuItem} disabled={props.busy} onSelect={() => actions.startInDirectory(path)}>
-            在此目录开始 {props.agentLabel} 会话
-          </ContextMenu.Item>
-          <ContextMenu.Item className={menuItem} disabled={props.busy} onSelect={() => actions.newConversation(path)}>
-            {git ? '新会话（独立 worktree）…' : '新会话…'}
-          </ContextMenu.Item>
-          <ContextMenu.Separator className={menuSeparator} />
-          <ContextMenu.Item className={menuItem} onSelect={() => navigator.clipboard.writeText(path)}>
-            复制项目路径
-          </ContextMenu.Item>
-          <ContextMenu.Item className={menuItem} disabled={!props.row.exists} onSelect={() => fay.revealPath(path)}>
-            在访达中显示
-          </ContextMenu.Item>
-          {project?.added && count === 0 && (
-            <>
-              <ContextMenu.Separator className={menuSeparator} />
-              <ContextMenu.Item className={menuItem} onSelect={() => fay.removeProject(path).catch((failure: Error) => actions.showError(failure.message))}>
-                从侧栏移除
-              </ContextMenu.Item>
-            </>
-          )}
+          <MenuItems menu={ContextMenu} items={items} />
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu.Root>
@@ -595,7 +615,8 @@ function ConversationRow(props: {
 }) {
   const actions = useActions();
   const { task, selected, showProject } = props;
-  const project = task.repository ? baseName(task.repository) : '其他';
+  const items = useConversationItems(task, props.busy || task.archiving, props.snapshot);
+  const project = projectName(props.snapshot, task) ?? '其他';
   const open = () => {
     if (props.inbox) {
       actions.openConversation(task.id);
@@ -657,7 +678,7 @@ function ConversationRow(props: {
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
         <ContextMenu.Content className={menuContent}>
-          <ConversationContextItems task={task} busy={props.busy || task.archiving} snapshot={props.snapshot} />
+          <MenuItems menu={ContextMenu} items={items} />
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu.Root>

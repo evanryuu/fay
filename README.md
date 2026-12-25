@@ -67,6 +67,20 @@ Claude Code receives additional session-local hooks through `--settings`. Codex 
 
 Agent and worktree shell terminals run in a background service (`fay --daemon`, socket `fayd.sock` in the data directory, log `fayd.log`) that the app starts on demand. Quitting the app or closing its window leaves agents running; worktree shells stop. While no window is open, the service records completions and permission waits in the database, so they appear unread when Fay reopens and reattaches the terminals; macOS notifications are sent only while the app is open. Use “退出并停止所有任务” in the app menu to stop every agent and quit. The service exits after ten idle minutes with no window and no running agent. If the service ends (crash, logout or restart), its agents end too and their conversations become interrupted, ready for the CLI's native resume. When Fay is rebuilt or updated, the next launch switches to the current build: if every agent in the old service is idle at its prompt, Fay stops them, starts the new service and resumes each conversation with the CLI's native resume, keeping the list order (a draft typed but not sent before quitting is lost). If some agents are working or waiting for permission, a banner offers “切换到当前版本”; it lists what would be interrupted or closed before switching, and never switches on its own while the window is open. Worktrees and CLI-native history are retained. Worktrees are removed only when the user marks a conversation complete. Fay never merges or deletes branches.
 
+## Projects
+
+A project is a folder: the repository a conversation works in, or a folder added by hand. Click its name in the sidebar to open the project page, which lists its conversations next to three things every conversation in the project shares:
+
+- **Instructions (说明)**: conventions and background written by the user, up to 5000 characters.
+- **Files (资料)**: up to 30 paths, or pasted text saved under Fay's data directory. Only the paths are handed to the Agent, which reads them when they matter; the originals are never copied. Claude Code may open them with its Read and Grep tools without asking for permission; shell commands still follow the normal rules.
+- **Memories (记忆)**: up to 50 one-line facts of 200 characters each. Claude conversations write them with `fay_remember` and `fay_forget`; the user can edit them on the page.
+
+Claude Code receives this through its `SessionStart` and `UserPromptSubmit` hooks: once per session, again after a compaction, and on the next prompt after a change. Codex and pi receive it only when they start, through `developer_instructions` and `--append-system-prompt`, and cannot write memories. For Codex this replaces a `developer_instructions` set in the user's own `config.toml`.
+
+Conversations can be moved to another project or out of any project from their context menu. Archiving a project only hides it from the sidebar. The overseer can read every project with `fay_project`.
+
+Projects replace the former requirement board. On first start each note is moved into the project of the conversation that wrote it; links to Meegle work items stay as they are.
+
 ## Spawning child agents
 
 An agent running in Fay can split work across other agents. Claude Code gets the `fay_spawn`, `fay_send`, `fay_wait`, `fay_read` and `fay_children` MCP tools; every agent, including Codex and pi, can run `fay spawn [--here] [--title T] <prompt>`, `fay send <id> <text>`, `fay wait [--timeout seconds] <id>...`, `fay read <id>` and `fay ls` from its shell, which print JSON. A child starts in a new worktree from the parent's current commit (uncommitted changes are not copied), or in the parent's directory with `--here` / `in_place`, using the parent's agent and configuration directory. Children appear in the conversation list with a link back to their parent. `wait` returns as soon as any listed child stops — waiting for permission, completed, failed or exited — or when the timeout passes; Fay never answers a child's permission request itself.

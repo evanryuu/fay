@@ -6,6 +6,7 @@ use crate::tracker::{
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 
 pub(super) fn create_tables(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -15,20 +16,18 @@ pub(super) fn create_tables(connection: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS tracker_templates (tracker TEXT PRIMARY KEY, url TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS tracker_sites (tracker TEXT PRIMARY KEY, url TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS conversation_requirements (task_id TEXT PRIMARY KEY, item TEXT, declined_ms INTEGER, CHECK (item IS NOT NULL OR declined_ms IS NOT NULL));
+         CREATE TABLE IF NOT EXISTS closed_work_items (item TEXT PRIMARY KEY, deleted INTEGER NOT NULL, at_ms INTEGER NOT NULL);
          INSERT OR IGNORE INTO conversation_requirements(task_id,item)
              SELECT task_id, item FROM work_item_links WHERE rowid IN (SELECT MIN(rowid) FROM work_item_links GROUP BY task_id);",
     )?;
     Ok(())
 }
 
-/// The one requirement a conversation belongs to, or the user's answer that it needs none.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Requirement {
-    /// Nobody has decided yet, so the agent may offer to file one.
-    Undecided,
-    /// The user said this conversation needs no requirement; only an explicit link or create changes it.
-    Declined,
-    Linked(Link),
+/// 工作项在项目管理工具里走完流程或被删除，以及 Fay 发现的时间
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closed {
+    pub deleted: bool,
+    pub at_ms: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -116,8 +115,8 @@ impl Store {
     }
 
     /// Linking the same item twice keeps the first link's source and time. Also the single owner of the
-    /// requirement rule: a deliberate link fills an empty or declined requirement, a URL found in the
-    /// task text only fills one nobody has decided on, and an existing requirement is never replaced.
+    /// requirement rule: a deliberate link fills an empty requirement, a URL found in the task text does
+    /// not fill one the user turned down in an older version, and an existing one is never replaced.
     pub fn link_work_item(&self, link: &Link) -> Result<()> {
         let mut connection = self.connection.lock().unwrap();
         let transaction = connection.transaction()?;
@@ -158,37 +157,60 @@ impl Store {
         Ok(())
     }
 
-    /// Records that the user wants no requirement for this conversation. Does nothing once one is linked.
-    pub fn decline_requirement(&self, task_id: &str) -> Result<()> {
-        self.connection.lock().unwrap().execute(
-            "INSERT INTO conversation_requirements(task_id,declined_ms) VALUES(?1,?2) ON CONFLICT(task_id) DO UPDATE SET declined_ms=excluded.declined_ms WHERE item IS NULL",
-            params![task_id, crate::session::task::now_ms()],
-        )?;
-        Ok(())
+    /// 会话的需求单：第一张关联的工作项
+    pub fn requirement(&self, task_id: &str) -> Result<Option<Link>> {
+        Ok(self
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT l.body FROM conversation_requirements r JOIN work_item_links l ON l.task_id=r.task_id AND l.item=r.item WHERE r.task_id=?1",
+                [task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|body| serde_json::from_str(&body).ok()))
     }
 
-    pub fn requirement(&self, task_id: &str) -> Result<Requirement> {
+    /// 每个会话的需求单，值是工作项编号；没有需求单的会话不在里面
+    pub fn assignments(&self) -> Result<Vec<(String, String)>> {
         let connection = self.connection.lock().unwrap();
-        let row: Option<(Option<String>, Option<i64>)> = connection
-            .query_row(
-                "SELECT item, declined_ms FROM conversation_requirements WHERE task_id=?1",
-                [task_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        Ok(match row {
-            None => Requirement::Undecided,
-            Some((None, _)) => Requirement::Declined,
-            Some((Some(item), _)) => connection
-                .query_row(
-                    "SELECT body FROM work_item_links WHERE task_id=?1 AND item=?2",
-                    params![task_id, item],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .and_then(|body| serde_json::from_str(&body).ok())
-                .map_or(Requirement::Undecided, Requirement::Linked),
-        })
+        let mut query = connection.prepare(
+            "SELECT task_id, item FROM conversation_requirements WHERE item IS NOT NULL",
+        )?;
+        Ok(query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 只有走完流程或被删除的工作项在里面
+    pub fn closed_items(&self) -> Result<HashMap<String, Closed>> {
+        let connection = self.connection.lock().unwrap();
+        let mut query = connection.prepare("SELECT item, deleted, at_ms FROM closed_work_items")?;
+        Ok(query
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    Closed {
+                        deleted: row.get(1)?,
+                        at_ms: row.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 单子走完流程或被删除时记下来，重新打开时去掉；状态没变就保留第一次发现的时间
+    pub fn set_item_closed(&self, item: &ItemRef, closed: Option<Closed>) -> Result<()> {
+        let connection = self.connection.lock().unwrap();
+        match closed {
+            Some(closed) => connection.execute(
+                "INSERT INTO closed_work_items(item,deleted,at_ms) VALUES(?1,?2,?3) ON CONFLICT(item) DO UPDATE SET deleted=excluded.deleted, at_ms=excluded.at_ms WHERE deleted!=excluded.deleted",
+                params![item.key(), closed.deleted, closed.at_ms],
+            )?,
+            None => connection.execute("DELETE FROM closed_work_items WHERE item=?1", [item.key()])?,
+        };
+        Ok(())
     }
 
     pub fn links_for_task(&self, task_id: &str) -> Result<Links> {
@@ -205,7 +227,7 @@ impl Store {
         )
     }
 
-    /// Every link, for building a board in one query instead of one per task.
+    /// Every link in one query instead of one per task.
     pub fn all_links(&self) -> Result<Links> {
         let connection = self.connection.lock().unwrap();
         let mut query = connection.prepare("SELECT body FROM work_item_links ORDER BY rowid")?;
@@ -258,7 +280,7 @@ impl Store {
     }
 }
 
-/// One unreadable row (e.g. written by a newer fay) must not hide every other link on the board.
+/// One unreadable row (e.g. written by a newer fay) must not hide every other link.
 fn decode_links(bodies: Vec<String>) -> Links {
     let mut links = Links::default();
     for body in bodies {
@@ -273,7 +295,7 @@ fn decode_links(bodies: Vec<String>) -> Links {
 #[cfg(test)]
 mod tests {
     use crate::{
-        storage::store::Store,
+        storage::store::{Closed, Store},
         tracker::{
             ItemRef, TrackerKind, WorkItem,
             link::{Link, LinkSource},
@@ -405,48 +427,40 @@ mod tests {
     }
 
     #[test]
-    fn each_conversation_records_one_requirement_or_a_decline() {
-        use super::Requirement;
+    fn the_first_link_is_the_requirement_until_it_is_unlinked() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).unwrap();
-        let requirement = |task: &str| store.requirement(task).unwrap();
-        let linked = |task: &str| match requirement(task) {
-            Requirement::Linked(link) => link.item.id,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(requirement("a"), Requirement::Undecided);
-
-        // The first link becomes the requirement; a second related link does not replace it.
-        store
-            .link_work_item(&Link::new("a", &item("1"), LinkSource::Created))
-            .unwrap();
-        store
-            .link_work_item(&Link::new("a", &item("2"), LinkSource::Manual))
-            .unwrap();
-        assert_eq!(linked("a"), "1");
-        store.decline_requirement("a").unwrap();
-        assert_eq!(
-            linked("a"),
-            "1",
-            "a decline cannot erase a linked requirement"
-        );
-
-        // Unlinking the requirement hands it to the remaining link.
+        let linked = |task: &str| store.requirement(task).unwrap().map(|link| link.item.id);
+        assert_eq!(linked("a"), None);
+        for id in ["1", "2"] {
+            store
+                .link_work_item(&Link::new("a", &item(id), LinkSource::Manual))
+                .unwrap();
+        }
+        assert_eq!(linked("a").as_deref(), Some("1"));
         store.unlink_work_item("a", &item("1").reference).unwrap();
-        assert_eq!(linked("a"), "2");
+        assert_eq!(linked("a").as_deref(), Some("2"));
         store.unlink_work_item("a", &item("2").reference).unwrap();
-        assert_eq!(requirement("a"), Requirement::Undecided);
+        assert_eq!(linked("a"), None);
 
-        // A decline survives a link found in the task text, but not a deliberate link.
-        store.decline_requirement("b").unwrap();
+        // 旧版本里用户说过不需要需求单的会话：任务文字里的链接不算，自己关联的算
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO conversation_requirements(task_id,declined_ms) VALUES('b',1)",
+                [],
+            )
+            .unwrap();
         store
             .link_work_item(&Link::new("b", &item("3"), LinkSource::Url))
             .unwrap();
-        assert_eq!(requirement("b"), Requirement::Declined);
+        assert_eq!(linked("b"), None);
         store
             .link_work_item(&Link::new("b", &item("4"), LinkSource::Created))
             .unwrap();
-        assert_eq!(linked("b"), "4");
+        assert_eq!(linked("b").as_deref(), Some("4"));
 
         // Links made before this table existed are picked up when the store opens.
         store
@@ -457,9 +471,22 @@ mod tests {
             .unwrap();
         drop(store);
         let store = Store::open(directory.path()).unwrap();
-        assert!(
-            matches!(store.requirement("b").unwrap(), Requirement::Linked(link) if link.item.id == "3")
-        );
+        assert_eq!(store.requirement("b").unwrap().unwrap().item.id, "3");
+    }
+
+    #[test]
+    fn a_closed_item_keeps_its_first_time_and_can_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let reference = item("1").reference;
+        let closed = |deleted, at_ms| Some(Closed { deleted, at_ms });
+        store.set_item_closed(&reference, closed(false, 1)).unwrap();
+        store.set_item_closed(&reference, closed(false, 2)).unwrap();
+        assert_eq!(store.closed_items().unwrap()[&reference.key()].at_ms, 1);
+        store.set_item_closed(&reference, closed(true, 3)).unwrap();
+        assert!(store.closed_items().unwrap()[&reference.key()].deleted);
+        store.set_item_closed(&reference, None).unwrap();
+        assert!(store.closed_items().unwrap().is_empty());
     }
 
     #[test]

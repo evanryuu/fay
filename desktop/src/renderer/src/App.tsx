@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentKind, Appearance, Closure, Command, Conversation, Draft, NoticeText } from '@shared/types';
 import { ActionsContext, TodosContext, type Actions } from './actions';
 import { fay } from './api';
-import { archiving, useBoard, useDarkMode, useMinuteClock, useSnapshot, useTodos } from './store';
+import { archiving, useChannels, useDarkMode, useMinuteClock, useSnapshot, useTodos } from './store';
 import * as editors from './editors';
 import * as terminals from './terminals';
 import { Banner } from './components/Banner';
@@ -10,11 +10,11 @@ import { ConversationPage, type Panels } from './components/ConversationPage';
 import { useDialogs } from './components/dialogs';
 import { Inbox } from './components/Inbox';
 import { NewConversation, runsInPlace } from './components/NewConversation';
+import { ProjectPage } from './components/ProjectPage';
 import { Search } from './components/Search';
 import { Sidebar, type Page } from './components/Sidebar';
 import { pinnedTasks } from './pins';
 import { TodosPage, todoCount } from './components/TodosPage';
-import { BoardPage } from './board/BoardPage';
 import { EMPTY_HIRE, OverseerPage } from './components/OverseerPage';
 import { Button } from './components/ui';
 import { Welcome } from './components/Welcome';
@@ -33,7 +33,7 @@ const initialAppearance: Appearance = (() => {
 export function App() {
   const { snapshot, error, setError } = useSnapshot();
   const todos = useTodos();
-  const board = useBoard();
+  const channels = useChannels();
   const voice = useVoice(setError);
   const [createRequirement, setCreateRequirement] = useState(false);
   const [copies, setCopies] = useState(1);
@@ -41,6 +41,7 @@ export function App() {
   const now = useMinuteClock();
   const systemDark = useDarkMode();
   const [page, setPage] = useState<Page>('conversation');
+  const [projectPath, setProjectPath] = useState('');
   const [hire, setHire] = useState(EMPTY_HIRE);
   /** 搜索盖在哪一页上面，Esc 回到那一页 */
   const [underSearch, setUnderSearch] = useState<Page>('conversation');
@@ -160,7 +161,7 @@ export function App() {
         setPage('new');
         setFormFocus((value) => value + 1);
       },
-      startInDirectory: async (directory, requirementKey) => {
+      startInDirectory: async (directory) => {
         if (startingInDirectory.current || latest.current.snapshot?.creating) return;
         const { agent, executable } = latest.current.draft;
         startingInDirectory.current = true;
@@ -169,7 +170,7 @@ export function App() {
           if (!project) return;
           // 只是把项目加进侧栏；CLI 仍在选中的文件夹里启动，选的是子目录也不换成仓库根目录
           if (!directory) await fay.addProject(project).catch(() => {});
-          const id = await fay.startInDirectory(project, agent, executable, requirementKey);
+          const id = await fay.startInDirectory(project, agent, executable);
           setError(null);
           focusConversation(id, false);
         } catch (failure) {
@@ -185,9 +186,14 @@ export function App() {
           const project = await fay.addProject(picked);
           setOpenProjects((current) => new Set(current).add(project));
           setError(null);
+          actions.openProject(project);
         } catch (failure) {
           showError((failure as Error).message);
         }
+      },
+      openProject: (path) => {
+        setProjectPath(path);
+        setPage('project');
       },
       openSearch: () => {
         const { page } = latest.current;
@@ -676,6 +682,8 @@ export function App() {
   if (!snapshot) return <div className="h-full bg-sidebar" />;
 
   const task = find(selected);
+  const project = snapshot.projects.find((item) => item.path === projectPath);
+  const agentLabel = snapshot.agents.find((item) => item.kind === draft.agent)?.label ?? draft.agent;
   const shownError = error ?? (daemonErrorHidden ? null : snapshot.daemonError);
   let content;
   if (page === 'conversation')
@@ -727,8 +735,8 @@ export function App() {
         onFinishSlackAll={todoActions.finishSlackAll}
       />
     );
-  else if (page === 'board' && board) content = <BoardPage snapshot={snapshot} board={board} todos={todos} now={now} />;
-  else if (page === 'overseer') content = <OverseerPage snapshot={snapshot} board={board} now={now} executable={draft.agent === 'Claude' ? draft.executable : null} hire={hire} setHire={setHire} />;
+  else if (page === 'project') content = project ? <ProjectPage project={project} snapshot={snapshot} now={now} agentLabel={agentLabel} /> : <Welcome />;
+  else if (page === 'overseer') content = <OverseerPage snapshot={snapshot} channels={channels} now={now} executable={draft.agent === 'Claude' ? draft.executable : null} hire={hire} setHire={setHire} />;
   else if (page === 'inbox') content = <Inbox snapshot={snapshot} now={now} />;
   else if (page === 'search')
     content = (
@@ -763,6 +771,7 @@ export function App() {
               snapshot={snapshot}
               page={page}
               selected={selected}
+              project={page === 'project' ? projectPath : null}
               archivedView={archivedView}
               setArchivedView={setArchivedView}
               openProjects={openProjects}
@@ -774,7 +783,7 @@ export function App() {
                 })
               }
               now={now}
-              agentLabel={snapshot.agents.find((item) => item.kind === draft.agent)?.label ?? draft.agent}
+              agentLabel={agentLabel}
               appearance={appearance}
               setAppearance={setAppearance}
               onOpenTodos={() => {
@@ -782,7 +791,6 @@ export function App() {
                 fay.openTodos();
               }}
               todoCount={todoCount(todos, now)}
-              onOpenBoard={() => setPage('board')}
               onOpenOverseer={() => setPage('overseer')}
             />
           </div>
@@ -836,7 +844,7 @@ export function App() {
               </Banner>
             )}
             {/* 换页时淡入；会话页的终端不做，免得终端在动画期间看不清 */}
-            <div key={page === 'conversation' ? `conversation:${selected ?? ''}` : page} className={`min-h-0 flex-1 ${page === 'conversation' && task ? '' : 'page-enter'}`}>
+            <div key={page === 'conversation' ? `conversation:${selected ?? ''}` : page === 'project' ? `project:${projectPath}` : page} className={`min-h-0 flex-1 ${page === 'conversation' && task ? '' : 'page-enter'}`}>
               {content}
             </div>
           </main>

@@ -8,7 +8,7 @@ export interface Field {
   label: string;
   value?: string;
   placeholder?: string;
-  /** 多行输入，例如需求描述 */
+  /** 多行输入，例如需求单的描述 */
   rows?: number;
   /** 留空时不关对话框，免得写好的其他内容丢掉 */
   required?: boolean;

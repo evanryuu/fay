@@ -398,11 +398,8 @@ pub fn sync_requirement_threads(
             threads.entry(link.item.key()).or_insert(url);
         }
     }
-    threads.retain(|key, _| {
-        !crate::tracker::ItemRef::parse_key(key)
-            .and_then(|item| store.memory(&item).ok().flatten())
-            .is_some_and(|memory| memory.finished_ms.is_some() || memory.deleted_ms.is_some())
-    });
+    let closed = store.closed_items()?;
+    threads.retain(|key, _| !closed.contains_key(key));
     let wanted: HashMap<String, (String, String)> = store
         .assignments()?
         .into_iter()
@@ -685,7 +682,7 @@ mod tests {
         unregister(&store, "t1", Some((&wait.channel, &wait.posted_ts))).unwrap();
         sync_requirement_threads(&store, 260_000, none).unwrap();
         assert!(store.slack_follow("t1").unwrap().unwrap().waits.is_empty());
-        store.move_conversation("t2", None).unwrap();
+        store.unlink_work_item("t2", &item.reference).unwrap();
         sync_requirement_threads(&store, 270_000, none).unwrap();
         assert!(store.slack_follow("t2").unwrap().unwrap().waits.is_empty());
         sync_requirement_threads(&store, 280_000, |task| task == "t1").unwrap();
@@ -698,19 +695,18 @@ mod tests {
 
         // 需求在项目管理工具里走完流程后，讨论串不再转发
         store
-            .move_conversation("t2", Some(&Link::new("t2", &item, LinkSource::Manual)))
+            .link_work_item(&Link::new("t2", &item, LinkSource::Manual))
             .unwrap();
         sync_requirement_threads(&store, 290_000, none).unwrap();
         assert_eq!(store.slack_follow("t2").unwrap().unwrap().waits.len(), 1);
         store
-            .ensure_memory(&crate::storage::store::Memory::new(
-                item.reference.clone(),
-                &item.title,
-                None,
-            ))
-            .unwrap();
-        store
-            .set_memory_status(&item.reference, Some("Closed"), true)
+            .set_item_closed(
+                &item.reference,
+                Some(crate::storage::store::Closed {
+                    deleted: false,
+                    at_ms: 1,
+                }),
+            )
             .unwrap();
         sync_requirement_threads(&store, 300_000, none).unwrap();
         assert!(

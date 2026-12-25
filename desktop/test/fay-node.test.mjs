@@ -53,7 +53,9 @@ exec python3 "${join(repo, 'tests/fixtures/tui.py')}" "$@"
   assert.equal(JSON.parse(fay.snapshot()).daemonError, null);
   const id = await fay.startInDirectory(project, 'Claude', cli);
   assert.ok(task(id).running);
-  assert.equal(JSON.parse(fay.board()).assignments[id], undefined);
+  const path = task(id).project;
+  const shown = () => JSON.parse(fay.snapshot()).projects.find((item) => item.path === path);
+  assert.equal(shown().name, 'project');
 
   output = fay.attach(id).toString();
   await until('the permission prompt', () => output.includes('Permission: type yes'));
@@ -82,18 +84,26 @@ exec python3 "${join(repo, 'tests/fixtures/tui.py')}" "$@"
   fay.unarchive(id);
   assert.ok(!task(id).archived);
 
-  const topic = fay.createTopic('发布', 'release-brief-from-requirement');
+  fay.renameProject(path, '官网');
+  fay.setProjectInstructions(path, 'instructions-from-the-project');
+  fay.addProjectText(path, '口径', '先算税');
+  fay.rememberProject(path, '接口走 /v2');
+  assert.throws(() => fay.addProjectFiles(path, ['/不存在']), /找不到这个文件/);
+  assert.equal(shown().name, '官网');
+  assert.ok(shown().files[0].pasted && shown().files[0].exists);
   output = '';
-  const linked = await fay.startInDirectory(project, 'Claude', cli, topic);
-  assert.equal(JSON.parse(fay.board()).assignments[linked], topic);
-  assert.equal(task(linked).worktree, task(id).worktree);
-  assert.ok(task(linked).existingDirectory);
-  output = fay.attach(linked).toString();
-  await until('the requirement brief at CLI startup', () => output.includes('release-brief-from-requirement'));
+  const second = await fay.startInDirectory(project, 'Claude', cli);
+  output = fay.attach(second).toString();
+  await until('the project instructions at CLI startup', () => output.includes('instructions-from-the-project') && output.includes('接口走 /v2'));
 
-  const archived = fay.createTopic('已收起的主题', '');
-  fay.archiveTopic(archived);
-  await assert.rejects(fay.startInDirectory(project, 'Claude', cli, archived), /这个需求已经不存在了/);
-  assert.deepEqual(JSON.parse(fay.snapshot()).tasks.map((item) => item.id).sort(), [id, linked].sort());
+  fay.moveToProject(second, null);
+  assert.equal(task(second).project, null);
+  fay.moveToProject(second, path);
+  assert.equal(task(second).project, path);
+  fay.removeProjectFile(path, shown().files[0].path);
+  fay.forgetProject(path, shown().memories[0].id);
+  fay.archiveProject(path, true);
+  assert.deepEqual([shown().files, shown().memories, shown().archived], [[], [], true]);
+  assert.deepEqual(JSON.parse(fay.snapshot()).tasks.map((item) => item.id).sort(), [id, second].sort());
   assert.equal(JSON.parse(fay.snapshot()).creating, false);
 });

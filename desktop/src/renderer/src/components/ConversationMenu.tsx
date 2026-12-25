@@ -1,12 +1,11 @@
-import { ContextMenu, DropdownMenu } from 'radix-ui';
 import type { Conversation, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
 import { movePin, pinnedTasks } from '../pins';
-import { menuItem, menuSeparator } from './ui';
+import type { MenuEntry } from './MenuItems';
 
 /** 「⋯」菜单和侧栏右键菜单是同一份，改一处两边都变 */
-export function useConversationItems(task: Conversation, busy: boolean, snapshot: Snapshot) {
+export function useConversationItems(task: Conversation, busy: boolean, snapshot: Snapshot): MenuEntry[] {
   const actions = useActions();
   const todos = useTodosState();
   const canComplete = !task.external;
@@ -15,7 +14,13 @@ export function useConversationItems(task: Conversation, busy: boolean, snapshot
   const pinned = snapshot.pins.includes(task.id);
   const shown = pinnedTasks(snapshot);
   const at = shown.findIndex((item) => item.id === task.id);
-  const items: ({ label: string; disabled?: boolean; run: () => void } | 'separator')[] = [
+  const move = (path: string | null) => fay.moveToProject(task.id, path).catch((failure: Error) => actions.showError(failure.message));
+  const targets: MenuEntry[] = snapshot.projects
+    .filter((project) => !project.archived && project.path !== task.project)
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+    .map((project) => ({ label: project.name, run: () => move(project.path) }));
+  if (task.project) targets.push('separator', { label: '移出项目', run: () => move(null) });
+  const items: MenuEntry[] = [
     // 归档的会话不在「置顶」分区里显示，所以不提供置顶；已经置顶的仍可取消
     { label: pinned ? '取消置顶' : '置顶', disabled: !pinned && task.archived, run: () => fay.setPinned(task.id, !pinned) },
   ];
@@ -33,6 +38,7 @@ export function useConversationItems(task: Conversation, busy: boolean, snapshot
       run: () => actions.setPending(task.id, !task.pending),
     },
     'separator',
+    { label: '移到项目', disabled: targets.length === 0, items: targets },
     {
       label: task.overseerExcluded ? '允许总管推进' : '总管别管',
       disabled: !linkable,
@@ -58,38 +64,4 @@ export function useConversationItems(task: Conversation, busy: boolean, snapshot
     items.push({ label: '归档', disabled: busy, run: () => actions.requestArchive(task, 'archived') });
   }
   return items;
-}
-
-export function ConversationContextItems({ task, busy, snapshot }: { task: Conversation; busy: boolean; snapshot: Snapshot }) {
-  const items = useConversationItems(task, busy, snapshot);
-  return (
-    <>
-      {items.map((item, index) =>
-        item === 'separator' ? (
-          <ContextMenu.Separator key={index} className={menuSeparator} />
-        ) : (
-          <ContextMenu.Item key={item.label} className={menuItem} disabled={item.disabled} onSelect={item.run}>
-            {item.label}
-          </ContextMenu.Item>
-        ),
-      )}
-    </>
-  );
-}
-
-export function ConversationDropdownItems({ task, busy, snapshot }: { task: Conversation; busy: boolean; snapshot: Snapshot }) {
-  const items = useConversationItems(task, busy, snapshot);
-  return (
-    <>
-      {items.map((item, index) =>
-        item === 'separator' ? (
-          <DropdownMenu.Separator key={index} className={menuSeparator} />
-        ) : (
-          <DropdownMenu.Item key={item.label} className={menuItem} disabled={item.disabled} onSelect={item.run}>
-            {item.label}
-          </DropdownMenu.Item>
-        ),
-      )}
-    </>
-  );
 }

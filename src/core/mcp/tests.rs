@@ -288,45 +288,13 @@ fn a_comment_without_a_url_goes_to_the_conversation_requirement() {
 }
 
 #[test]
-fn an_unlinked_conversation_lists_the_trackers_the_agent_can_offer() {
+fn an_unlinked_conversation_is_not_asked_about_a_requirement() {
     let h = harness();
     let (text, _) = call(&h.server, "fay_conversation", json!({}));
     assert!(
-        text.contains("还没有决定") && text.contains("Meegle"),
+        text.contains("不用问用户") && text.contains("Meegle"),
         "{text}"
     );
-
-    let (text, error) = call(&h.server, "fay_decline_requirement", json!({}));
-    assert!(!error && text.contains("不会再问"), "{text}");
-    let (text, _) = call(&h.server, "fay_conversation", json!({}));
-    assert!(
-        text.contains("不需要需求单") && !text.contains("还没有决定"),
-        "{text}"
-    );
-
-    // Asking for one later still works and replaces the decline.
-    let template = "https://meegle.example.com/demo/story/detail/1001";
-    call(
-        &h.server,
-        "fay_create_requirement",
-        json!({"roles":["H5"],"title":"后来又要了","template_url":template}),
-    );
-    let (text, _) = call(&h.server, "fay_conversation", json!({}));
-    assert!(
-        text.contains("这个会话的需求单") && text.contains("后来又要了"),
-        "{text}"
-    );
-
-    let directory = tempfile::tempdir().unwrap();
-    let bare = Server::new(
-        Store::open(directory.path()).unwrap(),
-        "task-2".into(),
-        None,
-        Trackers::default(),
-        None,
-    );
-    let (text, _) = call(&bare, "fay_conversation", json!({}));
-    assert!(text.contains("不需要问用户"), "{text}");
 }
 
 #[test]
@@ -367,21 +335,32 @@ fn tool_failures_are_readable_results() {
 }
 
 #[test]
-fn the_prompt_hint_only_nudges_an_undecided_conversation_with_a_tracker() {
-    let slack = "https://x.slack.com/archives/C0123456789/p1792580000280199 处理下这个问题";
-    let hint = requirement_hint(&Requirement::Undecided, true, slack).unwrap();
-    assert!(
-        hint.contains("mcp__fay__fay_conversation") && hint.contains("fay_read_slack_thread"),
-        "{hint}"
+fn the_hint_comes_once_and_again_after_the_context_is_cleared() {
+    use crate::session::task::{AgentKind, Task};
+    let h = harness();
+    let task = Task::new(
+        "会话".into(),
+        String::new(),
+        "/projects/site".into(),
+        AgentKind::Claude,
+        "claude".into(),
     );
-    let plain = requirement_hint(&Requirement::Undecided, true, "修一下登录页").unwrap();
-    assert!(!plain.contains("Slack"), "{plain}");
-
+    h.server.store.save(&task).unwrap();
+    projects::set_instructions(&h.server.store, Path::new("/projects/site"), "用中文").unwrap();
+    let hint = |payload: Value| prompt_hint(h.server.store.root(), task.id(), &payload.to_string());
+    let start = |source: &str| json!({"hook_event_name":"SessionStart","source":source});
+    let prompt = || json!({"hook_event_name":"UserPromptSubmit","prompt":"开始"});
+    assert_eq!(hint(start("resume")), None);
+    let first = hint(prompt()).unwrap();
     assert_eq!(
-        requirement_hint(&Requirement::Undecided, false, slack),
-        None
+        first["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
     );
-    assert_eq!(requirement_hint(&Requirement::Declined, true, slack), None);
+    assert_eq!(hint(prompt()), None);
+    let again = hint(start("compact")).unwrap();
+    assert_eq!(again["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert!(again.to_string().contains("用中文"));
+    assert_eq!(hint(prompt()), None);
 }
 
 #[test]
@@ -426,47 +405,76 @@ fn orchestration_tools_reach_the_daemon_of_this_data_directory() {
 }
 
 #[test]
-fn the_conversation_lists_the_other_conversations_in_the_same_requirement() {
+fn conversations_in_a_project_share_its_memory_and_see_each_other() {
     use crate::session::task::{AgentKind, Task};
-    let h = harness();
-    let store = &h.server.store;
-    let task = |title: &str| {
-        let task = Task::new(
+    let mut h = harness();
+    let task = |title: &str, path: &str| {
+        Task::new(
             title.into(),
             String::new(),
-            "/projects/endless".into(),
+            path.into(),
             AgentKind::Claude,
             "claude".into(),
-        );
-        store.save(&task).unwrap();
-        task
+        )
     };
-    let topic = board::create_topic(store, "优化 albert e2e 测试", "").unwrap();
-    board::move_conversation(store, "task-1", Some(&topic.item)).unwrap();
-    let (text, _) = call(&h.server, "fay_conversation", json!({}));
-    assert!(text.contains("同一需求下没有其他会话"), "{text}");
-    let peer = task("跑 albert 的 e2e");
-    board::move_conversation(store, peer.id(), Some(&topic.item)).unwrap();
-    let mut archived = task("已经归档的");
-    board::move_conversation(store, archived.id(), Some(&topic.item)).unwrap();
+    let (text, failed) = call(&h.server, "fay_remember", json!({"text":"接口走 /v2"}));
+    assert!(failed && text.contains("不属于任何项目"), "{text}");
+    let mine = task("我", "/projects/site");
+    let peer = task("改首页", "/projects/site");
+    let mut archived = task("归档了", "/projects/site");
     archived.archive(crate::session::task::Closure::Archived);
-    store.save(&archived).unwrap();
-    task("别的需求里的会话");
+    let other = task("别的项目", "/projects/api");
+    for item in [&mine, &peer, &archived, &other] {
+        h.server.store.save(item).unwrap();
+    }
+    h.server.task_id = mine.id().to_owned();
     let (text, _) = call(&h.server, "fay_conversation", json!({}));
     assert!(
-        text.contains("「跑 albert 的 e2e」")
-            && text.contains(peer.id())
-            && text.contains("endless"),
+        text.contains("「site」") && text.contains(peer.id()),
         "{text}"
     );
     assert!(
-        text.contains("fay_read") && text.contains("fay_send"),
+        !text.contains("归档了") && !text.contains("别的项目"),
         "{text}"
     );
+
+    let (text, failed) = call(&h.server, "fay_remember", json!({"text":"接口走 /v2"}));
+    assert!(!failed && text.contains("编号 1"), "{text}");
     assert!(
-        !text.contains("已经归档的") && !text.contains("别的需求里的会话"),
+        std::fs::read_to_string(&h.events)
+            .unwrap()
+            .contains("links")
+    );
+    let (text, failed) = call(
+        &h.server,
+        "fay_remember",
+        json!({"text":"接口走 /v3","replaces":1}),
+    );
+    assert!(!failed, "{text}");
+    let (text, _) = call(&h.server, "fay_project", json!({}));
+    assert!(
+        text.contains("[2] 接口走 /v3") && !text.contains("/v2"),
         "{text}"
     );
+
+    // 总管不属于哪个项目，先看有哪些项目，再按路径看全文
+    h.server
+        .store
+        .save_overseer(&crate::workflow::overseer::Overseer::new(
+            mine.id(),
+            "目标",
+            "标准",
+            1,
+        ))
+        .unwrap();
+    let (text, _) = call(&h.server, "fay_project", json!({}));
+    assert!(
+        text.contains("path=/projects/site") && text.contains("1 条记忆"),
+        "{text}"
+    );
+    let (text, _) = call(&h.server, "fay_project", json!({"path":"/projects/site"}));
+    assert!(text.contains("接口走 /v3"), "{text}");
+    assert!(call(&h.server, "fay_forget", json!({"id":2})).1);
 }
 
 #[test]

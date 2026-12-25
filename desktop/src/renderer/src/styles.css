@@ -45,14 +45,6 @@
   --ansi-bright-blue: var(--ansi-blue);
   --ansi-bright-magenta: var(--ansi-magenta);
   --ansi-bright-cyan: var(--ansi-cyan);
-  /* 需求面板：会话之间交流的连线颜色，和每个需求水滴的底色 */
-  --h1: #4f7fd9;
-  --h2: #8a63d2;
-  --h3: #1f9d8b;
-  --h4: #c98a16;
-  --h5: #d0577b;
-  --drop-tints: #5b8def, #8a6fe0, #2fa58f, #d39a2a, #d0627f, #6d7bb0;
-  --drop-free: #9a9aa6;
   color-scheme: light;
 }
 
@@ -99,13 +91,6 @@
   --ansi-bright-blue: #8ab6fb;
   --ansi-bright-magenta: #dba6ec;
   --ansi-bright-cyan: #7fd8e3;
-  --h1: #7aa3f0;
-  --h2: #a989ea;
-  --h3: #4cc1ae;
-  --h4: #e2a947;
-  --h5: #e57c9b;
-  --drop-tints: #4c7fe0, #7a5fd6, #2b9a85, #c48a22, #c4566f, #5e6ca3;
-  --drop-free: #6b6b74;
   color-scheme: dark;
 }
 

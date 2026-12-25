@@ -8,14 +8,16 @@ use std::{
     sync::Mutex,
 };
 
-mod board;
 mod history_files;
+mod messages;
 mod overseers;
+mod projects;
 mod slack_follows;
 mod slack_todos;
 mod work_items;
-pub use board::{Channel, Memory, MessageKind, Note};
-pub use work_items::Requirement;
+pub use messages::{Channel, MessageKind};
+pub use projects::{Project, ProjectMemory};
+pub use work_items::Closed;
 
 pub struct Store {
     connection: Mutex<Connection>,
@@ -37,18 +39,19 @@ fn missing_empty_history(task: &Task, has_cached_body: bool) -> bool {
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         fs::create_dir_all(root)?;
-        let connection = Connection::open(root.join("tasks.sqlite3"))?;
+        let mut connection = Connection::open(root.join("tasks.sqlite3"))?;
         connection.busy_timeout(std::time::Duration::from_millis(500))?;
         connection.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT 0);")?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS conversations (task_id TEXT PRIMARY KEY, text TEXT NOT NULL);")?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS transcript_index (task_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);")?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS external_events (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);")?;
         work_items::create_tables(&connection)?;
-        board::create_tables(&connection)?;
+        messages::create_tables(&connection)?;
         history_files::create_tables(&connection)?;
         slack_todos::create_tables(&connection)?;
         slack_follows::create_tables(&connection)?;
         overseers::create_tables(&connection)?;
+        projects::create_tables(&mut connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
             root: root.to_path_buf(),

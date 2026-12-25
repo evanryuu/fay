@@ -47,10 +47,7 @@ fn main() -> anyhow::Result<()> {
             && let Some(hint) =
                 fay::mcp::prompt_hint(std::path::Path::new(&args[2]), &args[3], &payload)
         {
-            println!(
-                "{}",
-                serde_json::json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": hint}})
-            );
+            println!("{hint}");
         }
         return Ok(());
     }
