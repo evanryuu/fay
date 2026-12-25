@@ -1,5 +1,5 @@
 // 图形界面会话的状态：事件和历史记录怎么变成一条条消息，行为由 desktop/test/chat.test.ts 锁住
-import type { ChatEntry, ChatEvent, ChatImage, ChatModel, ChatPatch, ChatSlashCommand } from '@shared/types';
+import type { ChatAgent, ChatEntry, ChatEvent, ChatImage, ChatModel, ChatPatch, ChatSlashCommand } from '@shared/types';
 
 export interface Tool {
   kind: 'tool';
@@ -26,6 +26,8 @@ export interface Chat {
   items: Item[];
   /** 等用户回答的授权请求，先来的排前面 */
   asks: Ask[];
+  /** 这次启动后派出的子 Agent，按派它的那次工具调用编号 */
+  agents: Record<string, ChatAgent>;
   busy: boolean;
   compacting: boolean;
   running: boolean;
@@ -41,6 +43,7 @@ export function newChat(): Chat {
   return {
     items: [],
     asks: [],
+    agents: {},
     busy: false,
     compacting: false,
     running: true,
@@ -149,6 +152,12 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
       const at = last?.kind === 'assistant' && last.streaming ? items.length - 1 : items.length;
       return { ...chat, items: [...items.slice(0, at), { kind: 'notice', tone: 'muted', text: event.text }, ...items.slice(at)] };
     }
+    case 'agent': {
+      const { id, state, activity, tools, ms } = event;
+      const before = chat.agents[id];
+      // 被停止时 CLI 不带用量，留着上一次的
+      return { ...chat, agents: { ...chat.agents, [id]: { state, activity, tools: tools || (before?.tools ?? 0), ms: ms || (before?.ms ?? 0) } } };
+    }
     case 'compacting':
       return { ...chat, busy: true, compacting: true };
     case 'compacted':
@@ -173,14 +182,18 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
   }
 }
 
-/** 界面上的一行：连续的工具调用收成一组 */
-export type Row = { key: string; item: Exclude<Item, Tool> } | { key: string; tools: Tool[] };
+/** 旧版 CLI 里这个工具叫 Task */
+export const isAgent = (tool: Tool) => tool.name === 'Agent' || tool.name === 'Task';
+
+/** 界面上的一行：连续的工具调用收成一组，子 Agent 自己占一行 */
+export type Row = { key: string; item: Exclude<Item, Tool> } | { key: string; tools: Tool[] } | { key: string; agent: Tool };
 
 export function rows(items: Item[]): Row[] {
   const list: Row[] = [];
   items.forEach((item, index) => {
     const last = list[list.length - 1];
     if (item.kind !== 'tool') list.push({ key: String(index), item });
+    else if (isAgent(item)) list.push({ key: String(index), agent: item });
     else if (last && 'tools' in last) last.tools.push(item);
     else list.push({ key: String(index), tools: [item] });
   });

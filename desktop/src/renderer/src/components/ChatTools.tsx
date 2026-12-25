@@ -21,7 +21,7 @@ export function Diff({ lines }: { lines: Line[] }) {
 }
 
 /** 展开时高度平滑变化；收起时内容不留在页面里 */
-function Folding({ open, children }: { open: boolean; children: React.ReactNode }) {
+export function Folding({ open, children }: { open: boolean; children: React.ReactNode }) {
   const [kept, setKept] = useState(open);
   if (open && !kept) setKept(true);
   return (

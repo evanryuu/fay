@@ -86,3 +86,15 @@ test('names starting with the query come first', () => {
   assert.deepEqual(suggest('/', 'co', [command('recompile'), command('compact')], []).map((item) => item.insert), ['/compact ', '/recompile ']);
   assert.deepEqual(suggest('@', 'app', [], ['app/readme.md', 'src/App.tsx']).map((item) => item.insert), ['@src/App.tsx ']);
 });
+
+test('a sub-agent takes its own row between other tool calls', () => {
+  const call = (id: string, name: string): Loose => ({ kind: 'toolUse', id, name, input: {} });
+  const list = rows(play([call('a', 'Read'), call('b', 'Agent'), call('c', 'Agent'), call('d', 'Read')]).items);
+  assert.deepEqual(list.map((row) => ('agent' in row ? row.agent.id : 'tools' in row ? row.tools.map((tool) => tool.id) : row.item.kind)), [['a'], 'b', 'c', ['d']]);
+});
+
+test('a stopped sub-agent keeps the step count it had', () => {
+  const step = (state: 'running' | 'stopped', activity: string, tools: number, ms: number): Loose => ({ kind: 'agent', id: 'b', state, activity, tools, ms });
+  const chat = play([step('running', 'Running tests', 3, 4000), step('stopped', '', 0, 0)]);
+  assert.deepEqual(chat.agents.b, { state: 'stopped', activity: '', tools: 3, ms: 4000 });
+});

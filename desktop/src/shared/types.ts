@@ -77,6 +77,15 @@ export interface ChatSlashCommand {
 /** 改文件的工具带回来的逐行改动，每行以空格、+ 或 - 开头 */
 export type ChatPatch = { oldStart: number; newStart: number; lines: string[] }[];
 
+/** 子 Agent 的进展 */
+export interface ChatAgent {
+  state: 'running' | 'completed' | 'stopped' | 'failed';
+  /** 正在做的那一步，刚启动和结束后是空的 */
+  activity: string;
+  tools: number;
+  ms: number;
+}
+
 export type ChatEvent = { seq: number } & (
   | { kind: 'begin' }
   | { kind: 'ready'; commands: ChatSlashCommand[] | null; models: ChatModel[] | null; mode: string }
@@ -100,6 +109,7 @@ export type ChatEvent = { seq: number } & (
   | { kind: 'permissionCancelled'; request: string }
   | { kind: 'compacting' | 'compacted' | 'reset' }
   | { kind: 'task'; text: string }
+  | ({ kind: 'agent'; id: string } & ChatAgent)
   | { kind: 'turnEnd'; ok: boolean; interrupted: boolean; message: string | null }
   | { kind: 'usage'; used: number; window: number }
   | { kind: 'refused'; message: string }
@@ -469,6 +479,8 @@ export interface FayApi {
   chat(id: string, command: ChatCommand): Promise<void>;
   /** 要先 attach */
   chatHistory(id: string): Promise<ChatEntry[]>;
+  /** 一个子 Agent 到目前为止的对话，toolUse 是派它的那次工具调用；还没有记录时是空数组 */
+  chatAgent(id: string, toolUse: string): Promise<ChatEntry[]>;
   /** 把打开的 Claude 会话换到图形界面或终端，正在进行的这一轮会被打断 */
   switchView(id: string, chat: boolean): Promise<void>;
   /** 新打开的 Claude 会话用图形界面还是终端 */

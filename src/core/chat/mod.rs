@@ -12,7 +12,7 @@ use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
@@ -146,6 +146,15 @@ pub enum ChatEvent {
     Task {
         text: String,
     },
+    /// 子 Agent 的进展，id 是派它的那次工具调用
+    Agent {
+        id: String,
+        state: AgentState,
+        /// 正在做的那一步，CLI 给的说明
+        activity: String,
+        tools: u64,
+        ms: u64,
+    },
     /// 用户执行了 /clear
     Reset,
     TurnEnd {
@@ -166,6 +175,15 @@ pub enum ChatEvent {
         code: Option<i32>,
         stderr: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentState {
+    Running,
+    Completed,
+    Stopped,
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +245,7 @@ struct Shared {
     /// 还在后台跑的命令数；停掉空闲会话前要看它
     background: usize,
     tasks: BackgroundTasks,
+    agents: Agents,
     /// 这一轮还没结束；结束之后才到的「停止」不能算到下一轮头上
     busy: bool,
     interrupting: bool,
@@ -330,7 +349,7 @@ impl ChatSession {
     }
 
     fn receive(&self, value: &Value) {
-        let notice = {
+        let (agent, notice) = {
             let mut shared = self.shared.lock().unwrap();
             if let Some((request, entry)) = pending_request(value) {
                 shared.pending.insert(request, entry);
@@ -367,9 +386,9 @@ impl ChatSession {
                 }
                 _ => {}
             }
-            shared.tasks.notice(value)
+            (shared.agents.progress(value), shared.tasks.notice(value))
         };
-        if let Some(event) = notice {
+        for event in agent.into_iter().chain(notice) {
             self.emit(event);
         }
         if let Some(window) = context_window(value) {
@@ -630,9 +649,9 @@ fn pending_request(value: &Value) -> Option<(String, Pending)> {
     Some((value["request_id"].as_str()?.to_owned(), pending))
 }
 
-/// 主对话派出的后台任务，编号对应描述；前台命令和子 Agent 里的命令也会发完成通知，靠它区分
+/// 主对话派出的后台任务，编号对应描述和是不是子 Agent；前台命令和子 Agent 里的命令也会发完成通知，靠它区分
 #[derive(Default)]
-struct BackgroundTasks(HashMap<String, String>);
+struct BackgroundTasks(HashMap<String, (String, bool)>);
 
 impl BackgroundTasks {
     fn notice(&mut self, value: &Value) -> Option<ChatEvent> {
@@ -640,17 +659,25 @@ impl BackgroundTasks {
             "background_tasks_changed" => {
                 for task in value["tasks"].as_array()? {
                     if task["parent_task_id"].is_null() {
+                        let agent = task["task_type"] == "local_agent";
                         self.0
-                            .insert(text(&task["task_id"]), text(&task["description"]));
+                            .insert(text(&task["task_id"]), (text(&task["description"]), agent));
                     }
                 }
                 None
             }
             "task_notification" => {
-                let description = self.0.remove(value["task_id"].as_str()?)?;
-                // 子 Agent 的 summary 是整篇报告，换成和历史记录里一样的一句话
-                let text = if value["summary_is_report"] == true {
-                    format!("Agent \"{description}\" finished")
+                let (description, agent) = self.0.remove(value["task_id"].as_str()?)?;
+                let ending = match value["status"].as_str() {
+                    Some("completed") => "finished",
+                    Some("failed") => "failed",
+                    _ => "was stopped",
+                };
+                // 子 Agent 的 summary 是整篇报告或 CLI 内部说明，被停止的命令只给一句描述，都换成和历史记录里一样的说法
+                let text = if agent {
+                    format!("Agent \"{description}\" {ending}")
+                } else if value["summary"] == description.as_str() {
+                    format!("Background command \"{description}\" {ending}")
                 } else {
                     text(&value["summary"])
                 };
@@ -661,7 +688,42 @@ impl BackgroundTasks {
     }
 }
 
-/// 一行 stream-json 输出对应的界面事件；子 Agent 内部的消息不展示，它只在主对话里显示成一次工具调用
+/// 正在跑的子 Agent 的任务编号；命令也发同样的事件，靠它区分
+#[derive(Default)]
+struct Agents(HashSet<String>);
+
+impl Agents {
+    fn progress(&mut self, value: &Value) -> Option<ChatEvent> {
+        let task = value["task_id"].as_str()?;
+        let state = match value["subtype"].as_str()? {
+            "task_started" if value["task_type"] == "local_agent" => {
+                self.0.insert(task.to_owned());
+                AgentState::Running
+            }
+            "task_progress" if self.0.contains(task) => AgentState::Running,
+            "task_notification" if self.0.remove(task) => match value["status"].as_str() {
+                Some("completed") => AgentState::Completed,
+                Some("failed") => AgentState::Failed,
+                _ => AgentState::Stopped,
+            },
+            _ => return None,
+        };
+        let activity = if value["subtype"] == "task_progress" {
+            text(&value["description"])
+        } else {
+            String::new()
+        };
+        Some(ChatEvent::Agent {
+            id: text(&value["tool_use_id"]),
+            state,
+            activity,
+            tools: value["usage"]["tool_uses"].as_u64().unwrap_or_default(),
+            ms: value["usage"]["duration_ms"].as_u64().unwrap_or_default(),
+        })
+    }
+}
+
+/// 一行 stream-json 输出对应的界面事件；子 Agent 内部的消息不在这里，展开它时从它自己的记录里读
 fn events(value: &Value) -> Vec<ChatEvent> {
     if !value["parent_tool_use_id"].is_null() {
         return vec![];
