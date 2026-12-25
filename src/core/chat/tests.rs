@@ -1,7 +1,7 @@
 // 样本行取自 CLI 2.1.332 的真实输出，路径和 id 换成了短的假值
 use super::{
-    ChatEvent, Decision, Image, answer_message, events, log::Log, pending_request, transcript,
-    user_message,
+    BackgroundTasks, ChatEvent, Decision, Image, answer_message, events, log::Log, pending_request,
+    transcript, user_message,
 };
 use serde_json::{Value, json};
 
@@ -364,12 +364,28 @@ fn messages_the_system_wraps_in_tags_show_what_the_user_would_recognize() {
 }
 
 #[test]
-fn a_finished_background_task_reports_its_summary() {
-    let line = r#"{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed","summary":"Background command \"等四秒\" completed (exit code 0)"}"#;
+fn only_background_tasks_of_the_main_conversation_report_completion() {
+    let mut tasks = BackgroundTasks::default();
+    let shown: Vec<_> = [
+        r#"{"type":"system","subtype":"task_started","task_id":"f1","is_backgrounded":false}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"f1","output_file":"","summary":"sleep 6; echo main"}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","description":"等四秒"},{"task_id":"a1","description":"查一下"},{"task_id":"s1","description":"子任务","parent_task_id":"a1"}]}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"s1","owned_by_subagent":true,"summary":"Background command \"子任务\" completed (exit code 0)"}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"b1","summary":"Background command \"等四秒\" completed (exit code 0)"}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"a1","summary":"第一行报告\n第二行报告","summary_is_report":true}"#,
+    ]
+    .iter()
+    .filter_map(|line| tasks.notice(&parse(line)))
+    .collect();
     assert_eq!(
-        events(&parse(line)),
-        [ChatEvent::Task {
-            text: "Background command \"等四秒\" completed (exit code 0)".into()
-        }]
+        shown,
+        [
+            ChatEvent::Task {
+                text: "Background command \"等四秒\" completed (exit code 0)".into()
+            },
+            ChatEvent::Task {
+                text: "Agent \"查一下\" finished".into()
+            },
+        ]
     );
 }
