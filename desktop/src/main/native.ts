@@ -54,6 +54,10 @@ export interface NativeFay {
   board(): string;
   slackFollow(id: string): string;
   stopSlackFollow(id: string, channel: string, postedTs: string): void;
+  setOverseer(id: string, goal: string, acceptance: string): void;
+  pauseOverseer(id: string, paused: boolean): void;
+  endOverseer(id: string): void;
+  setOverseerExcluded(id: string, excluded: boolean): void;
   createTopic(title: string, brief: string): string;
   editRequirement(key: string, title: string, brief: string): void;
   archiveTopic(key: string): void;

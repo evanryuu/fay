@@ -275,6 +275,25 @@ export function App() {
         const title = await dialogs.prompt({ title: '重命名会话', label: '会话名称', value: task.title, confirm: '重命名' });
         if (title !== null) fay.rename(task.id, title);
       },
+      oversee: async (task) => {
+        const values = await dialogs.form({
+          title: task.overseer ? '修改总管目标' : '设为总管',
+          fields: [
+            { name: 'goal', label: '目标', value: task.overseer?.goal, rows: 4, required: true },
+            { name: 'acceptance', label: '怎么算完成', value: task.overseer?.acceptance, placeholder: '例如：测试全过，MR 已建好', rows: 3, required: true },
+          ],
+          help: '它会查看并推进和目标有关的所有会话，直到完成或需要你决定。允许它 commit、push 或发消息的话，要在目标里写明。',
+          confirm: task.overseer ? '保存并重新开始' : '开始',
+        });
+        if (!values) return;
+        try {
+          await fay.setOverseer(task.id, values.goal, values.acceptance);
+          // 没在运行的会话叫不醒
+          if (!lookup(task.id)?.running) fay.resume(task.id);
+        } catch (failure) {
+          showError((failure as Error).message);
+        }
+      },
       setPending: (id, pending) => fay.setPending(id, pending),
       resume: (id) => fay.resume(id),
       resumeExternal: async (id) => {

@@ -198,6 +198,10 @@ function registerIpc() {
   handle('board', () => JSON.parse(controller().board()));
   handle('slackFollow', (id: string) => JSON.parse(controller().slackFollow(id)));
   handle('stopSlackFollow', (id: string, channel: string, postedTs: string) => controller().stopSlackFollow(id, channel, postedTs));
+  handle('setOverseer', (id: string, goal: string, acceptance: string) => controller().setOverseer(id, goal, acceptance));
+  handle('pauseOverseer', (id: string, paused: boolean) => controller().pauseOverseer(id, paused));
+  handle('endOverseer', (id: string) => controller().endOverseer(id));
+  handle('setOverseerExcluded', (id: string, excluded: boolean) => controller().setOverseerExcluded(id, excluded));
   handle('createTopic', (title: string, brief: string) => controller().createTopic(title, brief));
   handle('editRequirement', (key: string, title: string, brief: string) => controller().editRequirement(key, title, brief));
   handle('archiveTopic', (key: string) => controller().archiveTopic(key));

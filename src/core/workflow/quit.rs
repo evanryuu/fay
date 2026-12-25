@@ -1,7 +1,7 @@
 //! 退出：确认、停止任务，以及交还后台服务后补写还没处理的 Agent 事件
-use super::Confirmation;
+use super::{Confirmation, overseer};
 use crate::{
-    agent::{self, Envelope},
+    agent::{self, Envelope, Event},
     session::task::{Status, Task},
     storage::store::Store,
 };
@@ -37,21 +37,29 @@ pub fn stop(task: &mut Task) {
 /// 交还事件之后队列里剩下的一条：窗口显示着的会话传 `shown`；窗口里根本没有的（还没来得及显示的子任务）从数据库读出来补写
 pub fn settle(store: &Store, envelope: Envelope, shown: Option<&mut Task>, known: bool) {
     if let Some(task) = shown {
-        agent::apply(task, envelope.event);
+        apply(store, task, envelope.event);
         let _ = store.save(task);
     } else if !known
         && let Ok(Some(mut task)) = store.task(&envelope.task_id)
         && task.accepts_events(envelope.run)
     {
-        agent::apply(&mut task, envelope.event);
+        apply(store, &mut task, envelope.event);
         let _ = store.save(&task);
+    }
+}
+
+fn apply(store: &Store, task: &mut Task, event: Event) {
+    let quiet = overseer::quiet_completion(store, task, &event);
+    agent::apply(task, event);
+    if quiet {
+        task.mark_handled();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{agent::Event, session::task::AgentKind};
+    use crate::session::task::AgentKind;
 
     fn running() -> Task {
         let mut task = Task::new(

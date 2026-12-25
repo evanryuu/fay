@@ -10,6 +10,7 @@ use std::{
 
 mod board;
 mod history_files;
+mod overseers;
 mod slack_follows;
 mod slack_todos;
 mod work_items;
@@ -47,6 +48,7 @@ impl Store {
         history_files::create_tables(&connection)?;
         slack_todos::create_tables(&connection)?;
         slack_follows::create_tables(&connection)?;
+        overseers::create_tables(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
             root: root.to_path_buf(),

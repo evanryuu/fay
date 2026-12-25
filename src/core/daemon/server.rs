@@ -1,6 +1,6 @@
 use super::{
-    Call, Frame, Incoming, Kind, Phase, Progress, Request, TerminalInfo, WireLine, build_id,
-    socket_path,
+    Call, Frame, Incoming, Kind, Phase, Progress, Request, Session, TerminalInfo, WireLine,
+    build_id, socket_path,
 };
 use crate::{
     agent::{self, Envelope, Event},
@@ -9,16 +9,17 @@ use crate::{
         history,
         naming::{conversation_title, directory_conversation},
         search,
-        task::{AgentKind, Status, Task},
+        task::{AgentKind, Status, Task, now_ms},
     },
     storage::store::{MessageKind, Store},
     terminal::{Terminal, TerminalPalette},
     vcs::worktree,
+    workflow::overseer,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     os::{
@@ -91,6 +92,8 @@ struct Entry {
     phase: Phase,
     /// 用户在窗口里往输入框打过字、还没按回车：可能有没发出的草稿
     typed: Option<Instant>,
+    /// 这一轮 CLI 报过事件，说明启动时的信任、恢复这类菜单已经过去
+    ready: bool,
     agent: AgentKind,
 }
 
@@ -106,6 +109,8 @@ struct State {
     next: u64,
     owner: Option<Weak<Connection>>,
     connections: usize,
+    /// 会话最近一次停下来的时间和状态，又跑起来就去掉；总管靠它知道上次叫醒之后谁停了
+    stopped: BTreeMap<String, (i64, Phase)>,
 }
 
 struct Daemon {
@@ -154,6 +159,15 @@ pub fn serve(root: &Path) -> Result<()> {
     thread::spawn(move || sweeper.exit_when_idle(&path, lock));
     let watcher = daemon.clone();
     thread::spawn(move || watcher.watch_slack());
+    let overseer = daemon.clone();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(2));
+            if let Err(error) = overseer.wake_overseers(now_ms()) {
+                eprintln!("无法叫醒总管：{error:#}");
+            }
+        }
+    });
     // 第一次读 shell 的 PATH 要等 shell 启动完，提前读好，开第一个会话时就不用等
     thread::spawn(crate::shell_env::path);
     for stream in listener.incoming() {
@@ -187,13 +201,34 @@ impl Daemon {
     /// 持有状态锁再转发或写库：窗口 Release 的回复一定排在之前转发给它的事件后面
     fn dispatch(&self, envelope: Envelope) {
         let mut state = self.state.lock().unwrap();
+        let mut moved = None;
         for entry in state.terminals.values_mut() {
             if entry.kind == Kind::Agent
                 && entry.task_id == envelope.task_id
                 && entry.run == envelope.run
             {
-                entry.phase = entry.phase.after(&envelope.event);
+                entry.ready |= !matches!(
+                    envelope.event,
+                    Event::LinksChanged | Event::History(_) | Event::Exited(_)
+                );
+                let before = entry.phase;
+                entry.phase = before.after(&envelope.event);
+                if entry.phase != before {
+                    moved = Some(entry.phase);
+                }
             }
+        }
+        match moved {
+            // 用户自己按 Esc 打断的不算停下来，总管不该马上又把它推起来
+            Some(Phase::Starting | Phase::Running | Phase::Idle) => {
+                state.stopped.remove(&envelope.task_id);
+            }
+            Some(phase) => {
+                state
+                    .stopped
+                    .insert(envelope.task_id.clone(), (now_ms(), phase));
+            }
+            None => {}
         }
         self.changed.notify_all();
         if let Some(owner) = state.owner.as_ref().and_then(Weak::upgrade)
@@ -208,7 +243,11 @@ impl Daemon {
             let Some(mut task) = task.filter(|task| task.accepts_events(envelope.run)) else {
                 return Ok(());
             };
+            let quiet = overseer::quiet_completion(&self.store, &task, &envelope.event);
             agent::apply(&mut task, envelope.event);
+            if quiet {
+                task.mark_handled();
+            }
             self.store.save(&task)
         });
         if let Err(error) = result {
@@ -237,27 +276,194 @@ impl Daemon {
 
     /// 和 Send 一样粘贴再回车，但只在会话停在输入框、用户最近没打字时送：干活时会打断它，等授权时的回车会被当成「同意」，草稿会被一起发出去
     fn deliver(&self, task: &str, text: &str) -> bool {
+        self.try_deliver(task, text).is_ok()
+    }
+
+    /// 送不进去时错误里说明原因
+    fn try_deliver(&self, task: &str, text: &str) -> Result<()> {
         let (terminal, before) = {
             let mut state = self.state.lock().unwrap();
-            let Some(entry) = latest_agent(&mut state, task).filter(|entry| {
-                !entry.terminal.closed()
-                    && matches!(entry.phase, Phase::Idle | Phase::Completed | Phase::Failed)
-                    && entry.typed.is_none_or(|at| at.elapsed() >= DRAFT_GRACE)
-            }) else {
-                return false;
-            };
+            let entry = latest_agent(&mut state, task)
+                .filter(|entry| !entry.terminal.closed())
+                .context("这个会话没有在运行，要请用户在 Fay 里打开它")?;
+            match entry.phase {
+                Phase::Idle | Phase::Completed | Phase::Failed => {}
+                Phase::Waiting => bail!("这个会话在等授权或等选择，只能由用户在 Fay 里处理"),
+                _ => bail!("这个会话正在干活，等它停下来再发"),
+            }
+            ensure!(
+                entry.typed.is_none_or(|at| at.elapsed() >= DRAFT_GRACE),
+                "用户刚在这个会话的输入框里打了字还没发出，先不打扰"
+            );
             let before = entry.phase;
             entry.phase = Phase::Running;
             (entry.terminal.clone(), before)
         };
-        if terminal.paste(text).is_ok() && terminal.write(b"\r").is_ok() {
-            return true;
-        }
-        let mut state = self.state.lock().unwrap();
-        if let Some(entry) = latest_agent(&mut state, task) {
+        let written = terminal.paste(text).and_then(|()| terminal.write(b"\r"));
+        if written.is_err()
+            && let Some(entry) = latest_agent(&mut self.state.lock().unwrap(), task)
+        {
             entry.phase = before;
         }
-        false
+        written
+    }
+
+    /// 总管的消息有很多行，会话也可能刚被恢复，所以还要等 CLI 真正能收粘贴
+    fn deliver_when_ready(&self, task: &str, text: &str) -> Result<()> {
+        ensure!(
+            latest_agent(&mut self.state.lock().unwrap(), task).is_none_or(|entry| entry
+                .terminal
+                .closed()
+                || ((entry.ready || entry.agent != AgentKind::Claude)
+                    && entry.terminal.bracketed_paste())),
+            "这个会话还在启动，等一会儿再发"
+        );
+        self.try_deliver(task, text)
+    }
+
+    /// 目标没完成的总管，在有会话停下来或到了定时检查的时候叫醒；它忙着或没在运行时下次再试
+    fn wake_overseers(&self, now_ms: i64) -> Result<()> {
+        let all = self.store.overseers()?;
+        if !all.iter().any(|lead| lead.active()) {
+            return Ok(());
+        }
+        let excluded = self.store.overseer_excluded()?;
+        for lead in all.iter().filter(|lead| lead.active()) {
+            if self
+                .store
+                .task(&lead.task_id)?
+                .is_none_or(|task| task.is_archived())
+            {
+                self.store.delete_overseer(&lead.task_id)?;
+                continue;
+            }
+            // 新目标和「继续推进」后的第一次叫醒要看全部会话，不列之前停下来的
+            let stopped: Vec<(String, Phase)> = if lead.last_wake_ms == 0 {
+                Vec::new()
+            } else {
+                let mut state = self.state.lock().unwrap();
+                let candidates: Vec<(String, Phase)> = state
+                    .stopped
+                    .iter()
+                    .filter(|(id, (at, _))| {
+                        *at > lead.last_wake_ms
+                            && !excluded.contains(*id)
+                            && !all
+                                .iter()
+                                .any(|other| other.active() && other.task_id == **id)
+                    })
+                    .map(|(id, (_, phase))| (id.clone(), *phase))
+                    .collect();
+                // 送消息时直接改成运行中、不经过事件，所以还要看它现在是不是又跑起来了
+                candidates
+                    .into_iter()
+                    .filter(|(id, _)| {
+                        latest_agent(&mut state, id).is_none_or(|entry| entry.phase.settled())
+                    })
+                    .collect()
+            };
+            let mut named = Vec::new();
+            for (id, phase) in stopped {
+                if let Some(task) = self.store.task(&id)?.filter(|task| !task.is_archived()) {
+                    named.push((id, task.title().to_owned(), phase));
+                }
+            }
+            let Some(wake) = lead.due(now_ms, !named.is_empty()) else {
+                continue;
+            };
+            if self
+                .deliver_when_ready(&lead.task_id, &overseer::wake_text(lead, &wake, &named))
+                .is_ok()
+            {
+                self.store
+                    .update_overseer(&lead.task_id, |lead| lead.woken(&wake, now_ms))?;
+                self.dispatch(Envelope {
+                    task_id: lead.task_id.clone(),
+                    run: 0,
+                    event: Event::LinksChanged,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 总管发的消息：只在对方停在输入框时送，用户设成「总管别管」的和其他总管不送
+    fn relay(&self, from: &str, to: &str, text: &str) -> Result<()> {
+        ensure!(from != to, "不能给自己发消息");
+        ensure!(
+            !self.store.overseer_excluded()?.contains(to),
+            "用户把这个会话设成了「总管别管」，不要动它"
+        );
+        ensure!(
+            !self.is_overseer(to)?,
+            "这个会话也是总管，两个总管不能互相推进"
+        );
+        let title = self
+            .store
+            .task(from)?
+            .map(|task| task.title().to_owned())
+            .unwrap_or_default();
+        self.deliver_when_ready(to, &overseer::relay_text(&title, text))
+    }
+
+    fn is_overseer(&self, task: &str) -> Result<bool> {
+        Ok(self.store.overseer(task)?.is_some_and(|lead| lead.active()))
+    }
+
+    fn sessions(&self, from: &str) -> Result<Vec<Session>> {
+        /// 没在运行的会话只列最近一周有动静的，导入的历史会话有几百个
+        const RECENT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+        const REPLY_CHARS: usize = 200;
+        let mut hidden: BTreeSet<String> = self.store.overseer_excluded()?;
+        hidden.insert(from.to_owned());
+        hidden.extend(
+            self.store
+                .overseers()?
+                .into_iter()
+                .filter(|lead| lead.active())
+                .map(|lead| lead.task_id),
+        );
+        let requirements: HashMap<String, String> = self.store.assignments()?.into_iter().collect();
+        let since = now_ms() - RECENT_MS;
+        let mut found = Vec::new();
+        for task in self.store.load_snapshot()? {
+            if task.is_archived() || hidden.contains(task.id()) {
+                continue;
+            }
+            let live = latest_agent(&mut self.state.lock().unwrap(), task.id())
+                .filter(|entry| !entry.terminal.closed())
+                .map(|entry| entry.phase);
+            if live.is_none() && task.last_activity_ms() < since {
+                continue;
+            }
+            let requirement = requirements.get(task.id()).map(|key| {
+                crate::tracker::ItemRef::parse_key(key)
+                    .and_then(|item| self.store.memory(&item).ok().flatten())
+                    .map_or_else(|| key.clone(), |memory| memory.title)
+            });
+            // 会话记录可能有几十 MB，读它的时候不能拿着状态锁
+            let reply = live
+                .and_then(|_| search::last_reply(&self.root, &task).ok().flatten())
+                .map(|reply| reply.chars().take(REPLY_CHARS).collect());
+            found.push(Session {
+                task_id: task.id().to_owned(),
+                title: task.title().to_owned(),
+                phase: live.unwrap_or(Phase::Exited),
+                running: live.is_some(),
+                directory: task.worktree().to_path_buf(),
+                last_activity_ms: task.last_activity_ms(),
+                parent: task.parent().map(str::to_owned),
+                requirement,
+                reply,
+            });
+        }
+        found.sort_by_key(|session| {
+            (
+                !session.running,
+                std::cmp::Reverse(session.last_activity_ms),
+            )
+        });
+        Ok(found)
     }
 
     fn note_input(&self, terminal: u64, input: Input) {
@@ -639,6 +845,18 @@ impl Daemon {
             } => json!(self.spawn(&parent, &prompt, title.as_deref(), in_place)?),
             Request::Send { task, text, from } => {
                 ensure!(!text.trim().is_empty(), "要发给子任务的内容是空的");
+                if let Some(from) = &from
+                    && let Some(lead) = self.store.overseer(from)?
+                    && lead.state != overseer::State::Done
+                {
+                    ensure!(
+                        lead.active(),
+                        "总管已经停下，不能再推进其他会话。用户要求继续时，先调用 fay_oversee 重新登记"
+                    );
+                    self.relay(from, &task, &text)?;
+                    self.record_message(from, &task, MessageKind::Send, &text);
+                    return Ok(Value::Null);
+                }
                 let terminal = {
                     let mut state = self.state.lock().unwrap();
                     let entry = latest_agent(&mut state, &task)
@@ -682,6 +900,7 @@ impl Daemon {
                 progress.reply = search::last_reply(&self.root, &task).ok().flatten();
                 json!(progress)
             }
+            Request::Sessions { from } => json!(self.sessions(&from)?),
             Request::Children { parent } => {
                 let children = self.store.children(&parent)?;
                 let mut state = self.state.lock().unwrap();
@@ -819,6 +1038,7 @@ impl Daemon {
                 watchers: Vec::new(),
                 phase,
                 typed: None,
+                ready: false,
                 agent: AgentKind::default(),
             },
         );

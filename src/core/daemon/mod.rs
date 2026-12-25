@@ -77,6 +77,18 @@ impl Phase {
         !matches!(self, Self::Starting | Self::Running)
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "正在启动",
+            Self::Running => "运行中",
+            Self::Idle => "停在输入框",
+            Self::Waiting => "等授权或等选择",
+            Self::Completed => "完成了一轮",
+            Self::Failed => "出错停下",
+            Self::Exited => "没有在运行",
+        }
+    }
+
     /// 和 agent::apply 推进会话状态的规则一致：已经完成的一轮不会因为终端响铃退回等待
     fn after(self, event: &Event) -> Self {
         match event {
@@ -99,6 +111,25 @@ pub struct Progress {
     pub task_id: String,
     pub title: String,
     pub phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+}
+
+/// 总管看到的一个会话
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Session {
+    pub task_id: String,
+    pub title: String,
+    pub phase: Phase,
+    /// 终端活着，可以给它发消息
+    pub running: bool,
+    pub directory: PathBuf,
+    pub last_activity_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement: Option<String>,
+    /// 最近一条回复的开头，只有在运行的会话才读
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
 }
@@ -347,6 +378,10 @@ enum Request {
     },
     Children {
         parent: String,
+    },
+    /// 除了 `from` 自己、其他总管和用户设成「总管别管」的，列出在运行的和最近有动静的会话
+    Sessions {
+        from: String,
     },
 }
 
