@@ -73,18 +73,39 @@ test('a finished background task shows as one line, not as something the user sa
   assert.deepEqual(typing.items, [...expected, { kind: 'assistant', text: '好的', streaming: false }]);
 });
 
-test('a slash completes only at the start and an at-sign after a space', () => {
-  assert.deepEqual(typing('/com', 4), { sign: '/', query: 'com', from: 0 });
-  assert.equal(typing('看 /com', 6), null);
-  assert.equal(typing('/compact now', 12), null);
-  assert.deepEqual(typing('看 @src/a', 8), { sign: '@', query: 'src/a', from: 2 });
+test('a slash completes anywhere a word can start, but not inside paths', () => {
+  assert.deepEqual(typing('/com', 4), { sign: '/', query: 'com', from: 0, leading: true });
+  assert.deepEqual(typing('看 /com', 6), { sign: '/', query: 'com', from: 2, leading: false });
+  assert.deepEqual(typing('请用/com', 6), { sign: '/', query: 'com', from: 2, leading: false });
+  assert.deepEqual(typing('第一行\n/com', 8), { sign: '/', query: 'com', from: 4, leading: false });
+  for (const text of ['/compact now', 'src/com', '看 /tmp/com', '~/com', 'https://com', '1/2', '</com']) assert.equal(typing(text, text.length), null, text);
+});
+
+test('an at-sign completes after a space', () => {
+  assert.deepEqual(typing('看 @src/a', 8), { sign: '@', query: 'src/a', from: 2, leading: false });
   assert.equal(typing('a@b.com', 7), null);
 });
 
+const command = (name: string, more = {}) => ({ name, description: '', argumentHint: '', ...more });
+const inserts = (text: string, commands = [command('')], files: string[] = []) => suggest(typing(text, text.length)!, commands, files).map((item) => item.insert);
+
 test('names starting with the query come first', () => {
-  const command = (name: string) => ({ name, description: '', argumentHint: '' });
-  assert.deepEqual(suggest('/', 'co', [command('recompile'), command('compact')], []).map((item) => item.insert), ['/compact ', '/recompile ']);
-  assert.deepEqual(suggest('@', 'app', [], ['app/readme.md', 'src/App.tsx']).map((item) => item.insert), ['@src/App.tsx ']);
+  assert.deepEqual(inserts('/co', [command('recompile'), command('compact')]), ['/compact ', '/recompile ']);
+  assert.deepEqual(inserts('/review', [command('review-expert'), command('review')]), ['/review ', '/review-expert ']);
+  assert.deepEqual(inserts('@app', [], ['app/readme.md', 'src/App.tsx']), ['@src/App.tsx ']);
+});
+
+test('only skills are offered in the middle of a sentence, claude ignores its own commands there', () => {
+  const commands = [command('compact', { builtin: true }), command('code-review', { builtin: true, menuDescription: 'Review' }), command('commit')];
+  assert.deepEqual(inserts('/co', commands), ['/compact ', '/code-review ', '/commit ']);
+  assert.deepEqual(inserts('改完 /co', commands), ['/code-review ', '/commit ']);
+});
+
+test('running shells go away when claude exits', () => {
+  const shell = { id: 'b1', toolUse: 't1', description: '跑服务', startedMs: 1 };
+  const chat = play([{ kind: 'shells', running: [shell] }]);
+  assert.deepEqual(chat.shells, [shell]);
+  assert.deepEqual(play([{ kind: 'exited', code: 0, stderr: '' }], chat).shells, []);
 });
 
 test('a sub-agent takes its own row between other tool calls', () => {

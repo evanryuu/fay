@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
@@ -25,6 +25,8 @@ use std::{
 
 /// 工具结果只留开头这么多字，够界面折叠展示；完整内容在 Claude 自己的会话记录里
 const RESULT_KEEP: usize = 4000;
+/// 后台 shell 的输出只看末尾这么多字节
+const OUTPUT_KEEP: u64 = 16_000;
 /// 进程异常退出时给用户看的 stderr 末尾字节数
 const STDERR_KEEP: usize = 4000;
 /// 关闭会话时先等 claude 自己收尾，超过这么久再强制结束
@@ -155,6 +157,10 @@ pub enum ChatEvent {
         tools: u64,
         ms: u64,
     },
+    /// 此刻在后台运行的全部 shell，有变化就整份重发
+    Shells {
+        running: Vec<Shell>,
+    },
     /// 用户执行了 /clear
     Reset,
     TurnEnd {
@@ -175,6 +181,18 @@ pub enum ChatEvent {
         code: Option<i32>,
         stderr: String,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shell {
+    pub id: String,
+    /// 启动它的那次工具调用
+    pub tool_use: String,
+    pub description: String,
+    pub started_ms: u64,
+    /// CLI 把输出写在这个文件里
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -219,6 +237,10 @@ pub enum ChatCommand {
         message: Option<String>,
     },
     Interrupt,
+    /// 停掉一个后台 shell
+    StopShell {
+        id: String,
+    },
     Model {
         model: String,
     },
@@ -246,6 +268,7 @@ struct Shared {
     background: usize,
     tasks: BackgroundTasks,
     agents: Agents,
+    shells: Shells,
     /// 这一轮还没结束；结束之后才到的「停止」不能算到下一轮头上
     busy: bool,
     interrupting: bool,
@@ -349,7 +372,7 @@ impl ChatSession {
     }
 
     fn receive(&self, value: &Value) {
-        let (agent, notice) = {
+        let (agent, shells, notice) = {
             let mut shared = self.shared.lock().unwrap();
             if let Some((request, entry)) = pending_request(value) {
                 shared.pending.insert(request, entry);
@@ -386,9 +409,13 @@ impl ChatSession {
                 }
                 _ => {}
             }
-            (shared.agents.progress(value), shared.tasks.notice(value))
+            (
+                shared.agents.progress(value),
+                shared.shells.changed(value),
+                shared.tasks.notice(value),
+            )
         };
-        for event in agent.into_iter().chain(notice) {
+        for event in agent.into_iter().chain(shells).chain(notice) {
             self.emit(event);
         }
         if let Some(window) = context_window(value) {
@@ -455,6 +482,9 @@ impl ChatSession {
                 shared.interrupting = shared.busy;
                 drop(shared);
                 self.control("interrupt", json!({ "subtype": "interrupt" }))
+            }
+            ChatCommand::StopShell { id } => {
+                self.control("stop", json!({ "subtype": "stop_task", "task_id": id }))
             }
             ChatCommand::Model { model } => {
                 self.control("model", json!({ "subtype": "set_model", "model": model }))
@@ -721,6 +751,63 @@ impl Agents {
             ms: value["usage"]["duration_ms"].as_u64().unwrap_or_default(),
         })
     }
+}
+
+/// 正在后台运行的 shell，包括子 Agent 启动的；子 Agent 本身有卡片，不算在内
+#[derive(Default)]
+struct Shells(Vec<Shell>);
+
+impl Shells {
+    fn changed(&mut self, value: &Value) -> Option<ChatEvent> {
+        let before = self.0.clone();
+        let started = value["subtype"] == "task_started";
+        if value["subtype"] == "background_tasks_changed" {
+            self.0 = blocks(&value["tasks"])
+                .filter(|task| task["task_type"] != "local_agent")
+                .map(|task| {
+                    let id = text(&task["task_id"]);
+                    let known = before.iter().find(|shell| shell.id == id);
+                    known.cloned().unwrap_or_else(|| Shell {
+                        id,
+                        description: text(&task["description"]),
+                        started_ms: task["start_time"].as_u64().unwrap_or_default(),
+                        ..Shell::default()
+                    })
+                })
+                .collect();
+        } else if let Some(id) = value["task_id"].as_str().filter(|_| started)
+            && let Some(shell) = self.0.iter_mut().find(|shell| shell.id == id)
+        {
+            shell.tool_use = text(&value["tool_use_id"]);
+        } else if let Some(id) = value["tool_use_result"]["backgroundTaskId"].as_str()
+            && let Some(shell) = self.0.iter_mut().find(|shell| shell.id == id)
+        {
+            let path = value["tool_use_result"]["backgroundOutputPath"].as_str();
+            shell.output = path.map(PathBuf::from);
+        }
+        (self.0 != before).then(|| ChatEvent::Shells {
+            running: self.0.clone(),
+        })
+    }
+}
+
+/// 后台 shell 目前输出的末尾一段；还没有输出时是空的
+pub fn shell_output(path: &Path) -> Result<String> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let skipped = file.metadata()?.len().saturating_sub(OUTPUT_KEEP);
+    file.seek(SeekFrom::Start(skipped))?;
+    let mut bytes = vec![];
+    file.take(OUTPUT_KEEP).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // 从中间截开的那一行不完整，去掉
+    Ok(match text.split_once('\n') {
+        Some((_, rest)) if skipped > 0 => rest.to_owned(),
+        _ => text,
+    })
 }
 
 /// 一行 stream-json 输出对应的界面事件；子 Agent 内部的消息不在这里，展开它时从它自己的记录里读

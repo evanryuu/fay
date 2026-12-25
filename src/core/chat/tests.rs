@@ -1,7 +1,7 @@
 // 样本行取自 CLI 2.1.332 的真实输出，路径和 id 换成了短的假值
 use super::{
-    AgentState, Agents, BackgroundTasks, ChatEvent, Decision, Image, answer_message, events,
-    log::Log, pending_request, transcript, user_message,
+    AgentState, Agents, BackgroundTasks, ChatEvent, Decision, Image, Shell, Shells, answer_message,
+    events, log::Log, pending_request, shell_output, transcript, user_message,
 };
 use serde_json::{Value, json};
 
@@ -477,4 +477,63 @@ fn a_sub_agent_conversation_is_found_by_the_tool_call_that_started_it() {
         ]
     );
     assert_eq!(transcript::read_agent(&files, "toolu_none").unwrap(), []);
+}
+
+#[test]
+fn running_shells_are_listed_with_where_their_output_goes_until_they_end() {
+    let mut shells = Shells::default();
+    let list = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"数数","start_time":5},{"task_id":"a1","task_type":"local_agent","description":"查一下","start_time":6}]}"#;
+    let shown: Vec<_> = [
+        list,
+        r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"toolu_1"}"#,
+        r#"{"type":"user","tool_use_result":{"backgroundTaskId":"b1","backgroundOutputPath":"/tmp/b1.output"}}"#,
+        // 没有变化时不重复发，已经知道的输出位置也不能丢
+        list,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
+    ]
+    .iter()
+    .filter_map(|line| shells.changed(&parse(line)))
+    .collect();
+    let shell = |tool: &str, output: Option<&str>| ChatEvent::Shells {
+        running: vec![Shell {
+            id: "b1".into(),
+            tool_use: tool.into(),
+            description: "数数".into(),
+            started_ms: 5,
+            output: output.map(Into::into),
+        }],
+    };
+    assert_eq!(
+        shown,
+        [
+            shell("", None),
+            shell("toolu_1", None),
+            shell("toolu_1", Some("/tmp/b1.output")),
+            ChatEvent::Shells { running: vec![] },
+        ]
+    );
+    let mut log = Log::default();
+    log.push(&shown[2]);
+    log.push(&ChatEvent::Text {
+        text: "\"shells\"".into(),
+    });
+    assert_eq!(
+        log.shells()[0].output.as_deref(),
+        Some("/tmp/b1.output".as_ref())
+    );
+    log.push(&shown[3]);
+    assert!(log.shells().is_empty());
+}
+
+#[test]
+fn a_long_shell_output_shows_its_last_whole_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b1.output");
+    assert_eq!(shell_output(&path).unwrap(), "");
+    std::fs::write(&path, "一\n二").unwrap();
+    assert_eq!(shell_output(&path).unwrap(), "一\n二");
+    let lines: String = (0..5000).map(|n| format!("第 {n} 行\n")).collect();
+    std::fs::write(&path, lines).unwrap();
+    let shown = shell_output(&path).unwrap();
+    assert!(shown.starts_with("第 ") && shown.ends_with("第 4999 行\n") && shown.len() <= 16_000);
 }

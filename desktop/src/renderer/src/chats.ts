@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { ChatCommand, ChatEvent, ChatImage } from '@shared/types';
 import { fay } from './api';
 import { apply, fromHistory, newChat, type Chat, type Item } from './chat';
@@ -113,6 +113,38 @@ export function useChat(id: string, run: number | null): { chat: Chat | null; fa
   });
   const failure = useSyncExternalStore(subscribe, () => entries.get(id)?.failure ?? null);
   return { chat, failure };
+}
+
+/** 展开着的子 Agent 和 shell 每隔这么久读一次新内容 */
+const REFRESH = 1000;
+
+/** 反复读一份还在变的内容；key 变了就重新读 */
+export function useRefreshed<T>(key: string, running: boolean, read: () => Promise<T>): { value: T | null; failure: string | null } {
+  const [value, setValue] = useState<T | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+    // 结束通知比最后几行内容先到，停下后还要再读一次
+    const load = async (again: boolean) => {
+      try {
+        const loaded = await read();
+        if (closed) return;
+        setValue(loaded);
+        setFailure(null);
+      } catch (error) {
+        if (closed) return;
+        setFailure((error as Error).message);
+      }
+      if (again) timer = setTimeout(() => load(running), REFRESH);
+    };
+    load(true);
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+    };
+  }, [key, running]);
+  return { value, failure };
 }
 
 export const send = (id: string, command: ChatCommand) => fay.chat(id, command);

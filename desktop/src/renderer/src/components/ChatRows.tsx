@@ -1,8 +1,9 @@
-import { createContext, memo, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createContext, memo, useContext, useLayoutEffect, useRef, useState } from 'react';
 import { Bot, ChevronRight } from 'lucide-react';
 import type { ChatAgent, ChatImage } from '@shared/types';
 import { fay } from '../api';
 import { fromHistory, rows, type Item, type Row, type Tool } from '../chat';
+import * as chats from '../chats';
 import { str } from '../tools';
 import { ChatMarkdown, CopyButton } from './ChatMarkdown';
 import { Folding, ToolGroup } from './ChatTools';
@@ -87,40 +88,9 @@ export function duration(seconds: number): string {
 /** 子 Agent 所在的会话、已知的进展，和 Claude 是不是还在运行 */
 export const Agents = createContext<{ id: string; known: Record<string, ChatAgent>; running: boolean }>({ id: '', known: {}, running: false });
 
-/** 展开着的子 Agent 每隔这么久读一次新内容 */
-const REFRESH = 1000;
-
-function useAgentItems(id: string, toolUse: string, running: boolean) {
-  const [items, setItems] = useState<Item[] | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let closed = false;
-    // 结束通知比最后几行记录先到，停下后还要再读一次
-    const load = async (again: boolean) => {
-      try {
-        const loaded = fromHistory(await fay.chatAgent(id, toolUse));
-        if (closed) return;
-        setItems(loaded);
-        setFailure(null);
-      } catch (error) {
-        if (closed) return;
-        setFailure((error as Error).message);
-      }
-      if (again) timer = setTimeout(() => load(running), REFRESH);
-    };
-    load(true);
-    return () => {
-      closed = true;
-      clearTimeout(timer);
-    };
-  }, [id, toolUse, running]);
-  return { items, failure };
-}
-
 function AgentSteps({ tool, running }: { tool: Tool; running: boolean }) {
   const { id } = useContext(Agents);
-  const { items, failure } = useAgentItems(id, tool.id, running);
+  const { value: items, failure } = chats.useRefreshed(`${id}:${tool.id}`, running, async () => fromHistory(await fay.chatAgent(id, tool.id)));
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(running);
   useLayoutEffect(() => {

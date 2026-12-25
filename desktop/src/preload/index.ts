@@ -65,6 +65,7 @@ const api: FayApi = {
   finishQuit: (stopAgents) => ipcRenderer.send('finishQuit', stopAgents),
   chat: (id, command) => call('chat', id, command),
   chatHistory: (id) => call('chatHistory', id),
+  chatShell: (id, shell) => call('chatShell', id, shell),
   chatAgent: (id, toolUse) => call('chatAgent', id, toolUse),
   switchView: (id, chat) => call('switchView', id, chat),
   chatView: () => call('chatView'),

@@ -1,5 +1,5 @@
 // 图形界面会话的状态：事件和历史记录怎么变成一条条消息，行为由 desktop/test/chat.test.ts 锁住
-import type { ChatAgent, ChatEntry, ChatEvent, ChatImage, ChatModel, ChatPatch, ChatSlashCommand } from '@shared/types';
+import type { ChatAgent, ChatEntry, ChatEvent, ChatImage, ChatModel, ChatPatch, ChatShell, ChatSlashCommand } from '@shared/types';
 
 export interface Tool {
   kind: 'tool';
@@ -28,6 +28,7 @@ export interface Chat {
   asks: Ask[];
   /** 这次启动后派出的子 Agent，按派它的那次工具调用编号 */
   agents: Record<string, ChatAgent>;
+  shells: ChatShell[];
   busy: boolean;
   compacting: boolean;
   running: boolean;
@@ -44,6 +45,7 @@ export function newChat(): Chat {
     items: [],
     asks: [],
     agents: {},
+    shells: [],
     busy: false,
     compacting: false,
     running: true,
@@ -152,6 +154,8 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
       const at = last?.kind === 'assistant' && last.streaming ? items.length - 1 : items.length;
       return { ...chat, items: [...items.slice(0, at), { kind: 'notice', tone: 'muted', text: event.text }, ...items.slice(at)] };
     }
+    case 'shells':
+      return { ...chat, shells: event.running };
     case 'agent': {
       const { id, state, activity, tools, ms } = event;
       const before = chat.agents[id];
@@ -173,7 +177,7 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
       return { ...ended, items: settle(items) };
     }
     case 'exited': {
-      const ended = { ...chat, busy: false, compacting: false, running: false, asks: [] };
+      const ended = { ...chat, busy: false, compacting: false, running: false, asks: [], shells: [] };
       // 用户关掉会话也会走到这里，那时没有错误输出，不提示
       const detail = event.stderr.trim();
       if (!detail || event.code === 0 || event.code === null) return { ...ended, items: settle(items) };
@@ -207,27 +211,43 @@ export interface Suggestion {
   hint: string;
 }
 
-/** 正在输入的 / 命令或 @ 文件名；from 是它在文字里的起点 */
-export function typing(text: string, caret: number): { sign: '/' | '@'; query: string; from: number } | null {
+export interface Token {
+  sign: '/' | '@';
+  query: string;
+  /** 它在文字里的起点 */
+  from: number;
+  /** 前面没有别的字；CLI 自带的命令只有写在最前面才会执行 */
+  leading: boolean;
+}
+
+/** 正在输入的 / 命令或 @ 文件名；/ 前面可以直接是汉字，但路径、网址和 1/2 里的不算 */
+export function typing(text: string, caret: number): Token | null {
   const before = text.slice(0, caret);
-  const slash = /^\/([^\s/]*)$/.exec(before);
-  if (slash) return { sign: '/', query: slash[1]!, from: 0 };
+  const slash = /(?:^|[^\w/:.~<)-])\/([^\s/]*)$/.exec(before);
+  if (slash) {
+    const from = caret - slash[1]!.length - 1;
+    return { sign: '/', query: slash[1]!, from, leading: before.slice(0, from).trim() === '' };
+  }
   const at = /(?:^|\s)@([^\s@]*)$/.exec(before);
-  return at ? { sign: '@', query: at[1]!, from: caret - at[1]!.length - 1 } : null;
+  return at ? { sign: '@', query: at[1]!, from: caret - at[1]!.length - 1, leading: false } : null;
 }
 
 const LIMIT = 50;
 
-/** 名字以输入开头的排前面，其次是中间包含的 */
+/** 名字和输入一样的排最前，其次是以输入开头的，再是中间包含的 */
 function ranked<T>(list: T[], query: string, name: (item: T) => string): T[] {
   const lower = query.toLowerCase();
   const at = (item: T) => name(item).toLowerCase().indexOf(lower);
-  return [...list.filter((item) => at(item) === 0), ...list.filter((item) => at(item) > 0)].slice(0, LIMIT);
+  const same = (item: T) => name(item).toLowerCase() === lower;
+  return [...list.filter(same), ...list.filter((item) => at(item) === 0 && !same(item)), ...list.filter((item) => at(item) > 0)].slice(0, LIMIT);
 }
 
-export function suggest(sign: '/' | '@', query: string, commands: ChatSlashCommand[], files: string[]): Suggestion[] {
+/** 写在句子中间时 Claude 也会照着用的：技能和自定义命令 */
+const isSkill = (command: ChatSlashCommand) => !command.builtin || Boolean(command.menuDescription || command.source);
+
+export function suggest({ sign, query, leading }: Token, commands: ChatSlashCommand[], files: string[]): Suggestion[] {
   if (sign === '/') {
-    return ranked(commands, query, (command) => command.name).map((command) => ({
+    return ranked(leading ? commands : commands.filter(isSkill), query, (command) => command.name).map((command) => ({
       insert: `/${command.name} `,
       label: `/${command.name}${command.argumentHint ? ` ${command.argumentHint}` : ''}`,
       hint: command.description,
