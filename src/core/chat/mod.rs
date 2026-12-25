@@ -12,7 +12,7 @@ use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::process::CommandExt,
@@ -20,11 +20,13 @@ use std::{
     process::{ChildStdin, Command, Stdio},
     sync::{Arc, Condvar, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// 工具结果只留开头这么多字，够界面折叠展示；完整内容在 Claude 自己的会话记录里
 const RESULT_KEEP: usize = 4000;
+/// 子 Agent 的步骤说明和结论最多这么多字
+const BRIEF_KEEP: usize = 200;
 /// 后台 shell 的输出只看末尾这么多字节
 const OUTPUT_KEEP: u64 = 16_000;
 /// 进程异常退出时给用户看的 stderr 末尾字节数
@@ -151,11 +153,27 @@ pub enum ChatEvent {
     /// 子 Agent 的进展，id 是派它的那次工具调用
     Agent {
         id: String,
+        /// CLI 给的任务编号，单独停掉它时用
+        task: String,
         state: AgentState,
-        /// 正在做的那一步，CLI 给的说明
-        activity: String,
-        tools: u64,
+        started_ms: u64,
         ms: u64,
+        tools: u64,
+        tokens: u64,
+        /// 结束时它最后说的那句话的开头
+        result: String,
+    },
+    /// 子 Agent 开始了一步，agent 是派它的那次工具调用
+    AgentStep {
+        agent: String,
+        id: String,
+        name: String,
+        input: Value,
+    },
+    AgentStepEnd {
+        agent: String,
+        id: String,
+        error: bool,
     },
     /// 此刻在后台运行的全部 shell，有变化就整份重发
     Shells {
@@ -237,7 +255,7 @@ pub enum ChatCommand {
         message: Option<String>,
     },
     Interrupt,
-    /// 停掉一个后台 shell
+    /// 停掉一个后台 shell 或子 Agent
     StopShell {
         id: String,
     },
@@ -372,7 +390,7 @@ impl ChatSession {
     }
 
     fn receive(&self, value: &Value) {
-        let (agent, shells, notice) = {
+        let (agents, shells, notice) = {
             let mut shared = self.shared.lock().unwrap();
             if let Some((request, entry)) = pending_request(value) {
                 shared.pending.insert(request, entry);
@@ -410,12 +428,12 @@ impl ChatSession {
                 _ => {}
             }
             (
-                shared.agents.progress(value),
+                shared.agents.observe(value),
                 shared.shells.changed(value),
                 shared.tasks.notice(value),
             )
         };
-        for event in agent.into_iter().chain(shells).chain(notice) {
+        for event in agents.into_iter().chain(shells).chain(notice) {
             self.emit(event);
         }
         if let Some(window) = context_window(value) {
@@ -718,39 +736,122 @@ impl BackgroundTasks {
     }
 }
 
-/// 正在跑的子 Agent 的任务编号；命令也发同样的事件，靠它区分
+/// 正在跑的子 Agent；命令也发同样的任务事件，靠它区分
 #[derive(Default)]
-struct Agents(HashSet<String>);
+struct Agents {
+    /// 任务编号对应启动时间
+    running: HashMap<String, u64>,
+    /// 派它的工具调用编号对应它最近说的一句话，结束时当作结论
+    said: HashMap<String, String>,
+}
 
 impl Agents {
+    fn observe(&mut self, value: &Value) -> Vec<ChatEvent> {
+        match value["parent_tool_use_id"].as_str() {
+            Some(agent) => self.steps(agent, value),
+            None => self.progress(value).into_iter().collect(),
+        }
+    }
+
+    /// 子 Agent 自己的消息：每次工具调用算一步
+    fn steps(&mut self, agent: &str, value: &Value) -> Vec<ChatEvent> {
+        let mut events = vec![];
+        for block in blocks(&value["message"]["content"]) {
+            match (value["type"].as_str(), block["type"].as_str()) {
+                (Some("assistant"), Some("text")) => self.say(agent, &block["text"]),
+                // 后台子 Agent 用这个工具交最终报告
+                (Some("assistant"), Some("tool_use")) if block["name"] == "SubagentHandback" => {
+                    self.say(agent, &block["input"]["message"])
+                }
+                (Some("assistant"), Some("tool_use")) => events.push(ChatEvent::AgentStep {
+                    agent: agent.to_owned(),
+                    id: text(&block["id"]),
+                    name: text(&block["name"]),
+                    input: brief(&block["input"]),
+                }),
+                (Some("user"), Some("tool_result")) => events.push(ChatEvent::AgentStepEnd {
+                    agent: agent.to_owned(),
+                    id: text(&block["tool_use_id"]),
+                    error: block["is_error"] == true,
+                }),
+                _ => {}
+            }
+        }
+        events
+    }
+
+    fn say(&mut self, agent: &str, message: &Value) {
+        let line = message
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                line.trim_start_matches(['#', '-', '>', ' '])
+                    .replace(['*', '`'], "")
+            })
+            .map(|line| line.trim().to_owned())
+            // 以冒号结尾的只是引出下文，不是结论
+            .find(|line| !line.is_empty() && !line.ends_with([':', '：']));
+        if let Some(line) = line {
+            self.said.insert(agent.to_owned(), clip(&line, BRIEF_KEEP));
+        }
+    }
+
     fn progress(&mut self, value: &Value) -> Option<ChatEvent> {
         let task = value["task_id"].as_str()?;
-        let state = match value["subtype"].as_str()? {
+        let id = text(&value["tool_use_id"]);
+        let (state, started_ms) = match value["subtype"].as_str()? {
             "task_started" if value["task_type"] == "local_agent" => {
-                self.0.insert(task.to_owned());
-                AgentState::Running
+                let now = now_ms();
+                self.running.insert(task.to_owned(), now);
+                (AgentState::Running, now)
             }
-            "task_progress" if self.0.contains(task) => AgentState::Running,
-            "task_notification" if self.0.remove(task) => match value["status"].as_str() {
-                Some("completed") => AgentState::Completed,
-                Some("failed") => AgentState::Failed,
-                _ => AgentState::Stopped,
-            },
+            "task_progress" => (AgentState::Running, *self.running.get(task)?),
+            "task_notification" => {
+                let started = self.running.remove(task)?;
+                let state = match value["status"].as_str() {
+                    Some("completed") => AgentState::Completed,
+                    Some("failed") => AgentState::Failed,
+                    _ => AgentState::Stopped,
+                };
+                (state, started)
+            }
             _ => return None,
         };
-        let activity = if value["subtype"] == "task_progress" {
-            text(&value["description"])
-        } else {
-            String::new()
+        let result = match state {
+            AgentState::Running => String::new(),
+            _ => self.said.remove(&id).unwrap_or_default(),
         };
+        let usage = &value["usage"];
         Some(ChatEvent::Agent {
-            id: text(&value["tool_use_id"]),
+            id,
+            task: task.to_owned(),
             state,
-            activity,
-            tools: value["usage"]["tool_uses"].as_u64().unwrap_or_default(),
-            ms: value["usage"]["duration_ms"].as_u64().unwrap_or_default(),
+            started_ms,
+            // 被停止时 CLI 不带用量
+            ms: usage["duration_ms"]
+                .as_u64()
+                .unwrap_or_else(|| now_ms().saturating_sub(started_ms)),
+            tools: usage["tool_uses"].as_u64().unwrap_or_default(),
+            tokens: usage["total_tokens"].as_u64().unwrap_or_default(),
+            result,
         })
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+}
+
+/// 步骤说明只用得上几个短参数，整份写入内容这类长文字不必推给窗口
+fn brief(input: &Value) -> Value {
+    let fields = input.as_object().into_iter().flatten();
+    fields
+        .filter_map(|(key, value)| Some((key.clone(), clip(value.as_str()?, BRIEF_KEEP).into())))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// 正在后台运行的 shell，包括子 Agent 启动的；子 Agent 本身有卡片，不算在内
@@ -970,11 +1071,11 @@ pub(crate) fn result_text(content: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
     };
-    clip(&full)
+    clip(&full, RESULT_KEEP)
 }
 
-fn clip(text: &str) -> String {
-    match text.char_indices().nth(RESULT_KEEP) {
+fn clip(text: &str, keep: usize) -> String {
+    match text.char_indices().nth(keep) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
     }
