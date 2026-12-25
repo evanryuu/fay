@@ -104,7 +104,7 @@ function Hire({ snapshot, executable, form, setForm }: { snapshot: Snapshot; exe
       await fay.checkOverseer();
       const cli = executable || (await fay.discover('Claude'));
       if (!cli) throw new Error('没有找到 Claude Code，总管要用它来运行');
-      const id = await fay.startInDirectory(directory, 'Claude', cli);
+      const id = await fay.startInDirectory(directory, 'Claude', cli, true);
       fay.rename(id, '总管');
       await fay.setOverseer(id, goal, acceptance);
       setForm(() => EMPTY_HIRE);

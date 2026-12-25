@@ -202,7 +202,10 @@ fn claude_transcripts(root: &Path, task: &Task) -> Result<Vec<PathBuf>> {
             }
         }
     }
-    let projects = home("CLAUDE_CONFIG_DIR", ".claude").join("projects");
+    let projects = task
+        .agent_home()
+        .map_or_else(|| home("CLAUDE_CONFIG_DIR", ".claude"), Path::to_path_buf)
+        .join("projects");
     if !projects.exists() {
         return Ok(vec![]);
     }

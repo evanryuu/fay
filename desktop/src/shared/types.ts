@@ -33,6 +33,8 @@ export interface Conversation {
   running: boolean;
   /** 接着一个终端，进程退出后也保留最后的画面 */
   attached: boolean;
+  /** 这一轮用图形界面打开，不是终端；此时 attach 拿到的是一行一条 JSON 的 ChatEvent */
+  chat: boolean;
   /** 第几轮终端；重新启动 CLI 后变化，界面要换一个新的 xterm */
   run: number | null;
   /** 工作目录终端开着 */
@@ -48,6 +50,76 @@ export interface Conversation {
   /** 用户设成「总管别管」 */
   overseerExcluded?: boolean;
 }
+
+/** 下面几个和 src/core/chat 里的同名类型一一对应 */
+export interface ChatImage {
+  mediaType: string;
+  /** base64 */
+  data: string;
+}
+
+export type ChatDecision = 'allow' | 'allowForSession' | 'deny';
+
+export interface ChatModel {
+  value: string;
+  resolvedModel?: string;
+  displayName: string;
+  description?: string;
+  supportedEffortLevels?: string[];
+}
+
+export interface ChatSlashCommand {
+  name: string;
+  description: string;
+  argumentHint: string;
+}
+
+/** 改文件的工具带回来的逐行改动，每行以空格、+ 或 - 开头 */
+export type ChatPatch = { oldStart: number; newStart: number; lines: string[] }[];
+
+export type ChatEvent = { seq: number } & (
+  | { kind: 'begin' }
+  | { kind: 'ready'; commands: ChatSlashCommand[] | null; models: ChatModel[] | null; mode: string }
+  | { kind: 'user'; text: string; images: ChatImage[] }
+  | { kind: 'started'; session: string; model: string; mode: string }
+  | { kind: 'model'; model: string; effort: string | null }
+  | { kind: 'mode'; mode: string }
+  | { kind: 'textDelta' | 'text' | 'thinking'; text: string }
+  | { kind: 'toolUse'; id: string; name: string; input: Record<string, unknown> }
+  | { kind: 'toolResult'; id: string; error: boolean; text: string; patch: ChatPatch | null }
+  | {
+      kind: 'permission';
+      request: string;
+      toolUse: string;
+      tool: string;
+      description: string;
+      input: Record<string, unknown>;
+      canRemember: boolean;
+    }
+  | { kind: 'answered'; request: string; decision: ChatDecision; message: string | null }
+  | { kind: 'permissionCancelled'; request: string }
+  | { kind: 'compacting' | 'compacted' | 'reset' }
+  | { kind: 'turnEnd'; ok: boolean; interrupted: boolean; message: string | null }
+  | { kind: 'usage'; used: number; window: number }
+  | { kind: 'refused'; message: string }
+  | { kind: 'exited'; code: number | null; stderr: string }
+);
+
+/** 启动之前的对话，从 Claude 的会话记录里读出来 */
+export type ChatEntry =
+  | { kind: 'user'; text: string; images: ChatImage[] }
+  | { kind: 'assistant'; text: string }
+  | { kind: 'thinking'; text: string }
+  | { kind: 'tool'; id: string; name: string; input: Record<string, unknown>; result: string | null; error: boolean; patch: ChatPatch | null }
+  | { kind: 'interrupted' | 'compacted' };
+
+export type ChatCommand =
+  | { kind: 'send'; text: string; images: ChatImage[] }
+  | { kind: 'answer'; request: string; decision: ChatDecision; input?: Record<string, unknown>; message?: string }
+  | { kind: 'interrupt' }
+  | { kind: 'model'; model: string }
+  | { kind: 'effort'; effort: string }
+  | { kind: 'mode'; mode: string };
 
 /** 字段和 src/core/workflow/overseer.rs 的 Overseer 对应 */
 export interface Overseer {
@@ -356,7 +428,8 @@ export interface FayApi {
   create(draft: Draft, variant?: number): Promise<string>;
   /** 表单不完整时返回哪一栏、怎么说；field 为 executable 时要展开高级设置 */
   checkDraft(draft: Draft): Promise<{ field: 'repository' | 'prompt' | 'executable'; message: string } | null>;
-  startInDirectory(directory: string, agent: AgentKind, executable: string): Promise<string>;
+  /** terminal 为 true 时不管设置，一定用终端 */
+  startInDirectory(directory: string, agent: AgentKind, executable: string, terminal?: boolean): Promise<string>;
   discover(agent: AgentKind): Promise<string | null>;
   transcript(id: string): Promise<string>;
   /** 会话里提过的 MR / PR，最近的在前 */
@@ -390,6 +463,15 @@ export interface FayApi {
   moveToProject(id: string, path: string | null): Promise<void>;
   quitConfirmation(stopAgents: boolean): Promise<Confirmation>;
   finishQuit(stopAgents: boolean): void;
+  /** 会话还没运行、授权请求已经结束这类情况会抛出原因 */
+  chat(id: string, command: ChatCommand): Promise<void>;
+  /** 要先 attach */
+  chatHistory(id: string): Promise<ChatEntry[]>;
+  /** 把打开的 Claude 会话换到图形界面或终端，正在进行的这一轮会被打断 */
+  switchView(id: string, chat: boolean): Promise<void>;
+  /** 新打开的 Claude 会话用图形界面还是终端 */
+  chatView(): Promise<boolean>;
+  setChatView(chat: boolean): Promise<void>;
   appearance(): Promise<Appearance>;
   setAppearance(value: Appearance): Promise<void>;
   pickDirectory(title: string): Promise<string | null>;

@@ -1,6 +1,6 @@
 # fay
 
-A macOS workspace that embeds the original Claude Code, Codex and pi terminal interfaces in persistent PTYs. It does not implement their chat APIs. The core, background service and command line are Rust (`src/core`, `src/app/main.rs`); the window is an Electron app (`desktop/`) that talks to the core through a native Node module (`crates/fay-node`).
+A macOS workspace that embeds the original Claude Code, Codex and pi terminal interfaces in persistent PTYs, and can show Claude Code conversations as a chat instead (see “Graphical conversations”). The core, background service and command line are Rust (`src/core`, `src/app/main.rs`); the window is an Electron app (`desktop/`) that talks to the core through a native Node module (`crates/fay-node`).
 
 - Click the + beside a project to start an interactive CLI immediately in that project directory, without creating a worktree. Ask the Agent to create a worktree when needed. Form-based tasks can still create a managed worktree; imported conversations resume in their original directory.
 - Press Command-N (or “新会话” in the sidebar), describe the task, and start. Conversation names come from the first task line; optional names, starting refs and CLI paths live behind the settings button in the task box.
@@ -58,6 +58,12 @@ There is no tab strip: the sidebar is the only conversation list. Lists follow e
 Hover a conversation and click the pin button, or choose “置顶” in its menu, to move it out of “会话” into “置顶”; it stays listed under its project. Pinned and recent rows are one line with the project name at the end; the last activity time is in the row tooltip. Drag them, or use “上移” and “下移” in their context menu, to change the order; Command-1 to Command-9 open the first nine. Archived conversations are not shown there. Control-Tab switches to the previously viewed conversation; keep Control held and press Tab again to go further back, and Control-Shift-Tab goes forward.
 
 A conversation's CLI keeps running after you switch away. A conversation that is neither pinned nor selected and has sat idle at its prompt for 30 minutes has its CLI stopped to save memory; opening it again resumes the CLI. Use archive or completion to stop and archive a task.
+
+## Graphical conversations
+
+Claude Code conversations can be shown as a chat instead of the CLI's terminal screen. Choose “Claude 会话界面” → “图形界面” in the sidebar settings menu; it applies to conversations opened from then on (the default is the terminal). To change one open conversation, use “切换到图形界面” or “切换到终端” in its “⋯” menu while it is not working; the same Claude session continues in the other view. The overseer, Codex and pi always use the terminal.
+
+The chat runs the installed `claude` command in its stream-json mode, so sign-in, settings, hooks, MCP servers and session history are the CLI's own. Permission requests, questions and plans appear as a card above the message box: Command-Return allows once, and typing a message instead refuses with that text as the reason. Escape stops the current reply. Type `/` for commands and `@` for files, and paste or drop images. Terminal-only commands (such as `/login`) need the terminal view. In this mode the CLI does not show its “Trust this folder?” question, so open a repository you do not trust yet in the terminal view first.
 
 ## CLI requirements
 

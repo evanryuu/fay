@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ContextMenu, DropdownMenu } from 'radix-ui';
 import {
   Archive,
@@ -691,12 +691,21 @@ const APPEARANCES: { key: Appearance; label: string }[] = [
   { key: 'dark', label: '深色' },
 ];
 
+const VIEWS = [
+  { key: 'chat', label: '图形界面' },
+  { key: 'terminal', label: '终端' },
+];
+
 function SettingsMenu(props: { snapshot: Snapshot; appearance: Appearance; setAppearance(value: Appearance): void }) {
   const actions = useActions();
   const importing = props.snapshot.importing;
+  const [chat, setChat] = useState(false);
+  useEffect(() => {
+    fay.chatView().then(setChat, () => {});
+  }, []);
   return (
     <DropdownMenu.Root>
-      <Tip text="同步、外部 Claude Code 和外观">
+      <Tip text="同步、外部 Claude Code、会话界面和外观">
         <DropdownMenu.Trigger asChild>
           <Button size="sm" aria-label="设置" className="aspect-square px-0">
             <Settings2 className="size-4" />
@@ -721,6 +730,26 @@ function SettingsMenu(props: { snapshot: Snapshot; appearance: Appearance; setAp
           <DropdownMenu.Item className={menuItem} disabled={props.snapshot.external.changing} onSelect={actions.externalSettings}>
             {props.snapshot.external.label}
           </DropdownMenu.Item>
+          <DropdownMenu.Separator className={menuSeparator} />
+          <DropdownMenu.Label className={menuLabel}>Claude 会话界面</DropdownMenu.Label>
+          <DropdownMenu.RadioGroup
+            value={chat ? 'chat' : 'terminal'}
+            onValueChange={(value) => {
+              const next = value === 'chat';
+              fay
+                .setChatView(next)
+                .then(() => setChat(next))
+                .catch((error: Error) => actions.showError(error.message));
+            }}
+          >
+            {VIEWS.map((item) => (
+              <DropdownMenu.RadioItem key={item.key} value={item.key} className={menuItem}>
+                <span className="w-3 text-center">{(chat ? 'chat' : 'terminal') === item.key ? '✓' : ''}</span>
+                {item.label}
+              </DropdownMenu.RadioItem>
+            ))}
+          </DropdownMenu.RadioGroup>
+          <div className="max-w-52 px-2 pb-1 text-xs text-muted-foreground">对之后打开的会话生效；已经开着的，在会话的「⋯」菜单里切换</div>
           <DropdownMenu.Separator className={menuSeparator} />
           <DropdownMenu.Label className={menuLabel}>外观</DropdownMenu.Label>
           <DropdownMenu.RadioGroup

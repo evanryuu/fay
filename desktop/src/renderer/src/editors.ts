@@ -1,11 +1,7 @@
 import { basicSetup } from 'codemirror';
 import { Compartment, EditorState, type Extension } from '@codemirror/state';
 import { EditorView, placeholder } from '@codemirror/view';
-import { StreamLanguage } from '@codemirror/language';
-import { rust } from '@codemirror/lang-rust';
-import { javascript } from '@codemirror/lang-javascript';
-import { markdown } from '@codemirror/lang-markdown';
-import { toml } from '@codemirror/legacy-modes/mode/toml';
+import { languageNamed } from './languages';
 
 /** 一个会话的编辑器；切走时只把元素摘下来，撤销历史留着 */
 interface Entry {
@@ -25,11 +21,7 @@ const editable = new Compartment();
 /** 只给这几种文件上色，其余按纯文本显示 */
 function languageFor(relative: string): Extension {
   const extension = relative.split('.').pop() ?? '';
-  if (extension === 'rs') return rust();
-  if (extension === 'ts' || extension === 'tsx') return javascript({ typescript: true, jsx: extension === 'tsx' });
-  if (extension === 'toml') return StreamLanguage.define(toml);
-  if (extension === 'md') return markdown();
-  return [];
+  return (['rs', 'ts', 'tsx', 'toml', 'md'].includes(extension) && languageNamed(extension)) || [];
 }
 
 const theme = EditorView.theme({

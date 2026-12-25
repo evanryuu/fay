@@ -1,5 +1,6 @@
 @import 'tailwindcss';
 @import '@xterm/xterm/css/xterm.css';
+@import './chat.css';
 
 /* 浅色和深色共用一套中性色；终端调色板也从这里取 */
 :root {

@@ -3,6 +3,7 @@ import { MessageSquarePlus, MessageSquareText, RefreshCw, X } from 'lucide-react
 import { toast } from 'sonner';
 import type { ChangedFile, Changes, Conversation, DiffLine, FileDiff } from '@shared/types';
 import { fay } from '../api';
+import * as chats from '../chats';
 import * as terminals from '../terminals';
 import { Split } from './Split';
 import { useTurnEnded } from './turns';
@@ -357,7 +358,7 @@ export function ReviewPanel({ task }: { task: Conversation }) {
 
   const canSend = task.attached && task.running;
   const send = () => {
-    if (!terminals.pasteInto(id, compose(notes))) return;
+    if (!(task.chat ? chats.insert(id, compose(notes)) : terminals.pasteInto(id, compose(notes)))) return;
     setNotes([]);
     toast.success(`已把 ${notes.length} 条意见填进 Agent 输入框`, { description: '检查后按回车发送' });
   };

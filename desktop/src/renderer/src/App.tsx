@@ -4,6 +4,7 @@ import { ActionsContext, TodosContext, type Actions } from './actions';
 import { fay } from './api';
 import { archiving, useChannels, useDarkMode, useMinuteClock, useSnapshot, useTodos } from './store';
 import * as editors from './editors';
+import * as chats from './chats';
 import * as terminals from './terminals';
 import { Banner } from './components/Banner';
 import { ConversationPage, type Panels } from './components/ConversationPage';
@@ -107,6 +108,7 @@ export function App() {
     }
     if (snapshot?.overseer?.attached) keep.add(snapshot.overseer.id);
     terminals.forget(keep);
+    chats.forget(new Set(tasks.filter((task) => task.attached && task.chat).map((task) => task.id)));
     editors.forget(new Set(tasks.filter((task) => !task.archived).map((task) => task.id)));
   }, [tasks, snapshot?.overseer]);
 
@@ -362,7 +364,8 @@ export function App() {
       hideTerminal: (id) => {
         setPanels((all) => ({ ...all, [id]: { ...(all[id] ?? CLOSED), terminal: false } }));
         // 隐藏的终端仍持有焦点时快捷键会落空，把焦点交还给 Agent 终端
-        terminals.focus(id);
+        if (lookup(id)?.chat) chats.focus(id);
+        else terminals.focus(id);
       },
       toggleTerminal: async (id) => {
         const task = lookup(id);

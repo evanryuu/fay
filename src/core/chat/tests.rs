@@ -1,0 +1,318 @@
+// 样本行取自 CLI 2.1.332 的真实输出，路径和 id 换成了短的假值
+use super::{
+    ChatEvent, Decision, Image, answer_message, events, log::Log, pending_request, transcript,
+    user_message,
+};
+use serde_json::{Value, json};
+
+fn parse(line: &str) -> Value {
+    serde_json::from_str(line).unwrap()
+}
+
+const PERMISSION: &str = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"/work/hello.txt","content":"hi."},"description":"hello.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"toolu_1"}}"#;
+
+#[test]
+fn a_session_start_reports_its_id_and_model() {
+    let line = r#"{"type":"system","subtype":"init","session_id":"s-1","model":"claude-haiku-4-5","cwd":"/work","permissionMode":"default"}"#;
+    assert_eq!(
+        events(&parse(line)),
+        [ChatEvent::Started {
+            session: "s-1".into(),
+            model: "claude-haiku-4-5".into(),
+            mode: "default".into(),
+        }]
+    );
+}
+
+#[test]
+fn only_text_pieces_stream_and_thinking_or_tool_input_pieces_are_hidden() {
+    let text = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"done"}},"parent_tool_use_id":null}"#;
+    let thinking = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}},"parent_tool_use_id":null}"#;
+    let tool_input = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}"#;
+    assert_eq!(
+        events(&parse(text)),
+        [ChatEvent::TextDelta {
+            text: "done".into()
+        }]
+    );
+    assert!(events(&parse(thinking)).is_empty());
+    assert!(events(&parse(tool_input)).is_empty());
+}
+
+#[test]
+fn a_finished_reply_shows_its_text_and_tool_calls_but_not_its_thinking() {
+    let line = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"x"},{"type":"text","text":"好的"},{"type":"tool_use","id":"toolu_1","name":"Write","input":{"file_path":"/work/hello.txt"}}]},"parent_tool_use_id":null}"#;
+    assert_eq!(
+        events(&parse(line)),
+        [
+            ChatEvent::Text {
+                text: "好的".into()
+            },
+            ChatEvent::ToolUse {
+                id: "toolu_1".into(),
+                name: "Write".into(),
+                input: json!({ "file_path": "/work/hello.txt" }),
+            },
+        ]
+    );
+}
+
+#[test]
+fn tool_results_arrive_as_strings_or_text_parts() {
+    let plain = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"File created successfully"}]},"parent_tool_use_id":null}"#;
+    let parts = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_2","type":"tool_result","is_error":true,"content":[{"type":"text","text":"a"},{"type":"image"},{"type":"text","text":"b"}]}]},"parent_tool_use_id":null}"#;
+    assert_eq!(
+        events(&parse(plain)),
+        [ChatEvent::ToolResult {
+            id: "toolu_1".into(),
+            error: false,
+            text: "File created successfully".into(),
+            patch: Value::Null,
+        }]
+    );
+    assert_eq!(
+        events(&parse(parts)),
+        [ChatEvent::ToolResult {
+            id: "toolu_2".into(),
+            error: true,
+            text: "a\nb".into(),
+            patch: Value::Null,
+        }]
+    );
+}
+
+#[test]
+fn messages_inside_a_sub_agent_are_not_shown() {
+    let line = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"inner"}]},"parent_tool_use_id":"toolu_task"}"#;
+    assert!(events(&parse(line)).is_empty());
+}
+
+#[test]
+fn a_permission_request_says_which_tool_and_whether_it_can_be_remembered() {
+    assert_eq!(
+        events(&parse(PERMISSION)),
+        [ChatEvent::Permission {
+            request: "req-1".into(),
+            tool_use: "toolu_1".into(),
+            tool: "Write".into(),
+            description: "hello.txt".into(),
+            input: json!({ "file_path": "/work/hello.txt", "content": "hi." }),
+            can_remember: true,
+        }]
+    );
+}
+
+#[test]
+fn a_withdrawn_permission_request_is_reported() {
+    let line = r#"{"type":"control_cancel_request","request_id":"req-1"}"#;
+    assert_eq!(
+        events(&parse(line)),
+        [ChatEvent::PermissionCancelled {
+            request: "req-1".into()
+        }]
+    );
+}
+
+#[test]
+fn answers_send_back_the_input_and_only_remembering_sends_the_suggestions() {
+    let (request, pending) = pending_request(&parse(PERMISSION)).unwrap();
+    assert_eq!(request, "req-1");
+    let input = json!({ "file_path": "/work/hello.txt", "content": "hi." });
+    let response =
+        |decision| answer_message(&request, decision, &pending, None)["response"].clone();
+    assert_eq!(
+        response(Decision::Allow),
+        json!({ "subtype": "success", "request_id": "req-1", "response": { "behavior": "allow", "updatedInput": input } })
+    );
+    assert_eq!(
+        response(Decision::AllowForSession)["response"]["updatedPermissions"],
+        json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }])
+    );
+    assert_eq!(response(Decision::Deny)["response"]["behavior"], "deny");
+}
+
+#[test]
+fn remembering_a_command_lasts_only_for_this_conversation() {
+    let line = r#"{"type":"control_request","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"npm test"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"npm test"}],"behavior":"allow","destination":"localSettings"},{"type":"addDirectories","directories":["/work"],"destination":"localSettings"}]}}"#;
+    let (request, pending) = pending_request(&parse(line)).unwrap();
+    let message = answer_message(&request, Decision::AllowForSession, &pending, None);
+    let updates = &message["response"]["response"]["updatedPermissions"];
+    assert_eq!(updates.as_array().unwrap().len(), 2);
+    for update in updates.as_array().unwrap() {
+        assert_eq!(update["destination"], "session");
+    }
+    assert_eq!(updates[0]["rules"][0]["ruleContent"], "npm test");
+}
+
+#[test]
+fn a_turn_ends_ok_interrupted_or_with_the_error_text() {
+    let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","terminal_reason":"completed"}"#;
+    let interrupted = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming"}"#;
+    let failed = r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}"#;
+    assert_eq!(
+        events(&parse(ok)),
+        [ChatEvent::TurnEnd {
+            ok: true,
+            interrupted: false,
+            message: None
+        }]
+    );
+    assert_eq!(
+        events(&parse(interrupted)),
+        [ChatEvent::TurnEnd {
+            ok: false,
+            interrupted: true,
+            message: None
+        }]
+    );
+    assert_eq!(
+        events(&parse(failed)),
+        [ChatEvent::TurnEnd {
+            ok: false,
+            interrupted: false,
+            message: Some("Not logged in · Please run /login".into()),
+        }]
+    );
+}
+
+#[test]
+fn a_sent_message_is_one_user_line() {
+    assert_eq!(
+        user_message("你好", &[]),
+        json!({ "type": "user", "message": { "role": "user", "content": "你好" } })
+    );
+}
+
+#[test]
+fn events_reach_the_interface_with_camel_case_fields() {
+    let event = ChatEvent::Permission {
+        request: "r".into(),
+        tool_use: "t".into(),
+        tool: "Bash".into(),
+        description: String::new(),
+        input: json!({}),
+        can_remember: false,
+    };
+    let value = serde_json::to_value(event).unwrap();
+    assert_eq!(value["kind"], "permission");
+    assert_eq!(value["canRemember"], false);
+}
+
+#[test]
+fn long_tool_results_are_cut_without_splitting_a_character() {
+    let long = "字".repeat(super::RESULT_KEEP + 10);
+    let clipped = super::result_text(&json!(long));
+    assert_eq!(clipped.chars().count(), super::RESULT_KEEP + 1);
+    assert!(clipped.ends_with('…'));
+}
+
+#[test]
+fn a_saved_conversation_becomes_questions_answers_and_tool_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s-1.jsonl");
+    let lines = [
+        r#"{"type":"queue-operation","operation":"enqueue","sessionId":"s-1","content":"写个文件"}"#,
+        r#"{"type":"user","sessionId":"s-1","isSidechain":false,"message":{"role":"user","content":"写个文件"}}"#,
+        r#"{"type":"user","sessionId":"s-1","isMeta":true,"message":{"role":"user","content":"系统插入的提醒"}}"#,
+        r#"{"type":"user","sessionId":"s-1","message":{"role":"user","content":"<command-name>/clear</command-name>"}}"#,
+        r#"{"type":"assistant","sessionId":"s-1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"…"}]}}"#,
+        r#"{"type":"assistant","sessionId":"s-1","message":{"role":"assistant","content":[{"type":"text","text":"好的"}]}}"#,
+        r#"{"type":"assistant","sessionId":"s-1","message":{"role":"assistant","content":[{"type":"text","text":"马上写"}]}}"#,
+        r#"{"type":"assistant","sessionId":"s-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Write","input":{"file_path":"/work/a.txt"}}]}}"#,
+        r#"{"type":"user","sessionId":"s-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"File created"}]}}"#,
+        r#"{"type":"assistant","sessionId":"s-1","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"子 Agent 的话"}]}}"#,
+        r#"{"type":"assistant","sessionId":"other","message":{"role":"assistant","content":[{"type":"text","text":"别的会话"}]}}"#,
+        r#"{"type":"user","sessionId":"s-1","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#,
+        r#"{"type":"user","sessionId":"s-1","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation"}}"#,
+        r#"{"type":"user","sessionId":"s-1","message":{"role":"user","content":"<bash-input>ls</bash-input>"}}"#,
+        "not json",
+    ];
+    let saved = lines.join("\n") + "\n";
+    let bytes = saved.len() as u64;
+    // 启动之后追加的内容会作为事件出现，不能再从记录里读一遍
+    let later =
+        r#"{"type":"user","sessionId":"s-1","message":{"role":"user","content":"后来的话"}}"#;
+    std::fs::write(&path, saved + later).unwrap();
+    assert_eq!(
+        transcript::read(&path, "s-1", bytes).unwrap(),
+        [
+            transcript::Entry::User {
+                text: "写个文件".into(),
+                images: vec![]
+            },
+            transcript::Entry::Thinking { text: "…".into() },
+            transcript::Entry::Assistant {
+                text: "好的\n\n马上写".into()
+            },
+            transcript::Entry::Tool {
+                id: "toolu_1".into(),
+                name: "Write".into(),
+                input: json!({ "file_path": "/work/a.txt" }),
+                result: Some("File created".into()),
+                error: false,
+                patch: Value::Null,
+            },
+            transcript::Entry::Interrupted,
+        ]
+    );
+}
+
+#[test]
+fn a_message_with_a_picture_sends_the_picture_before_the_text() {
+    let image = Image {
+        media_type: "image/png".into(),
+        data: "AAAA".into(),
+    };
+    assert_eq!(
+        user_message("看图", &[image])["message"]["content"],
+        json!([
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } },
+            { "type": "text", "text": "看图" },
+        ])
+    );
+}
+
+#[test]
+fn a_replay_keeps_the_finished_text_and_the_pieces_of_an_interrupted_one() {
+    let mut log = Log::default();
+    let piece = |text: &str| ChatEvent::TextDelta { text: text.into() };
+    log.push(&piece("好"));
+    log.push(&piece("的"));
+    log.push(&ChatEvent::Text {
+        text: "好的".into(),
+    });
+    log.push(&piece("没说完"));
+    log.push(&ChatEvent::TurnEnd {
+        ok: false,
+        interrupted: true,
+        message: None,
+    });
+    log.push(&ChatEvent::Text {
+        text: "下一轮".into(),
+    });
+    let replay = String::from_utf8(log.replay()).unwrap();
+    let lines: Vec<Value> = replay.lines().map(parse).collect();
+    let shown: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            (
+                line["seq"].as_u64().unwrap(),
+                line["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(shown, [(2, "好的"), (3, "没说完"), (4, ""), (5, "下一轮")]);
+}
+
+#[test]
+fn a_model_change_reply_does_not_touch_the_permission_mode() {
+    let model = r#"{"type":"control_response","response":{"subtype":"success","request_id":"fay-model-3","response":{"model":"claude-haiku-4-5"}}}"#;
+    assert_eq!(events(&parse(model)), []);
+    let mode = r#"{"type":"control_response","response":{"subtype":"success","request_id":"fay-mode-4","response":{"mode":"plan"}}}"#;
+    assert_eq!(
+        events(&parse(mode)),
+        [ChatEvent::Mode {
+            mode: "plan".into()
+        }]
+    );
+}

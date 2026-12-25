@@ -10,6 +10,7 @@ import * as editors from '../editors';
 import * as terminals from '../terminals';
 import { ago } from '../time';
 import { useConversationItems } from './ConversationMenu';
+import { ChatPane } from './ChatPane';
 import { MenuItems } from './MenuItems';
 import { FilesPanel } from './FilesPanel';
 import { ReviewPanel } from './ReviewPanel';
@@ -479,7 +480,8 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
   const shellShown = panels.terminal && task.shellAttached;
   const conversation = (
     <div className="flex h-full min-h-0 flex-col">
-      {task.attached && (
+      {task.attached && task.chat && <ChatPane task={task} focusToken={`${visit}:${task.run}`} />}
+      {task.attached && !task.chat && (
         <TerminalPane terminalKey={task.id} run={task.run} label="Agent 终端" alive={task.running} focusToken={`${visit}:${task.run}`} />
       )}
       {!task.attached && task.launchBlocked && (
@@ -487,7 +489,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
           <Transcript task={task} label="历史会话缓存正文" />
         </div>
       )}
-      {!task.running && <Stopped task={task} />}
+      {!task.running && !(task.attached && task.chat) && <Stopped task={task} />}
     </div>
   );
   const code = (

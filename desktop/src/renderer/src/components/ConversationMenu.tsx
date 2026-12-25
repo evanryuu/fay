@@ -11,6 +11,8 @@ export function useConversationItems(task: Conversation, busy: boolean, snapshot
   const canComplete = !task.external;
   // 归档页和外部会话页不显示关联栏，关联了也看不到，所以不提供
   const linkable = !task.archived && canComplete;
+  // 没打开的会话跟着「会话界面」设置走；总管只有终端
+  const switchable = task.agent === 'Claude' && task.running && !task.archived && task.id !== snapshot.overseer?.id;
   const pinned = snapshot.pins.includes(task.id);
   const shown = pinnedTasks(snapshot);
   const at = shown.findIndex((item) => item.id === task.id);
@@ -38,6 +40,17 @@ export function useConversationItems(task: Conversation, busy: boolean, snapshot
       run: () => actions.setPending(task.id, !task.pending),
     },
     'separator',
+    ...(switchable
+      ? ([
+          {
+            label: task.chat ? '切换到终端' : '切换到图形界面',
+            // 切换要重启 CLI，正在干活时切会丢掉这一轮
+            disabled: busy || task.status === 'Running' || task.status === 'Waiting',
+            run: () => fay.switchView(task.id, !task.chat).catch((failure: Error) => actions.showError(failure.message)),
+          },
+          'separator',
+        ] as MenuEntry[])
+      : []),
     { label: '移到项目', disabled: targets.length === 0, items: targets },
     {
       label: task.overseerExcluded ? '允许总管推进' : '总管别管',
