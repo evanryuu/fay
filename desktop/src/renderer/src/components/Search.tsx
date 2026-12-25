@@ -3,14 +3,13 @@ import { Search as SearchIcon } from 'lucide-react';
 import type { Conversation, SearchHit, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
+import { projectName } from '../projects';
 import { shortAgo } from '../time';
 import { EmptyState } from './ListPage';
 import { Button, Tip } from './ui';
 
 /** 搜索结果的上限，和 Store::search 最多返回的条数一致 */
 const RESULT_LIMIT = 100;
-
-const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
 
 /** 没输关键词时的排序：等授权或标了待处理的在前，未读其次，其余保持最近活动的顺序 */
 const urgency = (task: Conversation) => (task.status === 'Waiting' || task.pending ? 0 : task.unread ? 1 : 2);
@@ -134,7 +133,7 @@ export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: nu
         {error && <div className="px-1 text-[13px] text-warning">{error}</div>}
         <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pb-6">
           {results.map(({ task, excerpt }) => {
-            const project = task.repository ? baseName(task.repository) : '无项目';
+            const project = projectName(snapshot, task) ?? '无项目';
             const state = task.finished ? ' · 已完成并归档' : task.archived ? ' · 已归档' : '';
             return (
               <button

@@ -1,4 +1,9 @@
-use fay::{shell_env::INHERITED_PATH, storage::store::Store, tracker::TrackerKind};
+use fay::{
+    session::task::{AgentKind, Task},
+    shell_env::INHERITED_PATH,
+    storage::store::Store,
+    workflow::projects,
+};
 use std::{
     fs,
     io::Write,
@@ -18,17 +23,25 @@ fn the_prompt_hint_answers_at_once_inside_an_agent_even_when_the_login_shell_is_
     let data = temp.path().join("data");
     let bin = temp.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
-    executable(&bin.join("meegle"), "#!/bin/sh\n");
     let slow_shell = temp.path().join("slow-shell");
     executable(&slow_shell, "#!/bin/sh\nsleep 20\n");
-    Store::open(&data)
-        .unwrap()
-        .set_tracker_site(TrackerKind::Meegle, Some("https://meegle.example.com"))
-        .unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let store = Store::open(&data).unwrap();
+    let task = Task::in_directory(
+        "修登录页".into(),
+        project.clone(),
+        "main".into(),
+        AgentKind::Claude,
+        "claude".into(),
+    );
+    store.save(&task).unwrap();
+    let project = projects::project_of(&store, &task).unwrap();
+    projects::set_instructions(&store, &project, "提交信息用中文").unwrap();
 
     let started = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_fay"))
-        .args(["--prompt-hint", data.to_str().unwrap(), "some-task"])
+        .args(["--prompt-hint", data.to_str().unwrap(), task.id()])
         .env("HOME", temp.path())
         .env("PATH", "/usr/bin:/bin")
         .env("SHELL", &slow_shell)
@@ -52,7 +65,7 @@ fn the_prompt_hint_answers_at_once_inside_an_agent_even_when_the_login_shell_is_
         started.elapsed()
     );
     assert!(
-        stdout.contains("fay_conversation"),
-        "Agent 传下来的 PATH 里有 meegle，应该照常提醒决定需求单：{stdout}"
+        stdout.contains("提交信息用中文"),
+        "第一次提问就应该收到项目说明：{stdout}"
     );
 }

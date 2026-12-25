@@ -9,7 +9,10 @@ use fay::{
 use napi::bindgen_prelude::AsyncTask;
 use napi_derive::napi;
 use serde_json::{Value, json};
-use std::thread;
+use std::{thread, time::Duration};
+
+/// 关联的单子每张都要读一次 Meegle，隔这么久才查一遍关没关
+const CLOSED_CHECK: Duration = Duration::from_secs(5 * 60);
 
 /// 待办页的状态。工作项以 Meegle 为准，这里只放上次拉到的列表和进度
 #[derive(Default)]
@@ -72,13 +75,7 @@ impl TodoState {
     pub(crate) fn json(&self, store: &fay::storage::store::Store) -> Value {
         let watch = &self.slack_watch;
         // 在项目管理工具里已经被删除的单，会话页标题栏标成已删除
-        let deleted: std::collections::HashSet<String> = store
-            .memories()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|memory| memory.deleted_ms.is_some())
-            .map(|memory| memory.item.key())
-            .collect();
+        let closed = store.closed_items().unwrap_or_default();
         json!({
             "kind": "todos",
             "items": self.items.iter().map(|item| with_key(item, item.reference.key())).collect::<Vec<_>>(),
@@ -109,7 +106,7 @@ impl TodoState {
                 (task.clone(), links.iter().map(|link| {
                     let key = link.item.key();
                     let mut value = with_key(link, key.clone());
-                    value["deleted"] = Value::Bool(deleted.contains(&key));
+                    value["deleted"] = Value::Bool(closed.get(&key).is_some_and(|closed| closed.deleted));
                     value
                 }).collect::<Value>())
             }).collect::<serde_json::Map<_, _>>(),
@@ -177,7 +174,8 @@ impl Fay {
         });
     }
 
-    fn refresh(&self) {
+    /// `check_closed` 为 true 时不管上次什么时候查过，都再查一遍关联的单子关没关
+    pub(crate) fn refresh(&self, check_closed: bool) {
         let fay = self.handle_clone();
         let (store, trackers, before) = {
             let mut state = self.lock();
@@ -193,7 +191,7 @@ impl Fay {
         thread::spawn(move || {
             let result = todos::refresh(&store, &trackers, &before);
             let index = todos::link_index(&store);
-            {
+            let check = {
                 let mut state = fay.lock();
                 state.todo.refreshing = false;
                 state.todo.index = index;
@@ -205,10 +203,27 @@ impl Fay {
                     }
                 }
                 fay.todos_changed(&state);
+                let due = check_closed
+                    || state
+                        .links_checked
+                        .is_none_or(|at| at.elapsed() >= CLOSED_CHECK);
+                due.then(|| {
+                    state.links_checked = Some(std::time::Instant::now());
+                    state
+                        .views
+                        .iter()
+                        .filter(|view| !view.task.is_archived())
+                        .map(|view| view.task.id().to_owned())
+                        .collect()
+                })
+            };
+            if let Some(open) = check {
+                todos::refresh_closed(&store, &trackers, &open);
+                fay.todos_changed(&fay.lock());
             }
             // 读取期间换了地址，用新地址再读一次
             if result.is_none() {
-                fay.refresh();
+                fay.refresh(false);
             }
         });
     }
@@ -241,12 +256,12 @@ impl Fay {
             state.todo.index = todos::link_index(&store);
             self.todos_changed(&state);
         }
-        self.refresh();
+        self.refresh(false);
     }
 
     #[napi]
     pub fn refresh_todos(&self) {
-        self.refresh();
+        self.refresh(true);
     }
 
     /// 保存 Meegle 地址；地址格式不对或保存失败时抛出 {title, body}，地址存了但不能用时返回说明
@@ -264,7 +279,7 @@ impl Fay {
         self.todos_changed(&state);
         drop(state);
         if notice.is_none() {
-            self.refresh();
+            self.refresh(true);
         }
         Ok(notice.map(notice_json))
     }
@@ -281,8 +296,8 @@ impl Fay {
             .map(|wait| {
                 let requirement = wait.requirement.as_deref().map(|key| {
                     ItemRef::parse_key(key)
-                        .and_then(|item| store.memory(&item).ok().flatten())
-                        .map_or_else(|| key.to_owned(), |memory| memory.title)
+                        .and_then(|item| store.links_for_item(&item).ok()?.links.pop())
+                        .map_or_else(|| key.to_owned(), |link| link.title)
                 });
                 json!({
                     "channel": wait.channel,

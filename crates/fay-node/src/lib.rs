@@ -8,12 +8,11 @@ use fay::{
         history, merge_requests,
         naming::directory_conversation,
         pins::Pins,
-        projects, search,
+        projects as session_projects, search,
         task::{AgentKind, Closure, Status, Task as Conversation},
     },
     storage::{self, store::Store},
     terminal::TerminalPalette,
-    tracker::ItemRef,
     vcs::{changes, worktree},
     workflow::{
         self, archive, create, events, idle, import, notice,
@@ -31,7 +30,7 @@ use napi::{
 };
 use napi_derive::napi;
 
-mod board;
+mod projects;
 mod todos;
 mod voice;
 use serde_json::{Value, json};
@@ -148,8 +147,8 @@ struct State {
     external_changing: bool,
     external_status: String,
     history: Option<String>,
-    /// 上次去项目管理工具刷新需求状态的时间，避免每次打开面板都查一遍
-    board_checked: Option<std::time::Instant>,
+    /// 上次去项目管理工具查关联的单子关没关的时间，避免每次刷新待办都查一遍
+    links_checked: Option<std::time::Instant>,
 }
 
 impl State {
@@ -182,6 +181,7 @@ impl State {
             .map(|lead| (lead.task_id.clone(), lead))
             .collect();
         let excluded = self.store.overseer_excluded().unwrap_or_default();
+        let membership = workflow::projects::Membership::load(&self.store);
         let mut tasks = Vec::new();
         // 总管有自己的页面，不混在普通会话里；归档之后就是一个普通的旧会话
         let mut overseer = None;
@@ -195,38 +195,16 @@ impl State {
                 overseer = Some((view.task.id(), value));
                 continue;
             }
+            value["project"] = json!(membership.of(&view.task));
             value["overseerExcluded"] = json!(excluded.contains(view.task.id()));
             tasks.push(value);
         }
-        let mut paths: Vec<PathBuf> = self.added_projects.clone();
-        for view in &self.views {
-            if overseer
-                .as_ref()
-                .is_some_and(|(id, _)| *id == view.task.id())
-            {
-                continue;
-            }
-            if let Some(repository) = view.task.repository()
-                && !paths.iter().any(|path| path == repository)
-            {
-                paths.push(repository.to_path_buf());
-            }
-        }
-        let projects: Vec<Value> = paths
-            .iter()
-            .map(|path| {
-                json!({
-                    "path": path,
-                    "added": self.added_projects.contains(path),
-                    "git": projects::is_repository(path),
-                })
-            })
-            .collect();
         json!({
             "kind": "snapshot",
             "overseer": overseer.map(|(_, value)| value),
             "tasks": tasks,
-            "projects": projects,
+            "projectInstructionsLimit": workflow::projects::INSTRUCTIONS_LIMIT,
+            "projects": projects::projects_json(self, &membership),
             "pins": self.pins.ids(),
             "selected": self.pins.selected(),
             "banner": switch::banner(self.census(), self.upgrading, self.stale, self.banner_hidden),
@@ -245,6 +223,10 @@ impl State {
             "agents": AgentKind::ALL.map(|kind| json!({"kind": format!("{kind:?}"), "label": kind.label()})),
         })
     }
+}
+
+fn channels_json(store: &Store) -> Value {
+    json!({"kind": "channels", "channels": store.channels().unwrap_or_default()})
 }
 
 /// 更新后旧的后台服务可能还在跑，它不会叫醒总管
@@ -288,7 +270,6 @@ fn dto(view: &View) -> Value {
         // 原会话文件没了的导入会话恢复不了 CLI，会话页改为显示保存的正文
         "launchBlocked": create::check_launch(task).is_err(),
         "worktreeExists": task.worktree().exists(),
-        "repositoryExists": task.repository().is_some_and(|path| path.exists()),
         "shellRun": view.shell_run,
         "run": view.run,
         "archiving": view.archiving,
@@ -461,8 +442,7 @@ impl Fay {
         if matches!(envelope.event, Event::LinksChanged) {
             state.todo.index = fay::workflow::todos::link_index(&state.store);
             Self::send(emit, state.todo.json(&state.store));
-            // 关联、需求记忆或会话之间的消息变了，面板也要重读
-            Self::send(emit, board::board_json(&state.store));
+            Self::send(emit, channels_json(&state.store));
             return;
         }
         let Some(ix) = state.views.iter().position(|view| {
@@ -575,7 +555,7 @@ impl Fay {
             }));
         });
         let trackers = fay::tracker::registry::Trackers::detect(&store);
-        let added_projects = projects::load(store.root());
+        let added_projects = session_projects::load(store.root());
         let mut state = State {
             added_projects,
             store,
@@ -600,7 +580,7 @@ impl Fay {
             external_changing: true,
             external_status: "正在连接外部 Claude Code…".into(),
             history: None,
-            board_checked: None,
+            links_checked: None,
         };
         reattach(&mut state, terminals);
         // 重开窗口时恢复固定的会话和上次选中的会话
@@ -616,6 +596,8 @@ impl Fay {
             emit,
             emit_output,
         };
+        // 单子关掉后要停止转发讨论串，不能等用户打开待办页才查
+        fay.refresh(false);
         fay.watch_external();
         fay.stop_idle_agents();
         let state = fay.state.clone();
@@ -734,7 +716,6 @@ impl Fay {
             intent: Some(self.lock().todo.take_intent()),
             plan: Some(CreatePlan::Worktree(draft)),
             created: None,
-            requirement: None,
         }))
     }
 
@@ -759,19 +740,16 @@ impl Fay {
         directory: String,
         agent: String,
         executable: String,
-        requirement_key: Option<String>,
     ) -> napi::Result<AsyncTask<CreateJob>> {
         let agent = agent_kind(&agent)?;
         let executable = PathBuf::from(executable.trim());
         create::check_directory_executable(agent, &executable).map_err(error)?;
-        let requirement = requirement_key.as_deref().map(board::item).transpose()?;
         self.begin_create()?;
         Ok(AsyncTask::new(CreateJob {
             fay: self.handle_clone(),
             plan: Some(CreatePlan::Directory(directory.into(), agent, executable)),
             created: None,
             intent: None,
-            requirement,
         }))
     }
 
@@ -1399,8 +1377,6 @@ impl Fay {
                 .store
                 .save_overseer(&Overseer::new(&id, &goal, &acceptance, now))
                 .map_err(error)?;
-            // 总管自己不写代码，不用问它要不要需求单
-            state.store.decline_requirement(&id).map_err(error)?;
         }
         self.changed(&state);
         Ok(())
@@ -1496,7 +1472,7 @@ impl Fay {
         }
         let path = history::repository_for(&path).unwrap_or(path);
         let mut state = self.lock();
-        if projects::add(state.store.root(), &path).map_err(error)? {
+        if session_projects::add(state.store.root(), &path).map_err(error)? {
             state.added_projects.push(path.clone());
             self.changed(&state);
         }
@@ -1508,10 +1484,16 @@ impl Fay {
     pub fn remove_project(&self, path: String) -> napi::Result<()> {
         let mut state = self.lock();
         let path = PathBuf::from(path);
-        projects::remove(state.store.root(), &path).map_err(error)?;
+        session_projects::remove(state.store.root(), &path).map_err(error)?;
         state.added_projects.retain(|item| item != &path);
         self.changed(&state);
         Ok(())
+    }
+
+    /// 会话之间的来往，之后的变化以 kind 为 channels 的事件推送
+    #[napi]
+    pub fn channels(&self) -> String {
+        channels_json(&self.lock().store).to_string()
     }
 
     /// 设置里「外部 Claude Code」的确认文案；正在切换时返回 null
@@ -1783,7 +1765,6 @@ pub struct CreateJob {
     created: Option<Conversation>,
     /// 提交那一刻的待办关联；只有新建 worktree 的会话会带
     intent: Option<fay::workflow::todos::LinkIntent>,
-    requirement: Option<ItemRef>,
 }
 
 impl NapiTask for CreateJob {
@@ -1806,14 +1787,6 @@ impl NapiTask for CreateJob {
         let id = task.id().to_owned();
         let mut state = self.fay.lock();
         state.creating -= 1;
-        // Agent 启动时就能查到所属需求；关联失败时也不会留下一个会话。
-        if let Some(target) = self.requirement.as_ref()
-            && let Err(failure) =
-                workflow::board::move_conversation(&state.store, &id, Some(target))
-        {
-            self.fay.changed(&state);
-            return Err(error(failure));
-        }
         state.persist.save(&task);
         state.views.push(View::new(task));
         let ix = state.views.len() - 1;
@@ -1821,9 +1794,6 @@ impl NapiTask for CreateJob {
             self.fay.report(message);
         }
         self.fay.changed(&state);
-        if let Some(target) = self.requirement.take() {
-            self.fay.conversation_moved(&mut state, Some(target));
-        }
         let prompt = state.views[ix].task.prompt().to_owned();
         drop(state);
         if let Some(intent) = self.intent.take() {

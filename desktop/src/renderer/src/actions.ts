@@ -6,9 +6,10 @@ export interface Actions {
   select(id: string): void;
   openConversation(id: string): void;
   newConversation(project?: string | null): void;
-  startInDirectory(directory: string | null, requirementKey?: string): void;
+  startInDirectory(directory: string | null): void;
   /** 选一个文件夹加进侧栏，不要求是 Git 仓库 */
   addProject(): void;
+  openProject(path: string): void;
   openSearch(): void;
   openInbox(): void;
   requestArchive(task: Conversation, closure: Closure): void;

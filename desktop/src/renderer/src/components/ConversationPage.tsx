@@ -9,7 +9,8 @@ import { archiving } from '../store';
 import * as editors from '../editors';
 import * as terminals from '../terminals';
 import { ago } from '../time';
-import { ConversationDropdownItems } from './ConversationMenu';
+import { useConversationItems } from './ConversationMenu';
+import { MenuItems } from './MenuItems';
 import { FilesPanel } from './FilesPanel';
 import { ReviewPanel } from './ReviewPanel';
 import { Split } from './Split';
@@ -122,7 +123,7 @@ function SlackFollows({ task }: { task: Conversation }) {
   }, [load]);
   if (!follow || (!open && follow.waits.length === 0)) return null;
   const hasWaits = follow.waits.length > 0;
-  const name = (wait: SlackWait) => (wait.requirement ? `需求「${wait.requirement}」的讨论串` : `在${wait.place || ' Slack '}发出的消息`);
+  const name = (wait: SlackWait) => (wait.requirement ? `需求单「${wait.requirement}」的讨论串` : `在${wait.place || ' Slack '}发出的消息`);
   const until = (ms: number) => new Date(ms).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
   const stop = async (event: Event, wait: SlackWait) => {
     event.preventDefault();
@@ -170,7 +171,7 @@ function SlackFollows({ task }: { task: Conversation }) {
               <div className="min-w-0 flex-1">
                 <div className="line-clamp-2 text-[13px] break-words">{name(wait)}</div>
                 <div className="text-xs text-muted-foreground">
-                  {wait.expiresMs === null ? '跟着需求自动转发，会话离开需求时停止' : `${until(wait.expiresMs)} 之后不再等`}
+                  {wait.expiresMs === null ? '跟着关联的需求单自动转发，取消关联后停止' : `${until(wait.expiresMs)} 之后不再等`}
                 </div>
               </div>
               <Tip text="在 Slack 中打开">
@@ -232,6 +233,7 @@ function MergeRequests({ task }: { task: Conversation }) {
 }
 
 function MoreMenu({ task, busy, snapshot }: { task: Conversation; busy: boolean; snapshot: Snapshot }) {
+  const items = useConversationItems(task, busy, snapshot);
   return (
     <DropdownMenu.Root>
       <Tip text="会话操作">
@@ -243,7 +245,7 @@ function MoreMenu({ task, busy, snapshot }: { task: Conversation; busy: boolean;
       </Tip>
       <DropdownMenu.Portal>
         <DropdownMenu.Content align="end" sideOffset={4} className={menuContent}>
-          <ConversationDropdownItems task={task} busy={busy} snapshot={snapshot} />
+          <MenuItems menu={DropdownMenu} items={items} />
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>

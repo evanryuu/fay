@@ -2,6 +2,7 @@
 use crate::{
     session::task::{AgentKind, Status, Task},
     terminal::{Terminal, TerminalPalette},
+    workflow::projects,
 };
 use anyhow::{Context, Result, bail};
 use portable_pty::CommandBuilder;
@@ -185,6 +186,10 @@ pub fn launch(
         PathBuf::from("/bin"),
     ]);
     command.env("PATH", std::env::join_paths(paths)?);
+    // 数据库一时读不到也照常启动，只是这次不带项目内容
+    let project = crate::storage::store::Store::open(data_root)
+        .ok()
+        .and_then(|store| projects::launch_text(&store, task));
     match task.agent() {
         AgentKind::Claude => {
             let default_home =
@@ -198,10 +203,15 @@ pub fn launch(
             let hook = |event: &str| json!([{ "hooks": [{"type":"command", "command": format!("{} --agent-event {} {}", quote(&helper), quote(&event_file), event), "timeout": 5}] }]);
             let settings = run_root.join("claude-hooks.json");
             let mut hooks = json!({"SessionStart":hook("session"), "UserPromptSubmit":hook("prompt"), "Stop":hook("completed"), "StopFailure":hook("failed"), "PermissionRequest":hook("request"), "PostToolUse":hook("running"), "PostToolUseFailure":hook("running")});
-            hooks["UserPromptSubmit"][0]["hooks"]
-                .as_array_mut()
-                .expect("hook() builds a hooks array")
-                .push(json!({"type":"command", "command": format!("{} --prompt-hint {} {}", quote(&helper), quote(data_root), quote(Path::new(task.id()))), "timeout": 5}));
+            let project_hook = json!({"type":"command", "command": format!("{} --prompt-hint {} {}", quote(&helper), quote(data_root), quote(Path::new(task.id()))), "timeout": 5});
+            for event in ["SessionStart", "UserPromptSubmit"] {
+                hooks[event][0]["hooks"]
+                    .as_array_mut()
+                    .expect("hook() builds a hooks array")
+                    .push(project_hook.clone());
+            }
+            // 资料在会话运行期间也会增减，所以每次读的时候现查，不写成启动时固定的权限规则
+            hooks["PreToolUse"] = json!([{ "matcher":"Read|Grep", "hooks":[project_hook] }]);
             hooks["Notification"] = json!([{ "matcher":"permission_prompt|elicitation_dialog|elicitation_url_dialog", "hooks":[{"type":"command", "command":format!("{} --agent-event {} waiting",quote(&helper),quote(&event_file)), "timeout":5}]}]);
             // 用户全局固定的 light 或 dark 主题可能和 Fay 当前的底色相反（dark 主题在白底上用纯白画提问标题），auto 让 Claude 向终端查询背景色，由 Fay 按当前外观回答
             fs::write(
@@ -262,6 +272,9 @@ pub fn launch(
                 "-c",
                 "tui.notification_condition=\"always\"",
             ]);
+            if let Some(text) = &project {
+                command.args(["-c", &format!("developer_instructions={}", json!(text))]);
+            }
             if task.session().is_some() || task.run() > 1 {
                 command.arg("resume");
                 if let Some(session) = task.session() {
@@ -290,6 +303,9 @@ export default function (pi: any) {
             command.arg(extension);
             command.arg("--session");
             command.arg(run_root.join("pi-session.jsonl"));
+            if let Some(text) = &project {
+                command.args(["--append-system-prompt", text]);
+            }
             if task.run() == 1 && !task.prompt().is_empty() {
                 command.arg("--");
                 command.arg(task.prompt());

@@ -3,12 +3,11 @@ import { Check, Inbox as InboxIcon } from 'lucide-react';
 import type { Conversation, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
+import { projectName } from '../projects';
 import { localTime, shortAgo, waitingTime } from '../time';
 import { EmptyState, ListHeading } from './ListPage';
 import { RowIndicator } from './status';
 import { Button, Tip } from './ui';
-
-const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
 
 /** 每个会话的最新回复；同一轮有新动静时重新读 */
 function usePreviews(tasks: Conversation[]) {
@@ -53,7 +52,7 @@ export function Inbox({ snapshot, now }: { snapshot: Snapshot; now: number }) {
           const reply = previews[task.id] || task.preview || '暂无回复';
           // 等授权时最要紧的是它想做什么，放在最新回复前面；批准后命令还在跑时状态仍是等待，所以不写「等你确认」
           const asking = task.request;
-          const project = task.repository ? baseName(task.repository) : '无项目';
+          const project = projectName(snapshot, task) ?? '无项目';
           const details = `${task.title}\n会话目录：${task.worktree}\nWorktree：${task.checkout}\n最后更新：${localTime(task.lastActivityMs)}\n${waiting}`;
           return (
             <div key={task.id} className="flex w-full max-w-[960px] items-center gap-2">

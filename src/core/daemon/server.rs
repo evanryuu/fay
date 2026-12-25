@@ -14,12 +14,15 @@ use crate::{
     storage::store::{MessageKind, Store},
     terminal::{Terminal, TerminalPalette},
     vcs::worktree,
-    workflow::overseer::{self, MomentKind, Overseer},
+    workflow::{
+        overseer::{self, MomentKind, Overseer},
+        projects,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     os::{
@@ -152,6 +155,9 @@ pub fn serve(root: &Path) -> Result<()> {
         changed: Condvar::new(),
         typing: Mutex::default(),
     });
+    if let Err(error) = daemon.store.move_late_notes() {
+        eprintln!("旧会话记的进展没有搬进项目：{error:#}");
+    }
     let path = socket_path(root);
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path).context("无法创建后台服务的 socket")?;
@@ -186,7 +192,7 @@ pub fn serve(root: &Path) -> Result<()> {
 }
 
 impl Daemon {
-    /// 需求面板里会话之间的连线；记不下来不影响消息本身，窗口靠 LinksChanged 重读面板
+    /// 总管页列出它联系过的会话要用；记不下来不影响消息本身，窗口靠 LinksChanged 重读
     fn record_message(&self, from: &str, to: &str, kind: MessageKind, text: &str) {
         let line = text
             .lines()
@@ -507,7 +513,7 @@ impl Daemon {
                 .filter(|lead| lead.active())
                 .map(|lead| lead.task_id),
         );
-        let requirements: HashMap<String, String> = self.store.assignments()?.into_iter().collect();
+        let membership = projects::Membership::load(&self.store);
         let since = now_ms() - RECENT_MS;
         let mut found = Vec::new();
         for task in self.store.load_snapshot()? {
@@ -520,11 +526,6 @@ impl Daemon {
             if live.is_none() && task.last_activity_ms() < since {
                 continue;
             }
-            let requirement = requirements.get(task.id()).map(|key| {
-                crate::tracker::ItemRef::parse_key(key)
-                    .and_then(|item| self.store.memory(&item).ok().flatten())
-                    .map_or_else(|| key.clone(), |memory| memory.title)
-            });
             // 会话记录可能有几十 MB，读它的时候不能拿着状态锁
             let reply = live
                 .and_then(|_| search::last_reply(&self.root, &task).ok().flatten())
@@ -537,7 +538,7 @@ impl Daemon {
                 directory: task.worktree().to_path_buf(),
                 last_activity_ms: task.last_activity_ms(),
                 parent: task.parent().map(str::to_owned),
-                requirement,
+                project: membership.of(&task),
                 reply,
             });
         }
@@ -1039,6 +1040,9 @@ impl Daemon {
         task.set_parent(parent.id().to_owned());
         task.start();
         self.store.save(&task)?;
+        if directory.is_none() {
+            projects::inherit(&self.store, parent.id(), task.id())?;
+        }
         let mut state = self.state.lock().unwrap();
         // 窗口打开后会换成当前主题的配色
         let palette = state

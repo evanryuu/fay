@@ -140,6 +140,15 @@ function registerIpc() {
   ipcMain.on('movePin', (_e, id: string, to: number) => fay?.movePin(id, to));
   handle('addProject', (directory: string) => controller().addProject(directory));
   handle('removeProject', (path: string) => controller().removeProject(path));
+  handle('renameProject', (path: string, name: string) => controller().renameProject(path, name));
+  handle('archiveProject', (path: string, archived: boolean) => controller().archiveProject(path, archived));
+  handle('setProjectInstructions', (path: string, text: string) => controller().setProjectInstructions(path, text));
+  handle('addProjectFiles', (path: string, files: string[]) => controller().addProjectFiles(path, files));
+  handle('addProjectText', (path: string, title: string, text: string) => controller().addProjectText(path, title, text));
+  handle('removeProjectFile', (path: string, file: string) => controller().removeProjectFile(path, file));
+  handle('rememberProject', (path: string, text: string, replaces?: number) => controller().rememberProject(path, text, replaces));
+  handle('forgetProject', (path: string, id: number) => controller().forgetProject(path, id));
+  handle('moveToProject', (id: string, path: string | null) => controller().moveToProject(id, path));
   handle('archiveConfirmation', (id: string, closure: string) => {
     const json = controller().archiveConfirmation(id, closure);
     return json ? JSON.parse(json) : null;
@@ -151,7 +160,7 @@ function registerIpc() {
     const json = controller().checkDraft(d);
     return json ? JSON.parse(json) : null;
   });
-  handle('startInDirectory', (dir: string, agent: string, exe: string, requirementKey?: string) => controller().startInDirectory(dir, agent, exe, requirementKey));
+  handle('startInDirectory', (dir: string, agent: string, exe: string) => controller().startInDirectory(dir, agent, exe));
   handle('discover', (agent: string) => controller().discover(agent));
   handle('transcript', (id: string) => controller().transcript(id));
   handle('mergeRequests', async (id: string) => JSON.parse(await controller().mergeRequests(id)));
@@ -163,6 +172,10 @@ function registerIpc() {
   handle('pickDirectory', async (title: string) => {
     const result = await dialog.showOpenDialog(window!, { title, properties: ['openDirectory'] });
     return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+  handle('pickPaths', async (title: string) => {
+    const result = await dialog.showOpenDialog(window!, { title, properties: ['openFile', 'openDirectory', 'multiSelections'] });
+    return result.canceled ? [] : result.filePaths;
   });
   ipcMain.on('revealPath', (_e, path: string) => shell.showItemInFolder(path));
   // 终端和页面里的链接都可能来自 CLI 输出，只放行网页链接
@@ -195,7 +208,7 @@ function registerIpc() {
     return json ? JSON.parse(json) : null;
   });
   handle('toggleExternal', () => controller().toggleExternal());
-  handle('board', () => JSON.parse(controller().board()));
+  handle('channels', () => JSON.parse(controller().channels()).channels);
   handle('slackFollow', (id: string) => JSON.parse(controller().slackFollow(id)));
   handle('stopSlackFollow', (id: string, channel: string, postedTs: string) => controller().stopSlackFollow(id, channel, postedTs));
   handle('setOverseer', (id: string, goal: string, acceptance: string) => controller().setOverseer(id, goal, acceptance));
@@ -203,14 +216,8 @@ function registerIpc() {
   handle('checkOverseer', () => controller().checkOverseer());
   handle('tellOverseer', (id: string, text: string) => controller().tellOverseer(id, text));
   handle('setOverseerExcluded', (id: string, excluded: boolean) => controller().setOverseerExcluded(id, excluded));
-  handle('createTopic', (title: string, brief: string) => controller().createTopic(title, brief));
-  handle('editRequirement', (key: string, title: string, brief: string) => controller().editRequirement(key, title, brief));
-  handle('archiveTopic', (key: string) => controller().archiveTopic(key));
-  handle('moveConversation', (id: string, key: string | null) => controller().moveConversation(id, key));
-  handle('addTrackerRequirement', (url: string) => controller().addTrackerRequirement(url));
   handle('todos', () => JSON.parse(controller().todos()));
   ipcMain.on('openTodos', () => fay?.openTodos());
-  ipcMain.on('refreshBoard', () => fay?.refreshBoard());
   ipcMain.on('refreshTodos', () => fay?.refreshTodos());
   handle('setTrackerSite', (typed: string) => {
     const json = controller().setTrackerSite(typed);

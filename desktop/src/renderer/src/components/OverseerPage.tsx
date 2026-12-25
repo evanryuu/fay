@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { DropdownMenu } from 'radix-ui';
 import { Ellipsis, Eye, FolderClosed, Pause, Play, SendHorizontal, SquareTerminal } from 'lucide-react';
-import type { Board, Conversation, OverseerConversation, OverseerMoment, Snapshot } from '@shared/types';
+import type { Channel, Conversation, OverseerConversation, OverseerMoment, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
 import { archiving } from '../store';
@@ -284,9 +284,9 @@ function Composer({ task }: { task: OverseerConversation }) {
 }
 
 /** 它派出去的和发过消息的会话，最近有动静的在前 */
-function touched(task: Conversation, snapshot: Snapshot, board: Board | null) {
+function touched(task: Conversation, snapshot: Snapshot, channels: Channel[]) {
   const messages = new Map<string, string>();
-  for (const channel of board?.channels ?? []) {
+  for (const channel of channels) {
     if (channel.a === task.id) messages.set(channel.b, channel.last);
     else if (channel.b === task.id) messages.set(channel.a, channel.last);
   }
@@ -295,10 +295,10 @@ function touched(task: Conversation, snapshot: Snapshot, board: Board | null) {
     .map((item) => ({ item, message: messages.get(item.id) }));
 }
 
-function Brief({ task, snapshot, board, now, onEdit }: { task: OverseerConversation; snapshot: Snapshot; board: Board | null; now: number; onEdit(): void }) {
+function Brief({ task, snapshot, channels, now, onEdit }: { task: OverseerConversation; snapshot: Snapshot; channels: Channel[]; now: number; onEdit(): void }) {
   const actions = useActions();
   const { overseer } = task;
-  const sessions = touched(task, snapshot, board);
+  const sessions = touched(task, snapshot, channels);
   const heading = 'text-xs font-medium text-muted-foreground';
   return (
     <aside aria-label="目标和会话" className="flex w-[300px] shrink-0 flex-col gap-5 overflow-y-auto border-l border-border bg-sidebar p-5 text-[13px]">
@@ -338,8 +338,8 @@ function Brief({ task, snapshot, board, now, onEdit }: { task: OverseerConversat
   );
 }
 
-export function OverseerPage(props: { snapshot: Snapshot; board: Board | null; now: number; executable: string | null; hire: HireForm; setHire: SetHire }) {
-  const { snapshot, board, now } = props;
+export function OverseerPage(props: { snapshot: Snapshot; channels: Channel[]; now: number; executable: string | null; hire: HireForm; setHire: SetHire }) {
+  const { snapshot, channels, now } = props;
   const actions = useActions();
   const dialogs = useDialogs();
   /** 第几次打开终端，0 是没打开；终端靠它分辨要不要重新拿焦点 */
@@ -449,7 +449,7 @@ export function OverseerPage(props: { snapshot: Snapshot; board: Board | null; n
             </>
           )}
         </div>
-        <Brief task={task} snapshot={snapshot} board={board} now={now} onEdit={edit} />
+        <Brief task={task} snapshot={snapshot} channels={channels} now={now} onEdit={edit} />
       </div>
     </div>
   );
