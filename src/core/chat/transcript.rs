@@ -35,6 +35,10 @@ pub enum Entry {
         error: bool,
         patch: Value,
     },
+    /// 后台任务跑完或停下时系统插入的通知，只留它自带的那行摘要
+    Task {
+        text: String,
+    },
     Interrupted,
     Compacted,
 }
@@ -65,50 +69,29 @@ pub fn read(path: &Path, session: &str, bytes: u64) -> Result<Vec<Entry>> {
             Some("system") if value["subtype"] == "compact_boundary" => {
                 entries.push(Entry::Compacted)
             }
+            // Claude 干活时发来的消息不单独成行，记在附件里
+            Some("attachment")
+                if value["attachment"]["type"] == "queued_command"
+                    && value["attachment"]["isMeta"] != true =>
+            {
+                push_message(&mut entries, &value["attachment"]["prompt"]);
+            }
             Some("user") => {
-                let mut images: Vec<Image> = content
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|part| part["type"] == "image")
-                    .filter_map(|part| {
-                        Some(Image {
-                            media_type: part["source"]["media_type"].as_str()?.to_owned(),
-                            data: part["source"]["data"].as_str()?.to_owned(),
-                        })
-                    })
-                    .collect();
-                if let Some(text) = content.as_str() {
-                    push_user(&mut entries, text, vec![]);
-                }
+                push_message(&mut entries, content);
                 for part in content.as_array().into_iter().flatten() {
-                    match part["type"].as_str() {
-                        Some("text") => {
-                            let text = part["text"].as_str().unwrap_or_default();
-                            push_user(&mut entries, text, std::mem::take(&mut images))
-                        }
-                        Some("tool_result") => {
-                            let id = part["tool_use_id"].as_str().unwrap_or_default();
-                            if let Some(Entry::Tool {
-                                result,
-                                error,
-                                patch,
-                                ..
-                            }) = tools.get(id).and_then(|index| entries.get_mut(*index))
-                            {
-                                *result = Some(result_text(&part["content"]));
-                                *error = part["is_error"] == true;
-                                *patch = value["toolUseResult"]["structuredPatch"].clone();
-                            }
-                        }
-                        _ => {}
+                    let id = part["tool_use_id"].as_str().unwrap_or_default();
+                    if part["type"] == "tool_result"
+                        && let Some(Entry::Tool {
+                            result,
+                            error,
+                            patch,
+                            ..
+                        }) = tools.get(id).and_then(|index| entries.get_mut(*index))
+                    {
+                        *result = Some(result_text(&part["content"]));
+                        *error = part["is_error"] == true;
+                        *patch = value["toolUseResult"]["structuredPatch"].clone();
                     }
-                }
-                if !images.is_empty() {
-                    entries.push(Entry::User {
-                        text: String::new(),
-                        images,
-                    });
                 }
             }
             Some("assistant") => {
@@ -145,8 +128,66 @@ pub fn read(path: &Path, session: &str, bytes: u64) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// 一条以用户身份发出的消息，内容是一段文字，或者文字和图片混排
+fn push_message(entries: &mut Vec<Entry>, content: &Value) {
+    if let Some(text) = content.as_str() {
+        return push_user(entries, text, vec![]);
+    }
+    let parts = || content.as_array().into_iter().flatten();
+    let mut images: Vec<Image> = parts()
+        .filter(|part| part["type"] == "image")
+        .filter_map(|part| {
+            Some(Image {
+                media_type: part["source"]["media_type"].as_str()?.to_owned(),
+                data: part["source"]["data"].as_str()?.to_owned(),
+            })
+        })
+        .collect();
+    for part in parts().filter(|part| part["type"] == "text") {
+        let text = part["text"].as_str().unwrap_or_default();
+        push_user(entries, text, std::mem::take(&mut images));
+    }
+    if !images.is_empty() {
+        entries.push(Entry::User {
+            text: String::new(),
+            images,
+        });
+    }
+}
+
+/// 第一对 `<tag>…</tag>` 中间的文字
+fn tagged<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(&format!("<{tag}>"))?;
+    Some(rest.split_once(&format!("</{tag}>"))?.0.trim())
+}
+
+/// 用户实际打的内容：斜杠命令还原成一行，粘贴内容去掉外面的标签
+fn typed(text: &str) -> String {
+    if text.starts_with("<command-message>")
+        && let Some(name) = tagged(text, "command-name")
+    {
+        let args = tagged(text, "command-args").unwrap_or_default();
+        return format!("{name} {args}").trim().to_owned();
+    }
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            !(line.starts_with("<pasted_content id=") || line.starts_with("</pasted_content"))
+        })
+        .collect();
+    kept.join("\n").trim().to_owned()
+}
+
 fn push_user(entries: &mut Vec<Entry>, text: &str, images: Vec<Image>) {
-    let text = text.trim();
+    if text.trim_start().starts_with("<task-notification>") {
+        entries.extend(
+            text.split("<task-notification>")
+                .filter_map(|notice| tagged(notice, "summary"))
+                .map(|text| Entry::Task { text: text.into() }),
+        );
+        return;
+    }
+    let text = typed(text.trim());
     if (text.is_empty() && images.is_empty())
         || COMMAND_ECHO.iter().any(|prefix| text.starts_with(prefix))
     {

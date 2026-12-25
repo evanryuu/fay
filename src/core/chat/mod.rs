@@ -142,6 +142,10 @@ pub enum ChatEvent {
     },
     Compacting,
     Compacted,
+    /// 后台任务跑完或停下了，内容是 CLI 给的一行摘要
+    Task {
+        text: String,
+    },
     /// 用户执行了 /clear
     Reset,
     TurnEnd {
@@ -642,6 +646,14 @@ fn events(value: &Value) -> Vec<ChatEvent> {
                 vec![]
             }
         }
+        Some("system") if value["subtype"] == "task_notification" => value["summary"]
+            .as_str()
+            .filter(|summary| !summary.is_empty())
+            .map(|summary| ChatEvent::Task {
+                text: summary.to_owned(),
+            })
+            .into_iter()
+            .collect(),
         Some("conversation_reset") => vec![ChatEvent::Reset],
         Some("control_response") => reply(&value["response"]).into_iter().collect(),
         Some("stream_event") => {
