@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod chat;
 pub mod daemon;
 pub mod document;
 pub mod integrations;

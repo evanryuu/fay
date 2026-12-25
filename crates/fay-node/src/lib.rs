@@ -1,6 +1,7 @@
 //! Electron 窗口的会话控制器：持有数据库、写库线程、后台服务连接和全部会话，规则都来自 fay::workflow
 use fay::{
     agent::{self, Envelope, Event},
+    chat::{self, ChatCommand},
     daemon::{Client, Kind, Notice, Phase, RemoteTerminal, TerminalInfo},
     document::Document,
     integrations::external::ClaudeEvent,
@@ -46,7 +47,45 @@ use std::{
 const OUTPUT_KEEP: usize = 2 << 20;
 
 /// 订阅后台服务原始输出后留在本地的一段，界面重开时从这里重放
-type Kept = Arc<Mutex<VecDeque<u8>>>;
+type Kept = Arc<Mutex<Output>>;
+
+enum Output {
+    /// 终端输出，只留末尾 OUTPUT_KEEP 字节
+    Raw(VecDeque<u8>),
+    /// 图形界面会话的事件，从头留着，截断会丢消息
+    Chat(chat::log::Log),
+}
+
+impl Output {
+    fn new(chat: bool, replay: &[u8]) -> Self {
+        let mut output = if chat {
+            Self::Chat(Default::default())
+        } else {
+            Self::Raw(VecDeque::new())
+        };
+        output.extend(replay);
+        output
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Raw(kept) => {
+                kept.extend(bytes);
+                let excess = kept.len().saturating_sub(OUTPUT_KEEP);
+                kept.drain(..excess);
+            }
+            Self::Chat(log) => log.extend(&String::from_utf8_lossy(bytes)),
+        }
+    }
+
+    fn replay(&self) -> Vec<u8> {
+        match self {
+            Self::Raw(kept) => kept.iter().copied().collect(),
+            Self::Chat(log) => log.replay(),
+        }
+    }
+}
+
 type Emit = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
 type EmitOutput = ThreadsafeFunction<(String, Vec<u8>), ErrorStrategy::Fatal>;
 
@@ -72,6 +111,8 @@ struct View {
     document: Option<Document>,
     /// 外部会话的记录文件上次检查打断标记时的字节数，没变长就不再读
     transcript_checked: u64,
+    /// 用户在会话菜单里单独选过终端还是图形界面；没选过就跟着设置走
+    chat: Option<bool>,
 }
 
 impl View {
@@ -87,6 +128,7 @@ impl View {
             shell_run: 0,
             document: None,
             transcript_checked: 0,
+            chat: None,
         }
     }
 
@@ -265,6 +307,7 @@ fn dto(view: &View) -> Value {
         "request": task.request(),
         "running": view.running(),
         "attached": view.terminal.is_some(),
+        "chat": view.terminal.as_ref().is_some_and(|terminal| terminal.is_chat()),
         "shell": view.shell_open(),
         "shellAttached": view.shell.is_some(),
         // 原会话文件没了的导入会话恢复不了 CLI，会话页改为显示保存的正文
@@ -371,9 +414,20 @@ impl Fay {
         }
         state.persist.save(&state.views[ix].task);
         let task = state.views[ix].task.clone();
+        // 更新后旧的后台服务可能还在跑，它不认识图形界面；总管页只有终端
+        let overseer = state
+            .store
+            .overseer(task.id())
+            .is_ok_and(|lead| lead.is_some());
+        let chat = task.agent() == AgentKind::Claude
+            && !state.stale
+            && !overseer
+            && state.views[ix]
+                .chat
+                .unwrap_or_else(|| chat::preferred(state.store.root()));
         let launched = match &state.daemon {
             Ok(client) => client
-                .launch(&task, state.palette)
+                .launch_as(&task, state.palette, chat)
                 .map_err(|e| e.to_string()),
             Err(error) => Err(error.clone()),
         };
@@ -716,6 +770,7 @@ impl Fay {
             intent: Some(self.lock().todo.take_intent()),
             plan: Some(CreatePlan::Worktree(draft)),
             created: None,
+            chat: None,
         }))
     }
 
@@ -740,6 +795,7 @@ impl Fay {
         directory: String,
         agent: String,
         executable: String,
+        terminal: Option<bool>,
     ) -> napi::Result<AsyncTask<CreateJob>> {
         let agent = agent_kind(&agent)?;
         let executable = PathBuf::from(executable.trim());
@@ -750,6 +806,7 @@ impl Fay {
             plan: Some(CreatePlan::Directory(directory.into(), agent, executable)),
             created: None,
             intent: None,
+            chat: (terminal == Some(true)).then_some(false),
         }))
     }
 
@@ -1031,29 +1088,20 @@ impl Fay {
             return Ok(None);
         };
         if let Some(kept) = output {
-            return Ok(Some(
-                kept.lock()
-                    .unwrap()
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .into(),
-            ));
+            return Ok(Some(kept.lock().unwrap().replay().into()));
         }
         let (replay, receiver) = terminal.subscribe_output().map_err(error)?;
-        let kept = Arc::new(Mutex::new(VecDeque::from(replay.clone())));
+        let kept = Arc::new(Mutex::new(Output::new(terminal.is_chat(), &replay)));
         *output = Some(kept.clone());
         let emit_output = self.emit_output.clone();
         let emit = self.emit.clone();
         let state_ref = self.state.clone();
+        let kept = Arc::downgrade(&kept);
         thread::spawn(move || {
             while let Ok(bytes) = receiver.recv_blocking() {
-                {
-                    let mut kept = kept.lock().unwrap();
-                    kept.extend(&bytes);
-                    let excess = kept.len().saturating_sub(OUTPUT_KEEP);
-                    kept.drain(..excess);
-                }
+                // 会话已经重新启动过，上一轮最后的输出不能混进新的一轮
+                let Some(kept) = kept.upgrade() else { continue };
+                kept.lock().unwrap().extend(&bytes);
                 emit_output.call(
                     (key.clone(), bytes),
                     ThreadsafeFunctionCallMode::NonBlocking,
@@ -1083,6 +1131,80 @@ impl Fay {
         }
         drop(state);
         terminal.write(&data).map_err(error)
+    }
+
+    /// 图形界面会话的操作，内容是 ChatCommand 的 JSON
+    #[napi]
+    pub fn chat(&self, id: String, command: String) -> napi::Result<()> {
+        let command: ChatCommand = serde_json::from_str(&command).map_err(error)?;
+        let mut state = self.lock();
+        let Some(terminal) = state
+            .index(&id)
+            .and_then(|ix| state.views[ix].terminal.clone())
+        else {
+            return Err(error("这个会话没有在运行"));
+        };
+        if matches!(command, ChatCommand::Send { .. })
+            && let Some(ix) = state.index(&id)
+        {
+            state.views[ix].task.record_input();
+            let task = state.views[ix].task.clone();
+            state.persist.save(&task);
+        }
+        drop(state);
+        terminal.chat(command).map_err(error)
+    }
+
+    /// 图形界面会话这次启动之前的对话，JSON 数组；要先 attach
+    #[napi]
+    pub fn chat_history(&self, id: String) -> AsyncTask<HistoryJob> {
+        let state = self.lock();
+        let begin = state
+            .index(&id)
+            .and_then(|ix| state.views[ix].output.clone())
+            .and_then(|kept| match &*kept.lock().unwrap() {
+                Output::Chat(log) => serde_json::from_str(log.first()?).ok(),
+                Output::Raw(_) => None,
+            });
+        AsyncTask::new(HistoryJob {
+            begin: begin.unwrap_or_default(),
+        })
+    }
+
+    /// 把已经打开的 Claude 会话换到终端或图形界面：停掉 CLI，再用另一种方式接着同一个会话启动
+    #[napi]
+    pub fn switch_view(&self, id: String, chat: bool) -> napi::Result<()> {
+        let mut state = self.lock();
+        let ix = state.index(&id).ok_or_else(|| error("会话已经不存在"))?;
+        if state.stale {
+            return Err(error("后台服务还是旧版本，先切换到当前版本再用图形界面"));
+        }
+        state.views[ix].chat = Some(chat);
+        let current = state.views[ix].terminal.take();
+        if let Some(terminal) = current {
+            // 不再接这一轮的事件，否则 CLI 退出会把会话标成「已中断」
+            state.views[ix].run = None;
+            state.views[ix].output = None;
+            let task = &mut state.views[ix].task;
+            if matches!(task.status(), Status::Running | Status::Waiting) {
+                task.transition(Status::Interrupted);
+            }
+            terminal.shutdown();
+        }
+        let started = self.start(&mut state, ix, true);
+        self.changed(&state);
+        started.map_err(error)
+    }
+
+    #[napi]
+    pub fn chat_view(&self) -> bool {
+        chat::preferred(self.lock().store.root())
+    }
+
+    #[napi]
+    pub fn set_chat_view(&self, chat: bool) -> napi::Result<()> {
+        chat::set_preferred(self.lock().store.root(), chat)
+            .map_err(|failure| error(format!("会话界面的设置没有保存：{failure}")))
     }
 
     #[napi]
@@ -1744,6 +1866,10 @@ fn reattach(state: &mut State, terminals: Vec<TerminalInfo>) {
         match client.attach(&info) {
             Ok(terminal) if info.kind == Kind::Agent => {
                 if let Some(ix) = state.index(&info.task_id) {
+                    // 和设置不一样，说明是用户单独切换过的，之后重新启动也照这个来
+                    let chat = terminal.is_chat();
+                    state.views[ix].chat =
+                        (chat != chat::preferred(state.store.root())).then_some(chat);
                     state.views[ix].terminal = Some(terminal);
                     state.views[ix].run = Some(info.run);
                 }
@@ -1759,12 +1885,40 @@ enum CreatePlan {
     Directory(PathBuf, AgentKind, PathBuf),
 }
 
+pub struct HistoryJob {
+    begin: Value,
+}
+
+#[napi]
+impl NapiTask for HistoryJob {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> napi::Result<String> {
+        let (Some(path), Some(session), Some(bytes)) = (
+            self.begin["transcript"].as_str(),
+            self.begin["session"].as_str(),
+            self.begin["bytes"].as_u64(),
+        ) else {
+            return Ok("[]".into());
+        };
+        let entries = chat::transcript::read(path.as_ref(), session, bytes).map_err(error)?;
+        serde_json::to_string(&entries).map_err(error)
+    }
+
+    fn resolve(&mut self, _: Env, output: String) -> napi::Result<String> {
+        Ok(output)
+    }
+}
+
 pub struct CreateJob {
     fay: Fay,
     plan: Option<CreatePlan>,
     created: Option<Conversation>,
     /// 提交那一刻的待办关联；只有新建 worktree 的会话会带
     intent: Option<fay::workflow::todos::LinkIntent>,
+    /// 总管要用终端，而这时它还没登记成总管，启动前先定下来
+    chat: Option<bool>,
 }
 
 impl NapiTask for CreateJob {
@@ -1788,7 +1942,9 @@ impl NapiTask for CreateJob {
         let mut state = self.fay.lock();
         state.creating -= 1;
         state.persist.save(&task);
-        state.views.push(View::new(task));
+        let mut view = View::new(task);
+        view.chat = self.chat;
+        state.views.push(view);
         let ix = state.views.len() - 1;
         if let Err(message) = self.fay.start(&mut state, ix, false) {
             self.fay.report(message);

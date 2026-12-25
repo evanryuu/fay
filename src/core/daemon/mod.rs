@@ -8,6 +8,7 @@ pub use server::serve;
 
 use crate::{
     agent::{Envelope, Event},
+    chat::ChatCommand,
     session::task::Task,
     terminal::{ScreenLine, ScreenSpan, TerminalPalette},
 };
@@ -43,6 +44,9 @@ pub struct TerminalInfo {
     pub run: u64,
     pub closed: bool,
     pub palette: TerminalPalette,
+    /// 图形界面会话；旧版本的后台服务没有这个字段
+    #[serde(default)]
+    pub chat: bool,
 }
 
 /// 后台服务转给接管事件的窗口的消息
@@ -265,6 +269,13 @@ enum Request {
     Launch {
         task: Box<Task>,
         palette: TerminalPalette,
+        /// 用图形界面打开，只对 Claude 有效
+        #[serde(default)]
+        chat: bool,
+    },
+    Chat {
+        terminal: u64,
+        command: ChatCommand,
     },
     Shell {
         task_id: String,

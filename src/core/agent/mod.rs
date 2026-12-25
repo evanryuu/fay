@@ -1,5 +1,10 @@
 //! Launch installed interactive CLIs in a PTY. Hooks only report lifecycle events.
+mod screen;
+
+pub use screen::Screen;
+
 use crate::{
+    chat::{ChatEvent, ChatSession},
     session::task::{AgentKind, Status, Task},
     terminal::{Terminal, TerminalPalette},
     workflow::projects,
@@ -136,6 +141,86 @@ pub fn launch(
     events: async_channel::Sender<Envelope>,
     palette: TerminalPalette,
 ) -> Result<Arc<Terminal>> {
+    let (command, event_file) = prepare(task, data_root, false)?;
+    let terminal = Arc::new(Terminal::spawn(command, palette)?);
+    let follow = Screen::Terminal(terminal.clone());
+    follow_events(task, &event_file, events, &follow)?;
+    Ok(terminal)
+}
+
+/// 用图形界面打开的 Claude 会话；状态从 stream-json 推出来，hook 只用来拿会话 ID 和标题
+pub fn launch_chat(
+    task: &Task,
+    data_root: &Path,
+    events: async_channel::Sender<Envelope>,
+    palette: TerminalPalette,
+) -> Result<Arc<ChatSession>> {
+    anyhow::ensure!(
+        task.agent() == AgentKind::Claude,
+        "图形界面只支持 Claude Code"
+    );
+    let transcript = task.session().and_then(|session| {
+        crate::session::search::claude_files(data_root, task)
+            .ok()?
+            .into_iter()
+            .find(|path| path.file_stem().is_some_and(|stem| stem == session))
+    });
+    let begin = ChatEvent::Begin {
+        session: task.session().map(str::to_owned),
+        bytes: transcript
+            .as_ref()
+            .and_then(|path| fs::metadata(path).ok())
+            .map_or(0, |metadata| metadata.len()),
+        transcript,
+    };
+    let (command, event_file) = prepare(task, data_root, true)?;
+    let (id, run, sender) = (task.id().to_owned(), task.run(), events.clone());
+    let cwd = task.worktree().to_path_buf();
+    let session = ChatSession::start(command, begin, palette, move |event, waiting| {
+        for event in chat_status(event, waiting, &cwd) {
+            let _ = sender.send_blocking(Envelope {
+                task_id: id.clone(),
+                run,
+                event,
+            });
+        }
+    })?;
+    follow_events(task, &event_file, events, &Screen::Chat(session.clone()))?;
+    if task.session().is_none() && !task.prompt().trim().is_empty() {
+        session.send(task.prompt(), vec![])?;
+    }
+    Ok(session)
+}
+
+/// 图形界面会话里发生的事对应的会话状态；waiting 是还没回答的授权请求数
+fn chat_status(event: &ChatEvent, waiting: usize, cwd: &Path) -> Vec<Event> {
+    match event {
+        ChatEvent::User { .. } => vec![Event::Running],
+        ChatEvent::Started { session, .. } => vec![Event::Session(session.clone()), Event::Running],
+        ChatEvent::Permission { tool, input, .. } => vec![
+            Event::Request(describe_request(
+                &json!({ "tool_name": tool, "tool_input": input, "cwd": cwd }),
+            )),
+            Event::Waiting,
+        ],
+        // 同时来了几个授权请求时，全部回答完才算又跑起来
+        ChatEvent::Answered { .. } | ChatEvent::PermissionCancelled { .. } if waiting == 0 => {
+            vec![Event::Running]
+        }
+        // 停在授权上时被打断，要先回到运行中，「已中断」才会生效
+        ChatEvent::TurnEnd {
+            interrupted: true, ..
+        } => vec![Event::Running, Event::Interrupted],
+        ChatEvent::TurnEnd { ok: true, .. } => vec![Event::Completed],
+        ChatEvent::TurnEnd { message, .. } => vec![Event::Failed(
+            message.clone().unwrap_or_else(|| "这一轮出错了".into()),
+        )],
+        _ => vec![],
+    }
+}
+
+/// 组装启动 CLI 的命令，返回命令和 hook 写事件的文件
+fn prepare(task: &Task, data_root: &Path, chat: bool) -> Result<(CommandBuilder, PathBuf)> {
     if !executable(task.executable()) {
         bail!(
             "找不到 {}：{}",
@@ -218,6 +303,9 @@ pub fn launch(
                 &settings,
                 serde_json::to_vec_pretty(&json!({"hooks":hooks, "theme":"auto"}))?,
             )?;
+            if chat {
+                command.args(crate::chat::ARGS);
+            }
             command.arg("--settings");
             command.arg(settings);
             // 不加 --strict-mcp-config：用户自己配的 MCP 照常加载，这里只是多一个 fay
@@ -232,11 +320,16 @@ pub fn launch(
             )?;
             command.arg("--mcp-config");
             command.arg(mcp);
-            if let Some(session) = task.session() {
+            // 打开后一句话都没说过的会话没有记录文件，--resume 会报找不到会话
+            let unsaved = task.session() == Some(task.id())
+                && crate::session::search::claude_files(data_root, task)
+                    .is_ok_and(|files| files.is_empty());
+            if let Some(session) = task.session().filter(|_| !unsaved) {
                 command.args(["--resume", session]);
             } else {
                 command.args(["--session-id", task.id()]);
-                if !task.prompt().is_empty() {
+                // 图形界面的第一条消息启动后从标准输入发
+                if !chat && !unsaved && !task.prompt().is_empty() {
                     command.args(["--", task.prompt()]);
                 }
             }
@@ -312,8 +405,18 @@ export default function (pi: any) {
             }
         }
     }
-    let terminal = Arc::new(Terminal::spawn(command, palette)?);
-    let weak = Arc::downgrade(&terminal);
+    Ok((command, event_file))
+}
+
+/// 后台线程读 hook 写下的事件，直到进程退出
+fn follow_events(
+    task: &Task,
+    event_file: &Path,
+    events: async_channel::Sender<Envelope>,
+    screen: &Screen,
+) -> Result<()> {
+    let weak = screen.downgrade();
+    let chat = screen.chat().is_some();
     let id = task.id().to_owned();
     let run = task.run();
     let claude_home = task
@@ -332,9 +435,11 @@ export default function (pi: any) {
         };
         let mut pending = String::new();
         loop {
-            let Some(terminal) = weak.upgrade() else {
+            let Some(screen) = weak.upgrade() else {
                 break;
             };
+            // 先看退没退出再读文件，退出前写下的事件不会漏
+            let exit = screen.exit_success();
             loop {
                 match reader.read_line(&mut pending) {
                     Ok(0) | Err(_) => break,
@@ -345,10 +450,11 @@ export default function (pi: any) {
                             }
                             let event = value["event"].as_str();
                             match event {
+                                Some("links") => send(Event::LinksChanged),
+                                _ if chat => {}
                                 Some("running" | "prompt") => send(Event::Running),
                                 Some("waiting") => send(Event::Waiting),
                                 Some("completed") => send(Event::Completed),
-                                Some("links") => send(Event::LinksChanged),
                                 Some("request") => {
                                     if let Some(text) = value["request"].as_str() {
                                         send(Event::Request(text.to_owned()));
@@ -379,18 +485,21 @@ export default function (pi: any) {
                     _ => break,
                 }
             }
-            if terminal.take_bell() {
+            if screen
+                .terminal()
+                .is_some_and(|terminal| terminal.take_bell())
+            {
                 send(Event::Waiting);
             }
-            if let Some(success) = terminal.exit_success() {
+            if let Some(success) = exit {
                 send(Event::Exited(success));
                 break;
             }
-            drop(terminal);
+            drop(screen);
             std::thread::sleep(Duration::from_millis(100));
         }
     });
-    Ok(terminal)
+    Ok(())
 }
 
 /// A CLI hook invokes this executable briefly; it never starts the desktop UI.

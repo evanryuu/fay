@@ -26,7 +26,7 @@ export interface NativeFay {
   discover(agent: string): string | null;
   create(draft: Draft, variant: number | null): Promise<string>;
   checkDraft(draft: Draft): string | null;
-  startInDirectory(directory: string, agent: string, executable: string): Promise<string>;
+  startInDirectory(directory: string, agent: string, executable: string, terminal?: boolean): Promise<string>;
   openConversation(id: string, resume: boolean): void;
   resume(id: string): void;
   setPending(id: string, pending: boolean): void;
@@ -81,6 +81,12 @@ export interface NativeFay {
   linkWorkItem(id: string, url: string): Promise<string>;
   unlinkWorkItem(id: string, key: string): void;
   quitConfirmation(stopAgents: boolean): string;
+  /** command 是 ChatCommand 的 JSON */
+  chat(id: string, command: string): void;
+  chatHistory(id: string): Promise<string>;
+  switchView(id: string, chat: boolean): void;
+  chatView(): boolean;
+  setChatView(chat: boolean): void;
   appearance(): string;
   setAppearance(key: string): void;
 }

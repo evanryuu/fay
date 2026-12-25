@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     agent::{Envelope, Event},
+    chat::ChatCommand,
     session::task::Task,
     terminal::{ScreenLine, TerminalPalette},
 };
@@ -189,11 +190,22 @@ impl Client {
     }
 
     pub fn launch(&self, task: &Task, palette: TerminalPalette) -> Result<Arc<RemoteTerminal>> {
+        self.launch_as(task, palette, false)
+    }
+
+    /// chat 为真时用图形界面打开；调用方要保证是 Claude，而且后台服务是当前版本
+    pub fn launch_as(
+        &self,
+        task: &Task,
+        palette: TerminalPalette,
+        chat: bool,
+    ) -> Result<Arc<RemoteTerminal>> {
         let id = self.inner.call(Request::Launch {
             task: Box::new(task.clone()),
             palette,
+            chat,
         })?;
-        self.watch(id, task.id(), Kind::Agent, task.run(), palette)
+        self.watch(id, task.id(), Kind::Agent, task.run(), palette, chat)
     }
 
     pub fn shell(
@@ -207,11 +219,18 @@ impl Client {
             cwd: cwd.to_path_buf(),
             palette,
         })?;
-        self.watch(id, task_id, Kind::Shell, 0, palette)
+        self.watch(id, task_id, Kind::Shell, 0, palette, false)
     }
 
     pub fn attach(&self, info: &TerminalInfo) -> Result<Arc<RemoteTerminal>> {
-        self.watch(info.id, &info.task_id, info.kind, info.run, info.palette)
+        self.watch(
+            info.id,
+            &info.task_id,
+            info.kind,
+            info.run,
+            info.palette,
+            info.chat,
+        )
     }
 
     /// 建 worktree 可能要一会儿，所以比普通请求等得久
@@ -296,6 +315,7 @@ impl Client {
         kind: Kind,
         run: u64,
         palette: TerminalPalette,
+        chat: bool,
     ) -> Result<Arc<RemoteTerminal>> {
         let (signal, changes) = async_channel::bounded(1);
         let shared = Arc::new(Shared {
@@ -321,6 +341,7 @@ impl Client {
         Ok(Arc::new(RemoteTerminal {
             client: self.inner.clone(),
             id,
+            chat,
             shared,
             palette: Mutex::new(palette),
             size: Mutex::new(None),
@@ -455,6 +476,7 @@ fn wait_for<T>(mut probe: impl FnMut() -> Option<T>) -> Option<T> {
 pub struct RemoteTerminal {
     client: Arc<Inner>,
     id: u64,
+    chat: bool,
     shared: Arc<Shared>,
     palette: Mutex<TerminalPalette>,
     size: Mutex<Option<(u16, u16)>>,
@@ -474,6 +496,16 @@ impl RemoteTerminal {
         *self.shared.output.lock().unwrap() = Some(sender);
         let replay: String = self.client.call(Request::Subscribe { terminal: self.id })?;
         Ok((STANDARD.decode(replay)?, receiver))
+    }
+    /// 是图形界面会话；订阅到的是一行一条 JSON 的事件，不是终端输出
+    pub fn is_chat(&self) -> bool {
+        self.chat
+    }
+    pub fn chat(&self, command: ChatCommand) -> Result<()> {
+        self.send(Request::Chat {
+            terminal: self.id,
+            command,
+        })
     }
     pub fn palette(&self) -> TerminalPalette {
         *self.palette.lock().unwrap()

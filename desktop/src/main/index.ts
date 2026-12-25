@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { BrowserWindow, Menu, Notification, app, dialog, ipcMain, nativeTheme, shell } from 'electron';
-import type { Command, Draft, FayEvent } from '../shared/types';
+import type { ChatCommand, Command, Draft, FayEvent } from '../shared/types';
 import { fayExecutable, loadNative, type NativeFay } from './native';
 
 /** fay 命令行的各种模式：hook、MCP、后台服务和编排子命令；参数格式见 src/app/main.rs 和 src/core/daemon/cli.rs */
@@ -160,7 +160,7 @@ function registerIpc() {
     const json = controller().checkDraft(d);
     return json ? JSON.parse(json) : null;
   });
-  handle('startInDirectory', (dir: string, agent: string, exe: string) => controller().startInDirectory(dir, agent, exe));
+  handle('startInDirectory', (dir: string, agent: string, exe: string, terminal?: boolean) => controller().startInDirectory(dir, agent, exe, terminal));
   handle('discover', (agent: string) => controller().discover(agent));
   handle('transcript', (id: string) => controller().transcript(id));
   handle('mergeRequests', async (id: string) => JSON.parse(await controller().mergeRequests(id)));
@@ -235,6 +235,11 @@ function registerIpc() {
     await controller().linkWorkItem(id, url);
   });
   handle('unlinkWorkItem', (id: string, key: string) => controller().unlinkWorkItem(id, key));
+  handle('chat', (id: string, command: ChatCommand) => controller().chat(id, JSON.stringify(command)));
+  handle('chatHistory', async (id: string) => JSON.parse(await controller().chatHistory(id)));
+  handle('switchView', (id: string, chat: boolean) => controller().switchView(id, chat));
+  handle('chatView', () => controller().chatView());
+  handle('setChatView', (chat: boolean) => controller().setChatView(chat));
   handle('setAppearance', (key: string) => controller().setAppearance(key));
 }
 

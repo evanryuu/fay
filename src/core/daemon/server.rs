@@ -3,7 +3,8 @@ use super::{
     build_id, socket_path,
 };
 use crate::{
-    agent::{self, Envelope, Event},
+    agent::{self, Envelope, Event, Screen},
+    chat,
     integrations::slack_listen,
     session::{
         history,
@@ -93,7 +94,7 @@ struct Entry {
     task_id: String,
     kind: Kind,
     run: u64,
-    terminal: Arc<Terminal>,
+    terminal: Screen,
     watchers: Vec<Watcher>,
     /// 后台服务经手每个事件，窗口在不在都能更新；fay_wait 靠它判断子任务停没停
     phase: Phase,
@@ -327,8 +328,9 @@ impl Daemon {
             latest_agent(&mut self.state.lock().unwrap(), task).is_none_or(|entry| entry
                 .terminal
                 .closed()
-                || ((entry.ready || entry.agent != AgentKind::Claude)
-                    && entry.terminal.bracketed_paste())),
+                || entry
+                    .terminal
+                    .accepts_messages(entry.ready || entry.agent != AgentKind::Claude)),
             "这个会话还在启动，等一会儿再发"
         );
         Ok(())
@@ -363,10 +365,9 @@ impl Daemon {
     }
 
     /// 粘贴和回车之间不能插进另一条消息，否则两条会并成一条发出去
-    fn submit(&self, terminal: &Terminal, text: &str) -> Result<()> {
+    fn submit(&self, terminal: &Screen, text: &str) -> Result<()> {
         let _turn = self.typing.lock().unwrap();
-        terminal.paste(text)?;
-        terminal.write(b"\r")
+        terminal.submit(text)
     }
 
     /// 总管答完用户的话，把回答记进动态；返回还在等这一轮收尾的总管，先别叫醒它们，否则下一轮的话会盖掉回答
@@ -590,7 +591,10 @@ impl Daemon {
                         && entry.agent == AgentKind::Claude
                         && entry.phase == Phase::Running
                 })
-                .map(|entry| (entry.task_id.clone(), entry.run, entry.terminal.clone()))
+                .and_then(|entry| {
+                    let terminal = entry.terminal.terminal()?.clone();
+                    Some((entry.task_id.clone(), entry.run, terminal))
+                })
         };
         let Some((task_id, run, screen)) = target else {
             return;
@@ -683,7 +687,7 @@ impl Daemon {
         }
     }
 
-    fn terminal(&self, id: u64) -> Result<Arc<Terminal>> {
+    fn screen(&self, id: u64) -> Result<Screen> {
         self.state
             .lock()
             .unwrap()
@@ -691,6 +695,23 @@ impl Daemon {
             .get(&id)
             .map(|entry| entry.terminal.clone())
             .context("终端已经不存在")
+    }
+
+    fn terminal(&self, id: u64) -> Result<Arc<Terminal>> {
+        self.screen(id)?
+            .terminal()
+            .cloned()
+            .context("这个会话开着图形界面，没有终端")
+    }
+
+    /// 总管和子任务也按这个启动；图形界面只支持 Claude，其他 Agent 一律开终端
+    fn launch(&self, task: &Task, palette: TerminalPalette, chat: bool) -> Result<Screen> {
+        let events = self.events.clone();
+        Ok(if chat && task.agent() == AgentKind::Claude {
+            Screen::Chat(agent::launch_chat(task, &self.root, events, palette)?)
+        } else {
+            Screen::Terminal(agent::launch(task, &self.root, events, palette)?)
+        })
     }
 
     fn handle(self: &Arc<Self>, connection: &Arc<Connection>, request: Request) -> Result<Value> {
@@ -706,9 +727,13 @@ impl Daemon {
                         .collect::<Vec<_>>()
                 )
             }
-            Request::Launch { task, palette } => {
+            Request::Launch {
+                task,
+                palette,
+                chat,
+            } => {
                 self.stop(task.id(), Kind::Agent);
-                let terminal = agent::launch(&task, &self.root, self.events.clone(), palette)?;
+                let terminal = self.launch(&task, palette, chat)?;
                 // 只有第一轮会带着指令启动，之后恢复的会话一直停在输入框上
                 let phase = if task.run() == 1 && !task.prompt().trim().is_empty() {
                     Phase::Starting
@@ -729,13 +754,20 @@ impl Daemon {
                 }
                 json!(id)
             }
+            Request::Chat { terminal, command } => {
+                self.screen(terminal)?
+                    .chat()
+                    .context("这个会话开着终端，不是图形界面")?
+                    .run(command)?;
+                Value::Null
+            }
             Request::Shell {
                 task_id,
                 cwd,
                 palette,
             } => {
                 self.stop(&task_id, Kind::Shell);
-                let terminal = Arc::new(Terminal::open(&cwd, palette)?);
+                let terminal = Screen::Terminal(Arc::new(Terminal::open(&cwd, palette)?));
                 let mut state = self.state.lock().unwrap();
                 json!(self.insert(&mut state, &task_id, Kind::Shell, 0, terminal, Phase::Idle))
             }
@@ -775,7 +807,7 @@ impl Daemon {
             }
             Request::Subscribe { terminal } => {
                 use base64::{Engine, engine::general_purpose::STANDARD};
-                let (replay, output) = self.terminal(terminal)?.subscribe();
+                let (replay, output) = self.screen(terminal)?.subscribe();
                 let connection = Arc::downgrade(connection);
                 // 回复发出之前就可能有输出推过去，客户端先登记接收再发请求，所以顺序不会乱
                 thread::spawn(move || {
@@ -838,7 +870,7 @@ impl Daemon {
                 Value::Null
             }
             Request::SetPalette { terminal, palette } => {
-                self.terminal(terminal)?.set_palette(palette);
+                self.screen(terminal)?.set_palette(palette);
                 Value::Null
             }
             Request::StartSelection {
@@ -883,7 +915,11 @@ impl Daemon {
                             watcher.notified.store(false, Ordering::Release);
                         }
                     }
-                    entry.terminal.clone()
+                    entry
+                        .terminal
+                        .terminal()
+                        .cloned()
+                        .context("这个会话开着图形界面，没有终端")?
                 };
                 json!(Frame {
                     lines: terminal
@@ -895,7 +931,7 @@ impl Daemon {
                     application_cursor: terminal.application_cursor(),
                 })
             }
-            Request::Text { terminal } => json!(self.terminal(terminal)?.screen()),
+            Request::Text { terminal } => json!(self.screen(terminal)?.screen()),
             Request::Shutdown { terminal } => {
                 let entry = self.state.lock().unwrap().terminals.remove(&terminal);
                 // 正在等这个会话的请求要醒过来，改按「已经退出」回答
@@ -970,8 +1006,7 @@ impl Daemon {
                     entry.phase = Phase::Running;
                     entry.terminal.clone()
                 };
-                terminal.paste(&text)?;
-                terminal.write(b"\r")?;
+                terminal.submit(&text)?;
                 if let Some(from) = from {
                     self.record_message(&from, &task, MessageKind::Send, &text);
                 }
@@ -1052,7 +1087,7 @@ impl Daemon {
             .or_else(|| state.terminals.values().next())
             .map(|entry| entry.terminal.palette())
             .unwrap_or_else(|| TerminalPalette::new(0x18181b, 0xffffff, [0x808080; 16]));
-        let terminal = match agent::launch(&task, &self.root, self.events.clone(), palette) {
+        let terminal = match self.launch(&task, palette, chat::preferred(&self.root)) {
             Ok(terminal) => terminal,
             Err(error) => {
                 task.transition(Status::Failed);
@@ -1137,7 +1172,7 @@ impl Daemon {
         task_id: &str,
         kind: Kind,
         run: u64,
-        terminal: Arc<Terminal>,
+        terminal: Screen,
         phase: Phase,
     ) -> u64 {
         state.next += 1;
@@ -1161,7 +1196,6 @@ impl Daemon {
         thread::spawn(move || {
             loop {
                 terminal.wait_for_change_blocking();
-                terminal.changed();
                 let closed = terminal.closed();
                 let Some(daemon) = daemon.upgrade() else {
                     break;
@@ -1206,6 +1240,7 @@ fn info(id: u64, entry: &Entry) -> TerminalInfo {
         run: entry.run,
         closed: entry.terminal.closed(),
         palette: entry.terminal.palette(),
+        chat: entry.terminal.chat().is_some(),
     }
 }
 

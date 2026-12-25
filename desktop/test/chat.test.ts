@@ -1,0 +1,79 @@
+// 图形界面会话：事件和历史记录怎么变成界面上的一条条消息
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { apply, fromHistory, newChat, rows, suggest, typing, type Chat } from '../src/renderer/src/chat.ts';
+import type { ChatEvent } from '../src/shared/types.ts';
+
+type Loose = ChatEvent extends infer E ? (E extends { seq: number } ? Omit<E, 'seq'> : never) : never;
+const play = (events: Loose[], chat: Chat = newChat()) => events.reduce((state, event) => apply(state, { seq: 0, ...event } as ChatEvent), chat);
+
+const said: Loose = { kind: 'user', text: '帮我写个文件', images: [] };
+const write: Loose = { kind: 'toolUse', id: 't1', name: 'Write', input: { file_path: '/work/a.txt' } };
+const ask: Loose = { kind: 'permission', request: 'r1', toolUse: 't1', tool: 'Write', description: '', input: {}, canRemember: true };
+
+test('streamed pieces grow one message and the finished text replaces it', () => {
+  const typed = play([said, { kind: 'textDelta', text: '好' }, { kind: 'textDelta', text: '的' }]);
+  assert.equal(typed.busy, true);
+  assert.deepEqual(typed.items.at(-1), { kind: 'assistant', text: '好的', streaming: true });
+  const done = play([{ kind: 'text', text: '好的。' }], typed);
+  assert.deepEqual(done.items.slice(1), [{ kind: 'assistant', text: '好的。', streaming: false }]);
+});
+
+test('a tool result fills in the matching call', () => {
+  const chat = play([said, write, { kind: 'toolResult', id: 't1', error: false, text: 'File created', patch: null }]);
+  const tool = chat.items.at(-1)!;
+  assert.ok(tool.kind === 'tool' && tool.result === 'File created' && !tool.error);
+});
+
+test('requests wait in order, and saying why not counts as a message', () => {
+  const waiting = play([said, write, ask, { ...ask, request: 'r2', toolUse: 't2' }]);
+  assert.deepEqual(waiting.asks.map((item) => item.request), ['r1', 'r2']);
+  const refused = play([{ kind: 'answered', request: 'r1', decision: 'deny', message: '换个名字' }], waiting);
+  assert.deepEqual(refused.asks.map((item) => item.request), ['r2']);
+  assert.ok(refused.items.some((item) => item.kind === 'tool' && item.denied));
+  assert.deepEqual(refused.items.at(-1), { kind: 'user', text: '换个名字', images: [] });
+});
+
+test('a request disappears when claude withdraws it or the turn ends', () => {
+  assert.equal(play([said, ask, { kind: 'permissionCancelled', request: 'r1' }]).asks.length, 0);
+  const stopped = play([said, ask, { kind: 'turnEnd', ok: false, interrupted: true, message: null }]);
+  assert.equal(stopped.asks.length, 0);
+  assert.equal(stopped.busy, false);
+  assert.deepEqual(stopped.items.at(-1), { kind: 'notice', tone: 'muted', text: '已停止' });
+});
+
+test('a crash explains itself, closing a conversation does not', () => {
+  const crashed = play([said, { kind: 'exited', code: 1, stderr: 'boom\n' }]);
+  assert.equal(crashed.running, false);
+  assert.deepEqual(crashed.items.at(-1), { kind: 'notice', tone: 'error', text: 'Claude 意外退出了（退出码 1）：boom' });
+  assert.equal(play([said, { kind: 'exited', code: null, stderr: '' }]).items.length, 1);
+});
+
+test('clearing the conversation starts from an empty page', () => {
+  const chat = play([said, { kind: 'text', text: '好' }, { kind: 'reset' }]);
+  assert.equal(chat.items.length, 1);
+});
+
+test('consecutive tool calls share a row and text between them splits it', () => {
+  const chat = play([said, write, { ...write, id: 't2' }, { kind: 'text', text: '接着' }, { ...write, id: 't3' }]);
+  assert.deepEqual(rows(chat.items).map((row) => ('tools' in row ? row.tools.length : row.item.kind)), ['user', 2, 'assistant', 1]);
+});
+
+test('saved conversations keep stops and compactions', () => {
+  const items = fromHistory([{ kind: 'user', text: '你好', images: [] }, { kind: 'interrupted' }, { kind: 'compacted' }]);
+  assert.deepEqual(items.map((item) => item.kind), ['user', 'notice', 'notice']);
+});
+
+test('a slash completes only at the start and an at-sign after a space', () => {
+  assert.deepEqual(typing('/com', 4), { sign: '/', query: 'com', from: 0 });
+  assert.equal(typing('看 /com', 6), null);
+  assert.equal(typing('/compact now', 12), null);
+  assert.deepEqual(typing('看 @src/a', 8), { sign: '@', query: 'src/a', from: 2 });
+  assert.equal(typing('a@b.com', 7), null);
+});
+
+test('names starting with the query come first', () => {
+  const command = (name: string) => ({ name, description: '', argumentHint: '' });
+  assert.deepEqual(suggest('/', 'co', [command('recompile'), command('compact')], []).map((item) => item.insert), ['/compact ', '/recompile ']);
+  assert.deepEqual(suggest('@', 'app', [], ['app/readme.md', 'src/App.tsx']).map((item) => item.insert), ['@src/App.tsx ']);
+});
