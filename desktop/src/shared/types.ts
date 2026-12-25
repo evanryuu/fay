@@ -92,11 +92,15 @@ export interface ChatShell {
 
 /** 子 Agent 的进展 */
 export interface ChatAgent {
+  /** 任务编号，单独停掉它时用 */
+  task: string;
   state: 'running' | 'completed' | 'stopped' | 'failed';
-  /** 正在做的那一步，刚启动和结束后是空的 */
-  activity: string;
-  tools: number;
+  startedMs: number;
   ms: number;
+  tools: number;
+  tokens: number;
+  /** 结束时它最后说的那句话的开头 */
+  result: string;
 }
 
 export type ChatEvent = { seq: number } & (
@@ -124,6 +128,8 @@ export type ChatEvent = { seq: number } & (
   | { kind: 'task'; text: string }
   | { kind: 'shells'; running: ChatShell[] }
   | ({ kind: 'agent'; id: string } & ChatAgent)
+  | { kind: 'agentStep'; agent: string; id: string; name: string; input: Record<string, unknown> }
+  | { kind: 'agentStepEnd'; agent: string; id: string; error: boolean }
   | { kind: 'turnEnd'; ok: boolean; interrupted: boolean; message: string | null }
   | { kind: 'usage'; used: number; window: number }
   | { kind: 'refused'; message: string }
@@ -143,6 +149,7 @@ export type ChatCommand =
   | { kind: 'send'; text: string; images: ChatImage[] }
   | { kind: 'answer'; request: string; decision: ChatDecision; input?: Record<string, unknown>; message?: string }
   | { kind: 'interrupt' }
+  /** shell 和子 Agent 都用它停 */
   | { kind: 'stopShell'; id: string }
   | { kind: 'model'; model: string }
   | { kind: 'effort'; effort: string }

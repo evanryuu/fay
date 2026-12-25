@@ -7,6 +7,7 @@ import * as chats from '../chats';
 import { AskCard, type Answer } from './ChatAsk';
 import { ChatComposer } from './ChatComposer';
 import { Agents, RowView, duration } from './ChatRows';
+import { CrewPanel } from './ChatCrew';
 import { ShellList } from './ChatShells';
 import { Button, cx } from './ui';
 
@@ -71,7 +72,7 @@ function Messages({ chat }: { chat: Chat }) {
 
   const last = list[list.length - 1];
   const streaming = last && 'item' in last && last.item.kind === 'assistant' && last.item.streaming;
-  const pending = last && ('tools' in last ? last.tools : 'agent' in last ? [last.agent] : []);
+  const pending = last && ('tools' in last ? last.tools : 'agents' in last ? last.agents : []);
   const toolRunning = pending?.some((tool) => tool.result === null);
   return (
     <div className="chat-viewport">
@@ -171,6 +172,7 @@ export function ChatPane({ task, focusToken }: { task: Conversation; focusToken:
             }}
           />
         )}
+        {running && chat.crew.length > 0 && <CrewPanel key={`${id}:${chat.crew[0]}`} chat={chat} run={run} />}
         {chat.shells.length > 0 && <ShellList id={id} chat={chat} run={run} />}
         {running ? (
           <ChatComposer key={id} task={task} chat={chat} focusToken={focusToken} run={run} />

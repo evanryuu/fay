@@ -108,14 +108,35 @@ test('running shells go away when claude exits', () => {
   assert.deepEqual(play([{ kind: 'exited', code: 0, stderr: '' }], chat).shells, []);
 });
 
-test('a sub-agent takes its own row between other tool calls', () => {
-  const call = (id: string, name: string): Loose => ({ kind: 'toolUse', id, name, input: {} });
+const call = (id: string, name: string): Loose => ({ kind: 'toolUse', id, name, input: {} });
+const agent = (id: string, state: 'running' | 'completed' | 'stopped', more = {}): Loose => ({ kind: 'agent', id, task: `task-${id}`, state, startedMs: 1, ms: 0, tools: 0, tokens: 0, result: '', ...more });
+
+test('sub-agents started together share a row of their own between other tool calls', () => {
   const list = rows(play([call('a', 'Read'), call('b', 'Agent'), call('c', 'Agent'), call('d', 'Read')]).items);
-  assert.deepEqual(list.map((row) => ('agent' in row ? row.agent.id : 'tools' in row ? row.tools.map((tool) => tool.id) : row.item.kind)), [['a'], 'b', 'c', ['d']]);
+  const ids = (tools: { id: string }[]) => tools.map((tool) => tool.id);
+  assert.deepEqual(list.map((row) => ('agents' in row ? { agents: ids(row.agents) } : 'tools' in row ? ids(row.tools) : row.item.kind)), [['a'], { agents: ['b', 'c'] }, ['d']]);
 });
 
-test('a stopped sub-agent keeps the step count it had', () => {
-  const step = (state: 'running' | 'stopped', activity: string, tools: number, ms: number): Loose => ({ kind: 'agent', id: 'b', state, activity, tools, ms });
-  const chat = play([step('running', 'Running tests', 3, 4000), step('stopped', '', 0, 0)]);
-  assert.deepEqual(chat.agents.b, { state: 'stopped', activity: '', tools: 3, ms: 4000 });
+test('a stopped sub-agent keeps the counts it had and the steps it took', () => {
+  const chat = play([
+    call('b', 'Agent'),
+    agent('b', 'running'),
+    { kind: 'agentStep', agent: 'b', id: 's1', name: 'Bash', input: { command: 'ls' } },
+    { kind: 'agentStep', agent: 'b', id: 's2', name: 'Read', input: {} },
+    { kind: 'agentStepEnd', agent: 'b', id: 's1', error: true },
+    agent('b', 'running', { tools: 3, tokens: 900 }),
+    agent('b', 'stopped', { ms: 4000 }),
+  ]);
+  const { tools, tokens, ms, steps } = chat.agents.b!;
+  assert.deepEqual({ tools, tokens, ms, steps: steps.map((step) => step.state) }, { tools: 3, tokens: 900, ms: 4000, steps: ['failed', 'running'] });
+});
+
+test('sub-agents that overlap are one batch, and the next ones start a new batch', () => {
+  const both = play([call('a', 'Agent'), call('b', 'Agent'), agent('a', 'running'), agent('b', 'running'), agent('a', 'completed')]);
+  assert.deepEqual(both.crew, ['a', 'b']);
+  const later = [call('c', 'Agent'), agent('c', 'running')];
+  assert.deepEqual(play(later, both).crew, ['a', 'b', 'c']);
+  assert.deepEqual(play([agent('b', 'completed'), ...later], both).crew, ['c']);
+  // 子 Agent 自己派出的，主对话里没有对应的工具调用
+  assert.deepEqual(play([agent('nested', 'running')], both).crew, ['a', 'b']);
 });

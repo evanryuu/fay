@@ -1,25 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { ChevronRight, Square, SquareTerminal } from 'lucide-react';
 import type { ChatCommand, ChatShell } from '@shared/types';
 import { fay } from '../api';
 import type { Chat } from '../chat';
 import * as chats from '../chats';
 import { str } from '../tools';
-import { duration } from './ChatRows';
+import { duration, useNow } from './ChatRows';
 import { Folding } from './ChatTools';
 import { cx } from './ui';
 
 /** 终端里的颜色和光标控制符 */
 const ESCAPES = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
-
-function useNow() {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  return now;
-}
 
 function Output({ id, shell, command }: { id: string; shell: string; command: string }) {
   const { value: output, failure } = chats.useRefreshed(`${id}:${shell}`, true, async () => (await fay.chatShell(id, shell)).replace(ESCAPES, ''));
@@ -89,15 +80,15 @@ export function ShellList({ id, chat, run }: { id: string; chat: Chat; run: (com
     return tool?.kind === 'tool' ? str(tool.input, 'command') : '';
   };
   return (
-    <section className="chat-shells" aria-label="后台运行的 shell">
-      <button type="button" className="chat-shells-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <section className="chat-strip" aria-label="后台运行的 shell">
+      <button type="button" className="chat-strip-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <SquareTerminal className="size-4 shrink-0" strokeWidth={1.75} />
         <span className="shrink-0">{chat.shells.length} 个 shell 正在运行</span>
         <span className="chat-muted min-w-0 flex-1 truncate">{!open && chat.shells.map((shell) => shell.description).join('、')}</span>
         <ChevronRight className="chat-chevron" strokeWidth={2} />
       </button>
       <Folding open={open}>
-        <div className="chat-shells-list">
+        <div className="chat-strip-list">
           {chat.shells.map((shell) => (
             <ShellRow key={shell.id} id={id} shell={shell} command={commandOf(shell)} now={now} onStop={() => run({ kind: 'stopShell', id: shell.id })} />
           ))}

@@ -13,6 +13,15 @@ export interface Tool {
   patch: ChatPatch | null;
 }
 
+export interface Step {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+  state: 'running' | 'done' | 'failed';
+}
+
+export type Agent = ChatAgent & { steps: Step[] };
+
 export type Item =
   | { kind: 'user'; text: string; images: ChatImage[] }
   | { kind: 'assistant'; text: string; streaming: boolean }
@@ -27,7 +36,9 @@ export interface Chat {
   /** 等用户回答的授权请求，先来的排前面 */
   asks: Ask[];
   /** 这次启动后派出的子 Agent，按派它的那次工具调用编号 */
-  agents: Record<string, ChatAgent>;
+  agents: Record<string, Agent>;
+  /** 最近一批并行的子 Agent，按派出顺序；全部结束后再派就是新的一批 */
+  crew: string[];
   shells: ChatShell[];
   busy: boolean;
   compacting: boolean;
@@ -45,6 +56,7 @@ export function newChat(): Chat {
     items: [],
     asks: [],
     agents: {},
+    crew: [],
     shells: [],
     busy: false,
     compacting: false,
@@ -87,6 +99,11 @@ function settle(items: Item[]): Item[] {
 
 function notice(items: Item[], tone: 'muted' | 'error', text: string): Item[] {
   return [...settle(items), { kind: 'notice', tone, text }];
+}
+
+function withSteps(chat: Chat, id: string, change: (steps: Step[]) => Step[]): Chat {
+  const agent = chat.agents[id];
+  return agent ? { ...chat, agents: { ...chat.agents, [id]: { ...agent, steps: change(agent.steps) } } } : chat;
 }
 
 export function apply(chat: Chat, event: ChatEvent): Chat {
@@ -157,17 +174,41 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
     case 'shells':
       return { ...chat, shells: event.running };
     case 'agent': {
-      const { id, state, activity, tools, ms } = event;
+      const { id, task, state, startedMs, ms, tools, tokens, result } = event;
       const before = chat.agents[id];
-      // 被停止时 CLI 不带用量，留着上一次的
-      return { ...chat, agents: { ...chat.agents, [id]: { state, activity, tools: tools || (before?.tools ?? 0), ms: ms || (before?.ms ?? 0) } } };
+      const agent: Agent = {
+        task,
+        state,
+        // 还没切换到当前版本的后台服务不带启动时间
+        startedMs: startedMs ?? before?.startedMs ?? Date.now(),
+        ms,
+        // 刚启动和被停止时 CLI 不带用量，留着上一次的
+        tools: tools || (before?.tools ?? 0),
+        tokens: tokens || (before?.tokens ?? 0),
+        result,
+        steps: before?.steps ?? [],
+      };
+      const next = { ...chat, agents: { ...chat.agents, [id]: agent } };
+      // 子 Agent 自己又派出的不单独列
+      const ours = items.some((item) => item.kind === 'tool' && item.id === id);
+      if (state !== 'running' || !ours) return next;
+      const crew = chat.crew.some((member) => chat.agents[member]?.state === 'running') ? chat.crew : [];
+      return { ...next, crew: crew.includes(id) ? crew : [...crew, id] };
     }
+    case 'agentStep': {
+      const { id, name, input } = event;
+      return withSteps(chat, event.agent, (steps) => [...steps, { id, name, input, state: 'running' }]);
+    }
+    case 'agentStepEnd':
+      return withSteps(chat, event.agent, (steps) =>
+        steps.map((step) => (step.id === event.id ? { ...step, state: event.error ? 'failed' : 'done' } : step)),
+      );
     case 'compacting':
       return { ...chat, busy: true, compacting: true };
     case 'compacted':
       return { ...chat, compacting: false, items: notice(items, 'muted', '之前的对话已压缩') };
     case 'reset':
-      return { ...chat, asks: [], usage: null, items: [{ kind: 'notice', tone: 'muted', text: '已清空，从这里开始是新的对话' }] };
+      return { ...chat, asks: [], usage: null, crew: [], items: [{ kind: 'notice', tone: 'muted', text: '已清空，从这里开始是新的对话' }] };
     case 'refused':
       return { ...chat, items: notice(items, 'error', event.message) };
     case 'turnEnd': {
@@ -177,7 +218,7 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
       return { ...ended, items: settle(items) };
     }
     case 'exited': {
-      const ended = { ...chat, busy: false, compacting: false, running: false, asks: [], shells: [] };
+      const ended = { ...chat, busy: false, compacting: false, running: false, asks: [], shells: [], crew: [] };
       // 用户关掉会话也会走到这里，那时没有错误输出，不提示
       const detail = event.stderr.trim();
       if (!detail || event.code === 0 || event.code === null) return { ...ended, items: settle(items) };
@@ -189,16 +230,18 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
 /** 旧版 CLI 里这个工具叫 Task */
 export const isAgent = (tool: Tool) => tool.name === 'Agent' || tool.name === 'Task';
 
-/** 界面上的一行：连续的工具调用收成一组，子 Agent 自己占一行 */
-export type Row = { key: string; item: Exclude<Item, Tool> } | { key: string; tools: Tool[] } | { key: string; agent: Tool };
+/** 界面上的一行：连续的工具调用收成一组，连着派出的子 Agent 另收一组 */
+export type Row = { key: string; item: Exclude<Item, Tool> } | { key: string; tools: Tool[] } | { key: string; agents: Tool[] };
 
 export function rows(items: Item[]): Row[] {
   const list: Row[] = [];
   items.forEach((item, index) => {
     const last = list[list.length - 1];
     if (item.kind !== 'tool') list.push({ key: String(index), item });
-    else if (isAgent(item)) list.push({ key: String(index), agent: item });
-    else if (last && 'tools' in last) last.tools.push(item);
+    else if (isAgent(item)) {
+      if (last && 'agents' in last) last.agents.push(item);
+      else list.push({ key: String(index), agents: [item] });
+    } else if (last && 'tools' in last) last.tools.push(item);
     else list.push({ key: String(index), tools: [item] });
   });
   return list;

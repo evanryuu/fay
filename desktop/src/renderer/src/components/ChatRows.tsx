@@ -1,10 +1,10 @@
-import { createContext, memo, useContext, useLayoutEffect, useRef, useState } from 'react';
-import { Bot, ChevronRight } from 'lucide-react';
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ChevronRight } from 'lucide-react';
 import type { ChatAgent, ChatImage } from '@shared/types';
 import { fay } from '../api';
 import { fromHistory, rows, type Item, type Row, type Tool } from '../chat';
 import * as chats from '../chats';
-import { str } from '../tools';
+import { describe, str } from '../tools';
 import { ChatMarkdown, CopyButton } from './ChatMarkdown';
 import { Folding, ToolGroup } from './ChatTools';
 import { cx } from './ui';
@@ -85,6 +85,16 @@ export function duration(seconds: number): string {
   return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
 }
 
+/** 每秒更新一次的当前时间 */
+export function useNow() {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
 /** 子 Agent 所在的会话、已知的进展，和 Claude 是不是还在运行 */
 export const Agents = createContext<{ id: string; known: Record<string, ChatAgent>; running: boolean }>({ id: '', known: {}, running: false });
 
@@ -128,9 +138,10 @@ function AgentSteps({ tool, running }: { tool: Tool; running: boolean }) {
   );
 }
 
-const OUTCOME = { completed: '已完成', stopped: '已停止', failed: '失败' };
+export const OUTCOME = { completed: '已完成', stopped: '已停止', failed: '失败' };
 
-function AgentCard({ tool, busy }: { tool: Tool; busy: boolean }) {
+/** 对话里的一个子 Agent：一行灰字，点开看它的完整过程；实时进展在输入框上方那一条里 */
+function AgentRow({ tool, busy }: { tool: Tool; busy: boolean }) {
   const [open, setOpen] = useState(false);
   const { known, running: alive } = useContext(Agents);
   const agent = known[tool.id];
@@ -138,19 +149,12 @@ function AgentCard({ tool, busy }: { tool: Tool; busy: boolean }) {
   const failed = tool.denied || tool.error || agent?.state === 'failed';
   // Claude 退出时还在跑的，不会再收到结束事件
   const outcome = tool.denied ? '已拒绝' : tool.error ? '失败' : agent && OUTCOME[agent.state === 'running' ? 'stopped' : agent.state];
-  const facts = [
-    running ? agent?.activity || '正在启动' : outcome,
-    agent?.tools ? `${agent.tools} 次工具调用` : '',
-    agent?.ms ? duration(Math.round(agent.ms / 1000)) : '',
-  ].filter(Boolean);
+  const facts = running ? '进行中' : [outcome, agent?.tools ? `${agent.tools} 次工具调用` : '', agent?.ms ? duration(Math.round(agent.ms / 1000)) : ''].filter(Boolean).join(' · ');
   return (
-    <div className="chat-agent">
-      <button type="button" className="chat-agent-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Bot className="chat-agent-icon" strokeWidth={1.75} />
-        <span className="chat-agent-title">
-          <span className={cx('chat-tool-label', running && 'chat-shimmer')}>{str(tool.input, 'description') || '子 Agent'}</span>
-          <span className={cx('chat-agent-facts', failed && 'chat-failed')}>{facts.join(' · ') || str(tool.input, 'subagent_type') || '子 Agent'}</span>
-        </span>
+    <div>
+      <button type="button" className="chat-tool" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span className="chat-tool-label">{describe(tool.name, tool.input)}</span>
+        {facts && <span className={cx('chat-agent-facts', failed && 'chat-failed')}>{facts}</span>}
         <ChevronRight className="chat-chevron" strokeWidth={2} />
       </button>
       <Folding open={open}>
@@ -160,8 +164,30 @@ function AgentCard({ tool, busy }: { tool: Tool; busy: boolean }) {
   );
 }
 
+function AgentGroup({ tools, busy }: { tools: Tool[]; busy: boolean }) {
+  const [open, setOpen] = useState(false);
+  if (tools.length === 1) return <AgentRow tool={tools[0]!} busy={busy} />;
+  return (
+    <div>
+      <button type="button" className="chat-tool" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span className="chat-tool-label">派出 {tools.length} 个子 Agent</span>
+        <ChevronRight className="chat-chevron" strokeWidth={2} />
+      </button>
+      <Folding open={open}>
+        <div className="chat-group">
+          <div className="chat-steps">
+            {tools.map((tool) => (
+              <AgentRow key={tool.id} tool={tool} busy={busy} />
+            ))}
+          </div>
+        </div>
+      </Folding>
+    </div>
+  );
+}
+
 export function RowView({ row, busy, last, fresh }: { row: Row; busy: boolean; last: boolean; fresh: boolean }) {
-  if ('agent' in row) return <AgentCard tool={row.agent} busy={busy} />;
+  if ('agents' in row) return <AgentGroup tools={row.agents} busy={busy} />;
   if ('tools' in row) return <ToolGroup tools={row.tools} busy={busy} last={last} />;
   return <Entry item={row.item} fresh={fresh} />;
 }

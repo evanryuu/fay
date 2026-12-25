@@ -391,31 +391,56 @@ fn only_background_tasks_of_the_main_conversation_report_completion() {
 }
 
 #[test]
-fn a_sub_agent_reports_each_step_and_how_it_ended_but_commands_do_not() {
+fn a_sub_agent_reports_each_step_and_its_conclusion_but_commands_do_not() {
     let mut agents = Agents::default();
     let shown: Vec<_> = [
         r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1","description":"查一下","task_type":"local_agent"}"#,
         r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"toolu_2","description":"sleep 5","task_type":"local_bash"}"#,
-        r#"{"type":"system","subtype":"task_progress","task_id":"a1","tool_use_id":"toolu_1","description":"Running tests","usage":{"tool_uses":1,"duration_ms":2607}}"#,
+        r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"content":[{"type":"text","text":"先看看"},{"type":"tool_use","id":"toolu_3","name":"Bash","input":{"command":"ls","timeout":5}}]}}"#,
+        r#"{"type":"user","parent_tool_use_id":"toolu_1","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_3","content":"x","is_error":true}]}}"#,
         r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_2","status":"completed","summary":"sleep 5"}"#,
-        r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_1","status":"stopped","summary":"查一下"}"#,
+        r###"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"content":[{"type":"tool_use","id":"toolu_4","name":"SubagentHandback","input":{"message":"\n查完了：\n## **3 处**差距\n\n细节"}}]}}"###,
+        r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_1","status":"completed","summary":"查一下","usage":{"tool_uses":1,"duration_ms":2607,"total_tokens":900}}"#,
     ]
     .iter()
-    .filter_map(|line| agents.progress(&parse(line)))
+    .flat_map(|line| agents.observe(&parse(line)))
+    .map(|mut event| {
+        if let ChatEvent::Agent { started_ms, ms, state, .. } = &mut event {
+            assert!(*started_ms > 0);
+            *started_ms = 0;
+            if *state == AgentState::Running {
+                *ms = 0;
+            }
+        }
+        event
+    })
     .collect();
-    let agent = |state, activity: &str, tools, ms| ChatEvent::Agent {
+    let agent = |state, ms, tools, tokens, result: &str| ChatEvent::Agent {
         id: "toolu_1".into(),
+        task: "a1".into(),
         state,
-        activity: activity.into(),
-        tools,
+        started_ms: 0,
         ms,
+        tools,
+        tokens,
+        result: result.into(),
     };
     assert_eq!(
         shown,
         [
-            agent(AgentState::Running, "", 0, 0),
-            agent(AgentState::Running, "Running tests", 1, 2607),
-            agent(AgentState::Stopped, "", 0, 0),
+            agent(AgentState::Running, 0, 0, 0, ""),
+            ChatEvent::AgentStep {
+                agent: "toolu_1".into(),
+                id: "toolu_3".into(),
+                name: "Bash".into(),
+                input: json!({ "command": "ls" }),
+            },
+            ChatEvent::AgentStepEnd {
+                agent: "toolu_1".into(),
+                id: "toolu_3".into(),
+                error: true,
+            },
+            agent(AgentState::Completed, 2607, 1, 900, "3 处差距"),
         ]
     );
 }
