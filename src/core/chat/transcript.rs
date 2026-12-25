@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{BufRead, BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -47,21 +47,45 @@ pub enum Entry {
 const COMMAND_ECHO: [&str; 3] = ["<command-", "<local-command-", "<bash-"];
 const INTERRUPTED: &str = "[Request interrupted by user";
 
+/// 派出子 Agent 的工具调用编号写在它记录旁边的 meta 文件里；还没开始写记录时返回空
+pub fn read_agent(transcripts: &[PathBuf], tool_use: &str) -> Result<Vec<Entry>> {
+    let files = transcripts
+        .iter()
+        .filter_map(|path| fs::read_dir(path.with_extension("").join("subagents")).ok())
+        .flatten();
+    for path in files.filter_map(|file| Some(file.ok()?.path())) {
+        let Some(stem) = path
+            .to_str()
+            .and_then(|path| path.strip_suffix(".meta.json"))
+        else {
+            continue;
+        };
+        let meta: Value = serde_json::from_slice(&fs::read(&path)?).unwrap_or_default();
+        let record = format!("{stem}.jsonl");
+        if meta["toolUseId"] == tool_use && Path::new(&record).exists() {
+            return parse(BufReader::new(fs::File::open(record)?), |_| true);
+        }
+    }
+    Ok(vec![])
+}
+
 /// 只读这个会话自己的主对话：跳过子 Agent（sidechain）、系统插入的 meta 行和别的会话的行，和 `session::search` 的过滤一致；只看前 bytes 个字节
 pub fn read(path: &Path, session: &str, bytes: u64) -> Result<Vec<Entry>> {
+    parse(BufReader::new(fs::File::open(path)?.take(bytes)), |value| {
+        value["sessionId"] == session && value["isSidechain"] != true
+    })
+}
+
+fn parse(lines: impl BufRead, belongs: impl Fn(&Value) -> bool) -> Result<Vec<Entry>> {
     let mut entries = vec![];
     let mut tools: HashMap<String, usize> = HashMap::new();
-    for line in BufReader::new(fs::File::open(path)?.take(bytes)).lines() {
+    for line in lines.lines() {
         let line = line?;
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         // `/compact` 之后的长摘要以用户身份写进记录，但它不是用户说的话
-        if value["sessionId"] != session
-            || value["isSidechain"] == true
-            || value["isMeta"] == true
-            || value["isCompactSummary"] == true
-        {
+        if !belongs(&value) || value["isMeta"] == true || value["isCompactSummary"] == true {
             continue;
         }
         let content = &value["message"]["content"];
@@ -105,6 +129,11 @@ pub fn read(path: &Path, session: &str, bytes: u64) -> Result<Vec<Entry>> {
                             if !text.is_empty() {
                                 entries.push(Entry::Thinking { text: text.into() });
                             }
+                        }
+                        // 后台子 Agent 用这个工具交最终报告，报告就是它的回答
+                        Some("tool_use") if part["name"] == "SubagentHandback" => {
+                            let report = part["input"]["message"].as_str().unwrap_or_default();
+                            push_assistant(&mut entries, report)
                         }
                         Some("tool_use") => {
                             let id = part["id"].as_str().unwrap_or_default().to_owned();

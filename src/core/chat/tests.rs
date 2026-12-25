@@ -1,7 +1,7 @@
 // 样本行取自 CLI 2.1.332 的真实输出，路径和 id 换成了短的假值
 use super::{
-    BackgroundTasks, ChatEvent, Decision, Image, answer_message, events, log::Log, pending_request,
-    transcript, user_message,
+    AgentState, Agents, BackgroundTasks, ChatEvent, Decision, Image, answer_message, events,
+    log::Log, pending_request, transcript, user_message,
 };
 use serde_json::{Value, json};
 
@@ -369,10 +369,10 @@ fn only_background_tasks_of_the_main_conversation_report_completion() {
     let shown: Vec<_> = [
         r#"{"type":"system","subtype":"task_started","task_id":"f1","is_backgrounded":false}"#,
         r#"{"type":"system","subtype":"task_notification","task_id":"f1","output_file":"","summary":"sleep 6; echo main"}"#,
-        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","description":"等四秒"},{"task_id":"a1","description":"查一下"},{"task_id":"s1","description":"子任务","parent_task_id":"a1"}]}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","description":"等四秒"},{"task_id":"a1","description":"查一下","task_type":"local_agent"},{"task_id":"s1","description":"子任务","parent_task_id":"a1"}]}"#,
         r#"{"type":"system","subtype":"task_notification","task_id":"s1","owned_by_subagent":true,"summary":"Background command \"子任务\" completed (exit code 0)"}"#,
         r#"{"type":"system","subtype":"task_notification","task_id":"b1","summary":"Background command \"等四秒\" completed (exit code 0)"}"#,
-        r#"{"type":"system","subtype":"task_notification","task_id":"a1","summary":"第一行报告\n第二行报告","summary_is_report":true}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"a1","status":"completed","summary":"This agent's report was delivered to you as a message"}"#,
     ]
     .iter()
     .filter_map(|line| tasks.notice(&parse(line)))
@@ -388,4 +388,93 @@ fn only_background_tasks_of_the_main_conversation_report_completion() {
             },
         ]
     );
+}
+
+#[test]
+fn a_sub_agent_reports_each_step_and_how_it_ended_but_commands_do_not() {
+    let mut agents = Agents::default();
+    let shown: Vec<_> = [
+        r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1","description":"查一下","task_type":"local_agent"}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"toolu_2","description":"sleep 5","task_type":"local_bash"}"#,
+        r#"{"type":"system","subtype":"task_progress","task_id":"a1","tool_use_id":"toolu_1","description":"Running tests","usage":{"tool_uses":1,"duration_ms":2607}}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_2","status":"completed","summary":"sleep 5"}"#,
+        r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_1","status":"stopped","summary":"查一下"}"#,
+    ]
+    .iter()
+    .filter_map(|line| agents.progress(&parse(line)))
+    .collect();
+    let agent = |state, activity: &str, tools, ms| ChatEvent::Agent {
+        id: "toolu_1".into(),
+        state,
+        activity: activity.into(),
+        tools,
+        ms,
+    };
+    assert_eq!(
+        shown,
+        [
+            agent(AgentState::Running, "", 0, 0),
+            agent(AgentState::Running, "Running tests", 1, 2607),
+            agent(AgentState::Stopped, "", 0, 0),
+        ]
+    );
+}
+
+#[test]
+fn a_stopped_background_task_says_it_was_stopped() {
+    let mut tasks = BackgroundTasks::default();
+    tasks.notice(&parse(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","description":"查一下","task_type":"local_agent"},{"task_id":"b1","description":"跑服务","task_type":"local_bash"}]}"#));
+    let mut stop = |id: &str, summary: &str| {
+        tasks.notice(&json!({"type":"system","subtype":"task_notification","task_id":id,"status":"stopped","summary":summary}))
+    };
+    assert_eq!(
+        stop("a1", "查一下"),
+        Some(ChatEvent::Task {
+            text: "Agent \"查一下\" was stopped".into()
+        })
+    );
+    assert_eq!(
+        stop("b1", "跑服务"),
+        Some(ChatEvent::Task {
+            text: "Background command \"跑服务\" was stopped".into()
+        })
+    );
+}
+
+#[test]
+fn a_sub_agent_conversation_is_found_by_the_tool_call_that_started_it() {
+    let root = tempfile::tempdir().unwrap();
+    let transcript = root.path().join("s-1.jsonl");
+    let folder = root.path().join("s-1/subagents");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&transcript, "").unwrap();
+    for (name, tool) in [("agent-a", "toolu_other"), ("agent-b", "toolu_1")] {
+        std::fs::write(
+            folder.join(format!("{name}.meta.json")),
+            json!({ "toolUseId": tool }).to_string(),
+        )
+        .unwrap();
+        let lines = [
+            json!({"type":"user","sessionId":"s-1","isSidechain":true,"message":{"content":format!("任务 {tool}")}}),
+            json!({"type":"user","sessionId":"s-1","isSidechain":true,"isMeta":true,"message":{"content":"<system-reminder>"}}),
+            json!({"type":"assistant","sessionId":"s-1","isSidechain":true,"message":{"content":[{"type":"tool_use","id":"toolu_9","name":"SubagentHandback","input":{"message":"查完了"}}]}}),
+        ];
+        // 最后一行还没写完
+        let saved = lines.map(|line| format!("{line}\n")).concat() + "{\"type\":";
+        std::fs::write(folder.join(format!("{name}.jsonl")), saved).unwrap();
+    }
+    let files = [transcript];
+    assert_eq!(
+        transcript::read_agent(&files, "toolu_1").unwrap(),
+        [
+            transcript::Entry::User {
+                text: "任务 toolu_1".into(),
+                images: vec![],
+            },
+            transcript::Entry::Assistant {
+                text: "查完了".into()
+            },
+        ]
+    );
+    assert_eq!(transcript::read_agent(&files, "toolu_none").unwrap(), []);
 }

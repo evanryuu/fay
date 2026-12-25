@@ -1171,6 +1171,18 @@ impl Fay {
         })
     }
 
+    /// 一个子 Agent 到目前为止的对话，JSON 数组；还没有记录时是空数组
+    #[napi]
+    pub fn chat_agent(&self, id: String, tool_use: String) -> AsyncTask<TextJob> {
+        let state = self.lock();
+        let task = state.index(&id).map(|ix| state.views[ix].task.clone());
+        AsyncTask::new(TextJob {
+            store: state.store.clone(),
+            kind: TextKind::Agent(task, tool_use),
+            result: None,
+        })
+    }
+
     /// 把已经打开的 Claude 会话换到终端或图形界面：停掉 CLI，再用另一种方式接着同一个会话启动
     #[napi]
     pub fn switch_view(&self, id: String, chat: bool) -> napi::Result<()> {
@@ -2219,6 +2231,8 @@ impl NapiTask for IndexJob {
 }
 
 enum TextKind {
+    /// 派出子 Agent 的那次工具调用
+    Agent(Option<Conversation>, String),
     Transcript(Option<Conversation>),
     Preview(Option<Conversation>),
     MergeRequests(Option<Conversation>),
@@ -2248,6 +2262,10 @@ impl NapiTask for TextJob {
                 .as_ref()
                 .map_or(Ok(vec![]), |task| merge_requests::list(store.root(), task))
                 .map(|list| json!(list).to_string()),
+            TextKind::Agent(Some(task), tool_use) => search::claude_files(store.root(), task)
+                .and_then(|files| chat::transcript::read_agent(&files, tool_use))
+                .map(|entries| json!(entries).to_string()),
+            TextKind::Agent(None, _) => Ok("[]".into()),
             TextKind::Transcript(None) | TextKind::Preview(None) => Ok(String::new()),
             TextKind::Search(query) => store.search(query).map(|results| {
                 Value::Array(

@@ -84,6 +84,7 @@ export interface NativeFay {
   /** command 是 ChatCommand 的 JSON */
   chat(id: string, command: string): void;
   chatHistory(id: string): Promise<string>;
+  chatAgent(id: string, toolUse: string): Promise<string>;
   switchView(id: string, chat: boolean): void;
   chatView(): boolean;
   setChatView(chat: boolean): void;
