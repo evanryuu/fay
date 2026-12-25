@@ -38,7 +38,13 @@ pub fn run(args: &[String]) -> Result<String> {
             if prompt.trim().is_empty() {
                 bail!(USAGE);
             }
-            serde_json::to_value(client.spawn(&current()?, &prompt, title.as_deref(), here)?)?
+            serde_json::to_value(client.spawn(
+                &current()?,
+                &prompt,
+                title.as_deref(),
+                here,
+                None,
+            )?)?
         }
         "send" => {
             let (task, words) = rest.split_first().context(USAGE)?;

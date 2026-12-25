@@ -44,8 +44,6 @@ export interface Conversation {
   worktreeExists: boolean;
   repositoryExists: boolean;
   archiving: boolean;
-  /** 会话是总管时的目标和进度；搜索结果里没有这个字段 */
-  overseer?: Overseer | null;
   /** 用户设成「总管别管」 */
   overseerExcluded?: boolean;
 }
@@ -59,10 +57,25 @@ export interface Overseer {
   note: string;
   wakes: number;
   last_wake_ms: number;
+  started_ms: number;
+  /** 动态，旧的在前 */
+  history: OverseerMoment[];
 }
 
+export interface OverseerMoment {
+  at_ms: number;
+  kind: 'goal' | 'user' | 'reply' | 'progressed' | 'waiting' | 'stuck' | 'blocked' | 'done';
+  text: string;
+}
+
+/** 总管背后的专用会话，带着目标和进度 */
+export type OverseerConversation = Conversation & { overseer: Overseer };
+
 export interface Snapshot {
+  /** 不含总管 */
   tasks: Conversation[];
+  /** 还没有总管时为 null */
+  overseer: OverseerConversation | null;
   /** 侧栏「置顶」分区里的会话，按用户排的顺序 */
   pins: string[];
   /** 选中的会话；重开窗口时界面切回它 */
@@ -398,10 +411,12 @@ export interface FayApi {
   slackFollow(id: string): Promise<SlackFollow>;
   /** 不再等这一条；需求的讨论串之后也不会自动加回来 */
   stopSlackFollow(id: string, channel: string, postedTs: string): Promise<void>;
-  /** 设成总管或换目标，后台服务几秒内叫醒它 */
+  /** 定目标，后台服务几秒内叫醒它；第一次调用时这个会话成为总管 */
   setOverseer(id: string, goal: string, acceptance: string): Promise<void>;
   pauseOverseer(id: string, paused: boolean): Promise<void>;
-  endOverseer(id: string): Promise<void>;
+  /** 现在用不了总管时报错 */
+  checkOverseer(): Promise<void>;
+  tellOverseer(id: string, text: string): Promise<void>;
   setOverseerExcluded(id: string, excluded: boolean): Promise<void>;
   /** 返回新主题的编号 */
   createTopic(title: string, brief: string): Promise<string>;

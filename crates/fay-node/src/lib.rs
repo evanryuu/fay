@@ -182,18 +182,30 @@ impl State {
             .map(|lead| (lead.task_id.clone(), lead))
             .collect();
         let excluded = self.store.overseer_excluded().unwrap_or_default();
-        let tasks: Vec<Value> = order
-            .iter()
-            .map(|ix| {
-                let view = &self.views[*ix];
-                let mut value = dto(view);
-                value["overseer"] = json!(overseers.get(view.task.id()));
-                value["overseerExcluded"] = json!(excluded.contains(view.task.id()));
-                value
-            })
-            .collect();
+        let mut tasks = Vec::new();
+        // 总管有自己的页面，不混在普通会话里；归档之后就是一个普通的旧会话
+        let mut overseer = None;
+        for ix in &order {
+            let view = &self.views[*ix];
+            let mut value = dto(view);
+            if let Some(lead) = overseers.get(view.task.id())
+                && !view.task.is_archived()
+            {
+                value["overseer"] = json!(lead);
+                overseer = Some((view.task.id(), value));
+                continue;
+            }
+            value["overseerExcluded"] = json!(excluded.contains(view.task.id()));
+            tasks.push(value);
+        }
         let mut paths: Vec<PathBuf> = self.added_projects.clone();
         for view in &self.views {
+            if overseer
+                .as_ref()
+                .is_some_and(|(id, _)| *id == view.task.id())
+            {
+                continue;
+            }
             if let Some(repository) = view.task.repository()
                 && !paths.iter().any(|path| path == repository)
             {
@@ -212,6 +224,7 @@ impl State {
             .collect();
         json!({
             "kind": "snapshot",
+            "overseer": overseer.map(|(_, value)| value),
             "tasks": tasks,
             "projects": projects,
             "pins": self.pins.ids(),
@@ -1345,7 +1358,13 @@ impl Fay {
         self.changed(&state);
     }
 
-    /// 把会话设成总管，后台服务几秒内叫醒它；已经是总管时换成新目标重新开始
+    /// 启动总管的会话之前先问，免得启动完才发现用不了，留下一个多余的会话
+    #[napi]
+    pub fn check_overseer(&self) -> napi::Result<()> {
+        overseer_ready(&self.lock())
+    }
+
+    /// 给总管定目标，后台服务几秒内叫醒它；第一次调用时这个会话成为总管
     #[napi]
     pub fn set_overseer(&self, id: String, goal: String, acceptance: String) -> napi::Result<()> {
         let state = self.lock();
@@ -1358,10 +1377,31 @@ impl Fay {
             return Err(error("只有 Claude Code 会话能当总管"));
         }
         let now = fay::session::task::now_ms();
-        state
+        // Fay 只有一个总管；归档掉的旧总管让位
+        for lead in state.store.overseers().map_err(error)? {
+            if lead.task_id == id {
+                continue;
+            }
+            if state
+                .index(&lead.task_id)
+                .is_some_and(|ix| !state.views[ix].task.is_archived())
+            {
+                return Err(error("已经有一个总管了"));
+            }
+            state.store.delete_overseer(&lead.task_id).map_err(error)?;
+        }
+        let assigned = state
             .store
-            .save_overseer(&Overseer::new(&id, &goal, &acceptance, now))
+            .update_overseer(&id, |lead| lead.assign(&goal, &acceptance, now))
             .map_err(error)?;
+        if assigned.is_none() {
+            state
+                .store
+                .save_overseer(&Overseer::new(&id, &goal, &acceptance, now))
+                .map_err(error)?;
+            // 总管自己不写代码，不用问它要不要需求单
+            state.store.decline_requirement(&id).map_err(error)?;
+        }
         self.changed(&state);
         Ok(())
     }
@@ -1386,11 +1426,26 @@ impl Fay {
         Ok(())
     }
 
-    /// 不再当总管，会话本身不受影响
+    /// 总管页上的输入框：说的话送进它的 CLI，并记进动态
     #[napi]
-    pub fn end_overseer(&self, id: String) -> napi::Result<()> {
+    pub fn tell_overseer(&self, id: String, text: String) -> napi::Result<()> {
+        let client = {
+            let state = self.lock();
+            overseer_ready(&state)?;
+            state.daemon.clone().map_err(error)?
+        };
+        client.tell(&id, &text).map_err(error)?;
         let state = self.lock();
-        state.store.delete_overseer(&id).map_err(error)?;
+        state
+            .store
+            .update_overseer(&id, |lead| {
+                lead.remember(
+                    overseer::MomentKind::User,
+                    &text,
+                    fay::session::task::now_ms(),
+                );
+            })
+            .map_err(error)?;
         self.changed(&state);
         Ok(())
     }
@@ -1829,6 +1884,10 @@ impl NapiTask for ArchiveJob {
                 state.views[ix].run = None;
                 state.views[ix].document = None;
                 state.history = Some(closed.status().into());
+                // 取消归档后是普通会话，不能又变回总管
+                if let Err(failure) = state.store.delete_overseer(&self.id) {
+                    self.fay.report(failure);
+                }
                 if let Some(warning) = &closed.warning {
                     self.fay.report(warning);
                 }

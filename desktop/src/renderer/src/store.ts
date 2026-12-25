@@ -23,6 +23,11 @@ export function useSnapshot() {
   return { snapshot, error, setError };
 }
 
+/** 归档期间不能退出、新建或再归档，总管也算 */
+export function archiving(snapshot: Snapshot): boolean {
+  return snapshot.tasks.some((task) => task.archiving) || Boolean(snapshot.overseer?.archiving);
+}
+
 /** 待办页的状态，侧栏的待办数和会话页的关联也用它 */
 export function useTodos() {
   const [todos, setTodos] = useState<Todos | null>(null);

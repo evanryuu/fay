@@ -68,7 +68,7 @@ fn a_conversation_spawns_waits_for_and_answers_a_child_agent() {
 
     let (lead, _) = connect(&data);
     let child = lead
-        .spawn(parent.id(), "write the tests", None, false)
+        .spawn(parent.id(), "write the tests", None, false, None)
         .unwrap();
     assert_eq!(child.phase, Phase::Starting);
     assert_eq!(child.title, "write the tests");
@@ -126,7 +126,7 @@ fn a_conversation_spawns_waits_for_and_answers_a_child_agent() {
     );
 
     let here = lead
-        .spawn(parent.id(), "look around", Some("调研"), true)
+        .spawn(parent.id(), "look around", Some("调研"), true, None)
         .unwrap();
     let here = store.task(&here.task_id).unwrap().unwrap();
     assert_eq!(here.title(), "调研");
@@ -135,7 +135,27 @@ fn a_conversation_spawns_waits_for_and_answers_a_child_agent() {
         repository,
         "in_place stays in the parent's directory"
     );
-    for id in [child.task_id.as_str(), here.id()] {
+
+    // 总管不在任何仓库里，要能指定项目目录派发
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let mut roaming = Task::new(
+        "总管".into(),
+        String::new(),
+        outside.clone(),
+        AgentKind::Claude,
+        parent.executable().to_path_buf(),
+    );
+    roaming.set_worktree(outside);
+    store.save(&roaming).unwrap();
+    let placed = lead
+        .spawn(roaming.id(), "fix it", None, false, Some(&repository))
+        .unwrap();
+    let placed = store.task(&placed.task_id).unwrap().unwrap();
+    assert_eq!(placed.repository(), Some(repository.as_path()));
+    assert!(placed.worktree().starts_with(root.join("worktrees")));
+    assert_eq!(placed.parent(), Some(roaming.id()));
+    for id in [child.task_id.as_str(), here.id(), placed.id()] {
         let info = window
             .terminals()
             .unwrap()

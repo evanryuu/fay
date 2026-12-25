@@ -4,7 +4,7 @@ use fay::{
     session::task::{AgentKind, Task},
     storage::store::Store,
     terminal::TerminalPalette,
-    workflow::overseer::{Overseer, State, Verdict},
+    workflow::overseer::{MomentKind, Overseer, State, Verdict},
 };
 use std::{
     path::{Path, PathBuf},
@@ -50,7 +50,7 @@ fn an_overseer_is_woken_until_done_and_only_reaches_conversations_it_may_touch()
     let palette = TerminalPalette::new(0, 0xffffff, [0; 16]);
     let lead = conversation(&store, "总管会话", &data);
     let worker = conversation(&store, "写测试", &data);
-    let _lead_terminal = client.launch(&lead, palette).unwrap();
+    let lead_terminal = client.launch(&lead, palette).unwrap();
     let worker_terminal = client.launch(&worker, palette).unwrap();
     let phase = |task: &Task| client.read(task.id()).unwrap().phase;
     wait("both to be idle", || {
@@ -127,10 +127,39 @@ fn an_overseer_is_woken_until_done_and_only_reaches_conversations_it_may_touch()
         .update_overseer(lead.id(), |lead| lead.state = State::Active)
         .unwrap();
 
+    lead_terminal.write("半句草稿".as_bytes()).unwrap();
+    assert!(
+        client
+            .tell(lead.id(), "先别管文档")
+            .unwrap_err()
+            .to_string()
+            .contains("没发出的内容")
+    );
+    lead_terminal.paste("发掉").unwrap();
+    lead_terminal.write(b"\r").unwrap();
+    wait("the draft to be sent", || {
+        received(&lead).contains("发掉") && phase(&lead) == Phase::Completed
+    });
+    client.tell(lead.id(), "先别管文档").unwrap();
+    store
+        .update_overseer(lead.id(), |lead| {
+            // 假 CLI 答得比真的快得多，这里不能记成答完之后才问的
+            lead.remember(MomentKind::User, "先别管文档", now)
+        })
+        .unwrap();
+    wait("the user's words", || {
+        received(&lead).contains("先别管文档")
+    });
+    wait("the answer", || phase(&lead) == Phase::Completed);
+    wait("the answer to be kept", || {
+        let lead = store.overseer(lead.id()).unwrap().unwrap();
+        lead.history.last().unwrap().kind == MomentKind::Reply
+    });
+
     let count = received(&lead).matches("====").count();
     store
         .update_overseer(lead.id(), |lead| {
-            assert!(lead.report(Verdict::Done, "测试全过"));
+            assert!(lead.report(Verdict::Done, "测试全过", now));
             lead.last_wake_ms = 0;
         })
         .unwrap();

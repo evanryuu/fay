@@ -221,6 +221,7 @@ impl Client {
         prompt: &str,
         title: Option<&str>,
         in_place: bool,
+        directory: Option<&Path>,
     ) -> Result<Progress> {
         self.inner.call_within(
             Request::Spawn {
@@ -228,6 +229,7 @@ impl Client {
                 prompt: prompt.to_owned(),
                 title: title.map(str::to_owned),
                 in_place,
+                directory: directory.map(Path::to_path_buf),
             },
             Duration::from_secs(120),
         )
@@ -240,6 +242,15 @@ impl Client {
                 task: task.to_owned(),
                 text: text.to_owned(),
                 from: from.map(str::to_owned),
+            })
+            .map(drop)
+    }
+
+    pub fn tell(&self, task: &str, text: &str) -> Result<()> {
+        self.inner
+            .call::<Value>(Request::Tell {
+                task: task.to_owned(),
+                text: text.to_owned(),
             })
             .map(drop)
     }

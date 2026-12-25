@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ContextMenu, DropdownMenu } from 'radix-ui';
-import { BellOff, ChevronDown, Copy, Ellipsis, Eye, ExternalLink, FolderClosed, GitBranch, GitCompareArrows, GitPullRequest, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
+import { BellOff, ChevronDown, Copy, Ellipsis, ExternalLink, FolderClosed, GitBranch, GitCompareArrows, GitPullRequest, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Conversation, MergeRequest, SlackFollow, SlackWait, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
 import { fay } from '../api';
+import { archiving } from '../store';
 import * as editors from '../editors';
 import * as terminals from '../terminals';
 import { ago } from '../time';
@@ -24,7 +25,7 @@ export interface Panels {
 }
 
 /** 会话类页面共用的单行头部：左边标题和来源，右边操作；高度固定，切换会话时不跳 */
-function PageHeader({ heading, children }: { heading: ReactNode; children?: ReactNode }) {
+export function PageHeader({ heading, children }: { heading: ReactNode; children?: ReactNode }) {
   return (
     <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border pr-3 pl-5">
       <div className="min-w-0 flex-1">{heading}</div>
@@ -38,7 +39,7 @@ const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path
 /** 标题后面跟着目录和分支；note 替换分支位置，用在归档、外部这类没有分支可看的页面 */
 function Heading({ task, note, snapshot }: { task: Conversation; note?: string; snapshot: Snapshot }) {
   const actions = useActions();
-  const parent = task.parent ? snapshot.tasks.find((item) => item.id === task.parent) : undefined;
+  const parent = task.parent === snapshot.overseer?.id ? snapshot.overseer : snapshot.tasks.find((item) => item.id === task.parent);
   return (
     <div className="flex min-w-0 items-center gap-3">
       <h1 className="min-w-0 truncate text-[13px] font-semibold">{task.title}</h1>
@@ -230,67 +231,6 @@ function MergeRequests({ task }: { task: Conversation }) {
   );
 }
 
-const OVERSEER_STATE = { active: '推进中', paused: '已暂停', blocked: '需要你处理', done: '目标已完成' } as const;
-
-/** 标题栏右侧：总管的目标、最近一次报告和暂停按钮 */
-function OverseerMenu({ task }: { task: Conversation }) {
-  const actions = useActions();
-  const { overseer } = task;
-  if (!overseer) return null;
-  const state = OVERSEER_STATE[overseer.state];
-  const active = overseer.state === 'active';
-  const run = (change: Promise<void>) => change.catch((failure: Error) => actions.showError(failure.message));
-  const resume = async () => {
-    await fay.pauseOverseer(task.id, false);
-    if (!task.running) fay.resume(task.id);
-  };
-  return (
-    <DropdownMenu.Root>
-      <Tip text="总管的目标和进度">
-        <DropdownMenu.Trigger asChild>
-          <Button size="sm" className="shrink-0">
-            <Eye className="size-4 text-muted-foreground" />
-            总管 · {state}
-          </Button>
-        </DropdownMenu.Trigger>
-      </Tip>
-      <DropdownMenu.Portal>
-        <DropdownMenu.Content align="end" sideOffset={4} className={cx(menuContent, 'w-96')}>
-          <div className="flex max-h-80 flex-col gap-2 overflow-y-auto px-2 py-1.5 text-[13px] break-words whitespace-pre-line select-text">
-            <div>
-              <div className="text-xs text-muted-foreground">目标</div>
-              {overseer.goal}
-            </div>
-            <div>
-              <div className="text-xs text-muted-foreground">怎么算完成</div>
-              {overseer.acceptance}
-            </div>
-            {overseer.note && (
-              <div>
-                <div className="text-xs text-muted-foreground">最近一次报告</div>
-                {overseer.note}
-              </div>
-            )}
-            <div className="text-xs text-muted-foreground">
-              {active && !task.running ? '会话没有在运行，打开后才能继续推进' : `已检查 ${overseer.wakes} 次`}
-            </div>
-          </div>
-          <DropdownMenu.Separator className={menuSeparator} />
-          <DropdownMenu.Item className={menuItem} onSelect={() => run(active ? fay.pauseOverseer(task.id, true) : resume())}>
-            {active ? '暂停' : '继续推进'}
-          </DropdownMenu.Item>
-          <DropdownMenu.Item className={menuItem} onSelect={() => actions.oversee(task)}>
-            修改目标…
-          </DropdownMenu.Item>
-          <DropdownMenu.Item className={menuItem} onSelect={() => run(fay.endOverseer(task.id))}>
-            不再当总管
-          </DropdownMenu.Item>
-        </DropdownMenu.Content>
-      </DropdownMenu.Portal>
-    </DropdownMenu.Root>
-  );
-}
-
 function MoreMenu({ task, busy, snapshot }: { task: Conversation; busy: boolean; snapshot: Snapshot }) {
   return (
     <DropdownMenu.Root>
@@ -341,7 +281,7 @@ function Transcript({ task, label }: { task: Conversation; label: string }) {
 }
 
 /** 终端的右键菜单：复制粘贴、全选、复制屏幕内容、中断 */
-function TerminalPane(props: { terminalKey: string; run: number | null; label: string; alive: boolean; focusToken: string | null }) {
+export function TerminalPane(props: { terminalKey: string; run: number | null; label: string; alive: boolean; focusToken: string | null }) {
   const { terminalKey, run, label, alive, focusToken } = props;
   const host = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState({ copy: false, paste: false });
@@ -488,7 +428,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
   // 每次进入这个会话页都是一次新的显示：Agent 终端拿到焦点，之后布局变化重新挂载时不再抢
   const [visit] = useState(() => Math.random().toString(36));
   const actions = useActions();
-  const busy = task.archiving || snapshot.tasks.some((item) => item.archiving);
+  const busy = archiving(snapshot);
 
   if (task.archived) {
     return (
@@ -578,7 +518,6 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
           </span>
         )}
         <LinkedItems task={task} />
-        <OverseerMenu task={task} />
         <SlackFollows task={task} />
         <div className="flex shrink-0 items-center gap-0.5">
           <MergeRequests task={task} />

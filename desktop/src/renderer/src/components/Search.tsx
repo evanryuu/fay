@@ -34,6 +34,7 @@ export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: nu
       .catch((failure: Error) => setError(failure.message));
   }, []);
 
+  const overseer = snapshot.overseer?.id;
   // 搜索页开着时，有会话跑完一轮就重新读一遍对话正文
   const finished = snapshot.tasks
     .filter((task) => task.status === 'Completed' || task.status === 'Failed' || !task.running)
@@ -59,7 +60,9 @@ export function Search({ snapshot, now, onClose }: { snapshot: Snapshot; now: nu
           .search(query)
           .then((hits) => {
             if (revision.current !== current) return;
-            setResults(query.trim() ? hits : [...hits].sort((a, b) => urgency(a.task) - urgency(b.task)));
+            // 总管有自己的入口，不和普通会话一起列
+            const found = hits.filter((hit) => hit.task.id !== overseer);
+            setResults(query.trim() ? found : [...found].sort((a, b) => urgency(a.task) - urgency(b.task)));
             setLoading(false);
           })
           .catch((failure: Error) => {

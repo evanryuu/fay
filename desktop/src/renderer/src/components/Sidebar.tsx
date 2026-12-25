@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronRight,
   Droplets,
-  Eye,
   FolderPlus,
   Inbox,
   ListFilter,
@@ -22,15 +21,17 @@ import type { Conversation, Project, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
 import { movePin, pinnedTasks } from '../pins';
+import { archiving } from '../store';
 import { ago, shortAgo } from '../time';
 import { ConversationContextItems } from './ConversationMenu';
+import { OverseerCard } from './OverseerPage';
 import { RowIndicator, StatusIcon } from './status';
 import { Button, Hint, IconButton, Tip, cx, menuContent, menuItem, menuLabel, menuSeparator } from './ui';
 
 /** 每个项目默认只列最近的几个会话，其余的点「显示其余」再展开 */
 const RECENT_PER_PROJECT = 5;
 
-export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos' | 'board';
+export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos' | 'board' | 'overseer';
 export type Appearance = 'system' | 'light' | 'dark';
 
 type Row =
@@ -54,6 +55,7 @@ interface Props {
   onOpenTodos(): void;
   todoCount: number;
   onOpenBoard(): void;
+  onOpenOverseer(): void;
 }
 
 /** 「项目」分区：每个项目一行，默认收起；展开后列出项目里最近的几个会话，置顶的也在内 */
@@ -156,7 +158,7 @@ export function Sidebar(props: Props) {
   const pending = snapshot.tasks.filter((task) => task.pending).length;
   const unread = snapshot.tasks.filter((task) => task.unread).length;
   const archivedCount = snapshot.tasks.filter((task) => task.archived).length;
-  const busy = snapshot.creating || snapshot.tasks.some((task) => task.archiving);
+  const busy = snapshot.creating || archiving(snapshot);
   const recentCollapsed = sections.collapsed.has('recent') && !archivedView && !filterOpen;
   const syncing = snapshot.importing ? '正在同步本机会话' : snapshot.indexing ? '正在更新会话正文，用于搜索' : null;
   const toggleExpanded = (path: string) =>
@@ -168,7 +170,10 @@ export function Sidebar(props: Props) {
 
   return (
     <nav aria-label="会话导航" className="flex h-full flex-col bg-sidebar">
-      <div className="flex flex-col gap-px px-2 pt-1">
+      <div className="px-2 pt-1 pb-2">
+        <OverseerCard task={snapshot.overseer} selected={page === 'overseer'} onClick={props.onOpenOverseer} />
+      </div>
+      <div className="flex flex-col gap-px px-2">
         <NavRow icon={<SquarePen />} label="新会话" hint="⌘N" selected={page === 'new'} disabled={snapshot.creating}
           onClick={() => actions.newConversation()} />
         <NavRow icon={<Search />} label="搜索" hint="⌘K" selected={page === 'search'} onClick={actions.openSearch} />
@@ -607,7 +612,7 @@ function ConversationRow(props: {
           <button
             type="button"
             onClick={open}
-            aria-label={[task.title, task.overseer && '总管', showProject && project, task.agentLabel, task.statusLabel, task.unread && '未读', props.shortcut].filter(Boolean).join('，')}
+            aria-label={[task.title, showProject && project, task.agentLabel, task.statusLabel, task.unread && '未读', props.shortcut].filter(Boolean).join('，')}
             aria-current={selected ? 'true' : undefined}
             title={[task.title, `${project} · 最近活动 ${ago(task.lastActivityMs, props.now)}`, `${task.agentLabel} · ${task.statusLabel}`, task.request, task.branch, props.shortcut].filter(Boolean).join('\n')}
             className={cx(
@@ -626,7 +631,6 @@ function ConversationRow(props: {
               {task.title}
             </span>
             <span className={cx('flex shrink-0 items-center gap-1.5', !task.archived && 'group-hover:invisible')}>
-              {task.overseer && <Eye className={cx('size-3.5', task.overseer.state === 'active' ? 'text-info' : 'text-muted-foreground')} />}
               <RowIndicator status={task.status} unread={task.unread} pending={task.pending} />
               {/* 已归档的会话要按时间找，行尾仍然显示时间 */}
               {showProject && !task.archived ? (
