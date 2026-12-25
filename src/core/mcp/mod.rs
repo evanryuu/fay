@@ -10,9 +10,12 @@ use crate::{
         link::{Link, LinkSource},
         registry::Trackers,
     },
-    workflow::board,
+    workflow::{
+        board,
+        overseer::{self, Overseer, State, Verdict},
+    },
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use slack::Slack;
 use std::{
@@ -38,7 +41,9 @@ const INSTRUCTIONS: &str = "你运行在 fay 的一个会话里。fay 的工具�
 - 会话属于 fay 需求面板里的某个需求时，你收到的消息旁会附上「fay 需求记忆」：这个需求的底稿和同一需求下各会话记下的已定事项、进展，只在第一次和有变化时附上。你定下了新的事项（方案、接口、范围、分工）或者有了值得同一需求下其他会话知道的进展时，用 fay_requirement_note 记一句（120 字以内），不要记过程细节，也不用问用户。
 - 用户提到同一个需求或主题下的其他会话时，先调用 fay_conversation 看同组有哪些会话，再用 fay_read 看某个会话的状态和最近一条回复。不要自己去翻本机的会话记录猜是哪个会话。
 - 同组的其他会话通常是用户自己在用的，不是你派发的子任务。要给它发消息前先问用户，用户同意后再用 fay_send：消息会马上粘进对方的终端并回车，对方正在干活也会收到，对方没在 Fay 里打开时会失败（这时请用户先打开它）。
-- 用户要把一件事拆给几个 Agent 并行做时，用 fay_spawn 派发子任务（默认各自一个 worktree，从当前提交开始，没提交的改动带不过去），用 fay_wait 等它们停下来，用 fay_read 看结果，用 fay_send 给它们补充指令。子任务停在等授权（waiting）时 fay_send 会被拒绝：把它的问题转告用户，请用户在 Fay 里打开那个会话处理。fay_spawn 超时或报错时，先用 fay_children 看子任务是不是已经建好，再决定要不要重试。";
+- 用户要把一件事拆给几个 Agent 并行做时，用 fay_spawn 派发子任务（默认各自一个 worktree，从当前提交开始，没提交的改动带不过去），用 fay_wait 等它们停下来，用 fay_read 看结果，用 fay_send 给它们补充指令。子任务停在等授权（waiting）时 fay_send 会被拒绝：把它的问题转告用户，请用户在 Fay 里打开那个会话处理。fay_spawn 超时或报错时，先用 fay_children 看子任务是不是已经建好，再决定要不要重试。
+- 用户明确要你当总管、一直盯着某个目标直到完成时，才调用 fay_oversee；目标或验收标准不清楚就先问清楚。登记后 Fay 会在有会话停下来时和每隔 20 分钟用「【总管】」开头的消息叫醒你，按消息里的步骤做，每次最后调用 fay_oversee_report。当总管期间可以直接用 fay_send 推进和目标有关的会话，不用逐条问用户。
+- 你收到「【总管】」开头、写明来自总管会话的消息时，那是用户设置的总管在推进目标，照着做；其中没写明用户同意过的 commit、push、发布、对外发消息，仍然先问用户。";
 
 /// Newest first; an unknown client version gets the newest.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -237,6 +242,67 @@ impl Server {
                 client.wait(&tasks, std::time::Duration::from_secs(seconds))
             }),
             "fay_read" => self.daemon_reply(|client| client.read(&arg("task_id")?)),
+            "fay_sessions" => {
+                let sessions = self.daemon_reply(|client| client.sessions(&self.task_id))?;
+                // 同一个目录里常有几个会话，不说清楚总管会把别的会话当成自己
+                Ok(format!(
+                    "你自己是 task_id={}，不在下面的列表里。列出的都是独立的其他会话，工作目录和你相同也一样。\n{sessions}",
+                    self.task_id
+                ))
+            }
+            "fay_oversee" => {
+                let now = crate::session::task::now_ms();
+                let mut lead =
+                    Overseer::new(&self.task_id, &arg("goal")?, &arg("acceptance")?, now);
+                ensure!(
+                    self.store
+                        .overseer(&self.task_id)?
+                        .is_none_or(|lead| lead.state != State::Paused),
+                    "用户暂停了总管，不能自己恢复。请用户点标题栏「总管」里的「继续推进」"
+                );
+                self.daemon_reply(|client| {
+                    ensure!(
+                        client.same_build()?,
+                        "后台服务还是旧版本，不会叫醒总管。请用户在 Fay 里先切换到当前版本"
+                    );
+                    Ok(())
+                })?;
+                // 会话现在就醒着，不用马上再叫一次
+                lead.last_wake_ms = now;
+                self.store.save_overseer(&lead)?;
+                self.notify_links_changed();
+                Ok(format!(
+                    "已登记为总管。现在就做第一次检查。\n{}",
+                    overseer::GUIDE
+                ))
+            }
+            "fay_oversee_report" => {
+                let verdict: Verdict = serde_json::from_value(arguments["verdict"].clone())
+                    .context("verdict 只能是 progressed、waiting、stuck、blocked、done")?;
+                let summary = arg("summary")?;
+                let mut accepted = false;
+                let lead = self
+                    .store
+                    .update_overseer(&self.task_id, |lead| {
+                        accepted = lead.report(verdict, &summary);
+                    })?
+                    .context("这个会话不是总管")?;
+                ensure!(
+                    accepted,
+                    "这次报告没有记下：总管已经停下，或者用户刚改过目标。结束这一轮，需要继续时 Fay 会叫醒你"
+                );
+                self.notify_links_changed();
+                Ok(match lead.state {
+                    State::Done => {
+                        "已记下：目标完成，Fay 不会再叫醒你。现在把结果和验收证据告诉用户。"
+                    }
+                    State::Blocked => {
+                        "已停下，Fay 不会再叫醒你。现在告诉用户卡在哪里、需要用户做什么。"
+                    }
+                    _ => "已记下。结束这一轮，有会话停下来时 Fay 会叫醒你。",
+                }
+                .into())
+            }
             "fay_children" => self.daemon_reply(|client| client.children(&self.task_id)),
             "fay_watch_slack" => {
                 let slack = self
@@ -738,6 +804,40 @@ fn tool_definitions() -> Value {
             "description": "看一个会话的 phase 和最近一条完整回复；子任务和同一需求下的会话都可以看。",
             "inputSchema": { "type": "object", "properties": { "task_id": text("子任务的 task_id") }, "required": ["task_id"] },
             "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "fay_sessions",
+            "description": "列出 Fay 里在运行的会话和最近 7 天有动静的会话：phase、工作目录、所属需求、最近一条回复的开头。用户设成「总管别管」的不会列出。running 为 false 的收不到消息，要用户先打开。",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "fay_oversee",
+            "description": "把当前会话登记成总管：在目标达成之前，Fay 会反复叫醒你查看和推进其他会话。只有用户明确要求时才调用。再次调用会换成新目标。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal": text("用户要达成的目标，保留用户写明的授权和限制"),
+                    "acceptance": text("怎么算完成，要能查证，例如「测试全过，MR 已建好」"),
+                },
+                "required": ["goal", "acceptance"],
+            },
+        },
+        {
+            "name": "fay_oversee_report",
+            "description": "总管每次检查完报告一次结论，然后结束这一轮。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["progressed", "waiting", "stuck", "blocked", "done"],
+                        "description": "progressed 有进展；waiting 相关会话还在干活，或停下来的会话和目标无关；stuck 试过但没有进展，连续 3 次会停下找用户；blocked 必须由用户决定；done 验收标准全部查证通过",
+                    },
+                    "summary": text("现在到哪一步、还差什么；done 时写验收证据，blocked 时写需要用户做什么"),
+                },
+                "required": ["verdict", "summary"],
+            },
         },
         {
             "name": "fay_children",

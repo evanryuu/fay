@@ -7,6 +7,7 @@ pub mod external;
 pub mod idle;
 pub mod import;
 pub mod notice;
+pub mod overseer;
 pub mod persist;
 pub mod quit;
 pub mod switch;

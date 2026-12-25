@@ -1,6 +1,6 @@
 use super::{
-    Call, Frame, Incoming, Kind, Notice, Progress, Request, TerminalInfo, WireLine, build_id,
-    socket_path,
+    Call, Frame, Incoming, Kind, Notice, Progress, Request, Session, TerminalInfo, WireLine,
+    build_id, socket_path,
 };
 use crate::{
     agent::{Envelope, Event},
@@ -149,6 +149,15 @@ impl Client {
         }
     }
 
+    /// 后台服务和当前这个可执行文件是不是同一次构建；更新后旧的后台服务可能还在跑
+    pub fn same_build(&self) -> Result<bool> {
+        let build = build_id(&std::env::current_exe()?);
+        let theirs: String = self.inner.call(Request::Hello {
+            build: build.clone(),
+        })?;
+        Ok(theirs == build)
+    }
+
     /// 让后台服务退出并等它的 socket 消失；里面还有 Agent 在运行时它会拒绝，要先逐个结束终端
     pub fn retire(self, root: &Path) -> Result<()> {
         // 后台服务直接退出进程、不回复，这次调用总是以连接断开收场，以 socket 是否消失为准
@@ -251,6 +260,16 @@ impl Client {
         self.inner.call(Request::Read {
             task: task.to_owned(),
         })
+    }
+
+    /// 要读每个在运行的会话的记录文件，所以比普通请求等得久
+    pub fn sessions(&self, from: &str) -> Result<Vec<Session>> {
+        self.inner.call_within(
+            Request::Sessions {
+                from: from.to_owned(),
+            },
+            Duration::from_secs(60),
+        )
     }
 
     pub fn children(&self, parent: &str) -> Result<Vec<Progress>> {

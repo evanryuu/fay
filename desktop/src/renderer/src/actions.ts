@@ -14,6 +14,8 @@ export interface Actions {
   requestArchive(task: Conversation, closure: Closure): void;
   unarchive(id: string): void;
   rename(task: Conversation): void;
+  /** 填目标和验收标准，把会话设成总管；已经是总管时修改目标 */
+  oversee(task: Conversation): void;
   setPending(id: string, pending: boolean): void;
   resume(id: string): void;
   resumeExternal(id: string): void;

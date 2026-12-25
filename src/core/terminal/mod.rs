@@ -405,13 +405,17 @@ impl Terminal {
         }
         self.writer.send(bytes.to_vec()).context("终端已关闭")
     }
-    pub fn paste(&self, text: &str) -> Result<()> {
-        let bracketed = self
-            .term
+    /// CLI 已经画出输入框；在这之前粘贴，每个换行都会变成一次回车
+    pub fn bracketed_paste(&self) -> bool {
+        self.term
             .lock()
             .unwrap()
             .mode()
-            .contains(TermMode::BRACKETED_PASTE);
+            .contains(TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn paste(&self, text: &str) -> Result<()> {
+        let bracketed = self.bracketed_paste();
         let text = text.replace('\x1b', "");
         if bracketed {
             self.write(format!("\x1b[200~{text}\x1b[201~").as_bytes())

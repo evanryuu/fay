@@ -16,7 +16,10 @@ use fay::{
     tracker::ItemRef,
     vcs::{changes, worktree},
     workflow::{
-        self, archive, create, events, idle, import, notice, persist::Persister, quit, switch,
+        self, archive, create, events, idle, import, notice,
+        overseer::{self, Overseer},
+        persist::Persister,
+        quit, switch,
     },
 };
 use napi::{
@@ -33,7 +36,7 @@ mod todos;
 mod voice;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     thread,
@@ -171,7 +174,24 @@ impl State {
     fn snapshot(&self) -> Value {
         let mut order: Vec<usize> = (0..self.views.len()).collect();
         order.sort_by_key(|ix| std::cmp::Reverse(self.views[*ix].task.last_activity_ms()));
-        let tasks: Vec<Value> = order.iter().map(|ix| dto(&self.views[*ix])).collect();
+        let overseers: HashMap<String, Overseer> = self
+            .store
+            .overseers()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|lead| (lead.task_id.clone(), lead))
+            .collect();
+        let excluded = self.store.overseer_excluded().unwrap_or_default();
+        let tasks: Vec<Value> = order
+            .iter()
+            .map(|ix| {
+                let view = &self.views[*ix];
+                let mut value = dto(view);
+                value["overseer"] = json!(overseers.get(view.task.id()));
+                value["overseerExcluded"] = json!(excluded.contains(view.task.id()));
+                value
+            })
+            .collect();
         let mut paths: Vec<PathBuf> = self.added_projects.clone();
         for view in &self.views {
             if let Some(repository) = view.task.repository()
@@ -212,6 +232,14 @@ impl State {
             "agents": AgentKind::ALL.map(|kind| json!({"kind": format!("{kind:?}"), "label": kind.label()})),
         })
     }
+}
+
+/// 更新后旧的后台服务可能还在跑，它不会叫醒总管
+fn overseer_ready(state: &State) -> napi::Result<()> {
+    if state.stale {
+        return Err(error("后台服务还是旧版本，先切换到当前版本再用总管"));
+    }
+    Ok(())
 }
 
 fn dto(view: &View) -> Value {
@@ -430,7 +458,13 @@ impl Fay {
         }) else {
             return;
         };
-        let outcome = events::apply_agent_event(&mut state.views[ix].task, envelope.event);
+        let quiet =
+            overseer::quiet_completion(&state.store, &state.views[ix].task, &envelope.event);
+        let mut outcome = events::apply_agent_event(&mut state.views[ix].task, envelope.event);
+        if quiet {
+            outcome.notice = None;
+            state.views[ix].task.mark_handled();
+        }
         if let Some(message) = outcome.error {
             Self::send(emit, json!({"kind": "error", "message": message}));
         }
@@ -831,6 +865,11 @@ impl Fay {
                             .ok()
                             .flatten()
                             .is_some_and(|follow| !follow.waits.is_empty()),
+                        overseeing: store
+                            .overseer(&id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|lead| lead.active()),
                         screen: &screen,
                     };
                     if !idle::should_stop(&view.task, &situation, now) {
@@ -1304,6 +1343,68 @@ impl Fay {
         }
         state.pins.select(&id, fay::session::task::now_ms());
         self.changed(&state);
+    }
+
+    /// 把会话设成总管，后台服务几秒内叫醒它；已经是总管时换成新目标重新开始
+    #[napi]
+    pub fn set_overseer(&self, id: String, goal: String, acceptance: String) -> napi::Result<()> {
+        let state = self.lock();
+        overseer_ready(&state)?;
+        // 只有 Claude Code 接了 Fay 的 MCP 工具，其他 Agent 报告不了结论
+        if state
+            .index(&id)
+            .is_none_or(|ix| state.views[ix].task.agent() != AgentKind::Claude)
+        {
+            return Err(error("只有 Claude Code 会话能当总管"));
+        }
+        let now = fay::session::task::now_ms();
+        state
+            .store
+            .save_overseer(&Overseer::new(&id, &goal, &acceptance, now))
+            .map_err(error)?;
+        self.changed(&state);
+        Ok(())
+    }
+
+    #[napi]
+    pub fn pause_overseer(&self, id: String, paused: bool) -> napi::Result<()> {
+        let state = self.lock();
+        if !paused {
+            overseer_ready(&state)?;
+        }
+        state
+            .store
+            .update_overseer(&id, |lead| {
+                if paused {
+                    lead.state = overseer::State::Paused;
+                } else {
+                    lead.resume(fay::session::task::now_ms());
+                }
+            })
+            .map_err(error)?;
+        self.changed(&state);
+        Ok(())
+    }
+
+    /// 不再当总管，会话本身不受影响
+    #[napi]
+    pub fn end_overseer(&self, id: String) -> napi::Result<()> {
+        let state = self.lock();
+        state.store.delete_overseer(&id).map_err(error)?;
+        self.changed(&state);
+        Ok(())
+    }
+
+    /// 「总管别管」：总管看不到这个会话，也发不了消息
+    #[napi]
+    pub fn set_overseer_excluded(&self, id: String, excluded: bool) -> napi::Result<()> {
+        let state = self.lock();
+        state
+            .store
+            .set_overseer_excluded(&id, excluded)
+            .map_err(error)?;
+        self.changed(&state);
+        Ok(())
     }
 
     /// 置顶到侧栏「置顶」分区，或取消置顶

@@ -44,6 +44,21 @@ export interface Conversation {
   worktreeExists: boolean;
   repositoryExists: boolean;
   archiving: boolean;
+  /** 会话是总管时的目标和进度；搜索结果里没有这个字段 */
+  overseer?: Overseer | null;
+  /** 用户设成「总管别管」 */
+  overseerExcluded?: boolean;
+}
+
+/** 字段和 src/core/workflow/overseer.rs 的 Overseer 对应 */
+export interface Overseer {
+  goal: string;
+  acceptance: string;
+  state: 'active' | 'paused' | 'blocked' | 'done';
+  /** 最近一次报告的结论，或者停下来的原因 */
+  note: string;
+  wakes: number;
+  last_wake_ms: number;
 }
 
 export interface Snapshot {
@@ -383,6 +398,11 @@ export interface FayApi {
   slackFollow(id: string): Promise<SlackFollow>;
   /** 不再等这一条；需求的讨论串之后也不会自动加回来 */
   stopSlackFollow(id: string, channel: string, postedTs: string): Promise<void>;
+  /** 设成总管或换目标，后台服务几秒内叫醒它 */
+  setOverseer(id: string, goal: string, acceptance: string): Promise<void>;
+  pauseOverseer(id: string, paused: boolean): Promise<void>;
+  endOverseer(id: string): Promise<void>;
+  setOverseerExcluded(id: string, excluded: boolean): Promise<void>;
   /** 返回新主题的编号 */
   createTopic(title: string, brief: string): Promise<string>;
   editRequirement(key: string, title: string, brief: string): Promise<void>;

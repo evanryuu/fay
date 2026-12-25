@@ -468,3 +468,64 @@ fn the_conversation_lists_the_other_conversations_in_the_same_requirement() {
         "{text}"
     );
 }
+
+#[test]
+fn an_overseer_reports_until_the_goal_is_done() {
+    let mut h = harness();
+    let task = crate::session::task::Task::new(
+        "总管".into(),
+        String::new(),
+        "/project".into(),
+        crate::session::task::AgentKind::Claude,
+        "claude".into(),
+    );
+    h.server.store.save(&task).unwrap();
+    h.server.task_id = task.id().to_owned();
+    let (text, failed) = call(
+        &h.server,
+        "fay_oversee_report",
+        json!({"verdict": "done", "summary": "好了"}),
+    );
+    assert!(failed && text.contains("不是总管"), "{text}");
+    let (text, failed) = call(&h.server, "fay_oversee", json!({"goal": "上线"}));
+    assert!(failed && text.contains("acceptance"), "{text}");
+    let goal = json!({"goal": "上线", "acceptance": "测试全过"});
+    let root = h.server.store.root().to_path_buf();
+    std::thread::spawn(move || crate::daemon::serve(&root));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let text = loop {
+        let (text, failed) = call(&h.server, "fay_oversee", goal.clone());
+        if !failed {
+            break text;
+        }
+        assert!(std::time::Instant::now() < deadline, "{text}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(text.contains("fay_sessions"), "{text}");
+    let set = |state| {
+        h.server
+            .store
+            .update_overseer(task.id(), |lead| lead.state = state)
+            .unwrap();
+    };
+    set(crate::workflow::overseer::State::Paused);
+    let (text, failed) = call(&h.server, "fay_oversee", goal);
+    assert!(failed && text.contains("继续推进"), "{text}");
+    set(crate::workflow::overseer::State::Active);
+    let report = |verdict: &str| {
+        call(
+            &h.server,
+            "fay_oversee_report",
+            json!({"verdict": verdict, "summary": "结论"}),
+        )
+    };
+    assert!(report("maybe").1);
+    let (text, failed) = report("progressed");
+    assert!(!failed && text.contains("会叫醒你"), "{text}");
+    let (text, failed) = report("done");
+    assert!(!failed && text.contains("告诉用户"), "{text}");
+    assert!(
+        report("progressed").1,
+        "a finished overseer cannot report again"
+    );
+}

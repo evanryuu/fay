@@ -23,6 +23,8 @@ pub struct Situation<'a> {
     /// 用户上次从这个会话切走的时间；比 Agent 最后的动静晚时，空闲从这时起算
     pub left_ms: Option<i64>,
     pub waiting_for_slack: bool,
+    /// 还在推进目标的总管；停掉就没法叫醒了
+    pub overseeing: bool,
     pub screen: &'a [String],
 }
 
@@ -41,11 +43,12 @@ pub fn background_shells(screen: &[String]) -> bool {
     })
 }
 
-/// 可以停掉 CLI：没固定也不是当前选中的、没在等 Slack 回复、不是派发出来的子任务（父会话可能还要给它发消息）、没有后台命令、
+/// 可以停掉 CLI：没固定也不是当前选中的、没在等 Slack 回复、不是总管、不是派发出来的子任务（父会话可能还要给它发消息）、没有后台命令、
 /// 不是外部会话、停在输入框（没在干活也没在等授权）、超过空闲时限没有动静。窗口看到的状态可能落后，调用方停之前还要问一次后台服务
 pub fn should_stop(task: &Task, situation: &Situation, now_ms: i64) -> bool {
     !situation.kept
         && !situation.waiting_for_slack
+        && !situation.overseeing
         && task.parent().is_none()
         && !background_shells(situation.screen)
         && !task.is_external()
@@ -81,6 +84,7 @@ mod tests {
             kept: false,
             left_ms: None,
             waiting_for_slack: false,
+            overseeing: false,
             screen: &[],
         }
     }
@@ -103,6 +107,14 @@ mod tests {
         assert!(
             !should_stop(&idle, &open, quiet),
             "a pinned or selected conversation keeps the CLI"
+        );
+        let lead = Situation {
+            overseeing: true,
+            ..closed()
+        };
+        assert!(
+            !should_stop(&idle, &lead, quiet),
+            "an overseer is idle between wakes"
         );
         let slack = Situation {
             waiting_for_slack: true,

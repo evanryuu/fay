@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ContextMenu, DropdownMenu } from 'radix-ui';
-import { BellOff, ChevronDown, Copy, Ellipsis, ExternalLink, FolderClosed, GitBranch, GitCompareArrows, GitPullRequest, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
+import { BellOff, ChevronDown, Copy, Ellipsis, Eye, ExternalLink, FolderClosed, GitBranch, GitCompareArrows, GitPullRequest, MessageSquareReply, OctagonX, PanelRight, SquareTerminal, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Conversation, MergeRequest, SlackFollow, SlackWait, Snapshot } from '@shared/types';
 import { useActions, useTodosState } from '../actions';
@@ -224,6 +224,67 @@ function MergeRequests({ task }: { task: Conversation }) {
               <span className="shrink-0 text-xs text-muted-foreground">{ago(Date.parse(item.createdAt), Date.now())}</span>
             </DropdownMenu.Item>
           ))}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+}
+
+const OVERSEER_STATE = { active: '推进中', paused: '已暂停', blocked: '需要你处理', done: '目标已完成' } as const;
+
+/** 标题栏右侧：总管的目标、最近一次报告和暂停按钮 */
+function OverseerMenu({ task }: { task: Conversation }) {
+  const actions = useActions();
+  const { overseer } = task;
+  if (!overseer) return null;
+  const state = OVERSEER_STATE[overseer.state];
+  const active = overseer.state === 'active';
+  const run = (change: Promise<void>) => change.catch((failure: Error) => actions.showError(failure.message));
+  const resume = async () => {
+    await fay.pauseOverseer(task.id, false);
+    if (!task.running) fay.resume(task.id);
+  };
+  return (
+    <DropdownMenu.Root>
+      <Tip text="总管的目标和进度">
+        <DropdownMenu.Trigger asChild>
+          <Button size="sm" className="shrink-0">
+            <Eye className="size-4 text-muted-foreground" />
+            总管 · {state}
+          </Button>
+        </DropdownMenu.Trigger>
+      </Tip>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content align="end" sideOffset={4} className={cx(menuContent, 'w-96')}>
+          <div className="flex max-h-80 flex-col gap-2 overflow-y-auto px-2 py-1.5 text-[13px] break-words whitespace-pre-line select-text">
+            <div>
+              <div className="text-xs text-muted-foreground">目标</div>
+              {overseer.goal}
+            </div>
+            <div>
+              <div className="text-xs text-muted-foreground">怎么算完成</div>
+              {overseer.acceptance}
+            </div>
+            {overseer.note && (
+              <div>
+                <div className="text-xs text-muted-foreground">最近一次报告</div>
+                {overseer.note}
+              </div>
+            )}
+            <div className="text-xs text-muted-foreground">
+              {active && !task.running ? '会话没有在运行，打开后才能继续推进' : `已检查 ${overseer.wakes} 次`}
+            </div>
+          </div>
+          <DropdownMenu.Separator className={menuSeparator} />
+          <DropdownMenu.Item className={menuItem} onSelect={() => run(active ? fay.pauseOverseer(task.id, true) : resume())}>
+            {active ? '暂停' : '继续推进'}
+          </DropdownMenu.Item>
+          <DropdownMenu.Item className={menuItem} onSelect={() => actions.oversee(task)}>
+            修改目标…
+          </DropdownMenu.Item>
+          <DropdownMenu.Item className={menuItem} onSelect={() => run(fay.endOverseer(task.id))}>
+            不再当总管
+          </DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
@@ -517,6 +578,7 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
           </span>
         )}
         <LinkedItems task={task} />
+        <OverseerMenu task={task} />
         <SlackFollows task={task} />
         <div className="flex shrink-0 items-center gap-0.5">
           <MergeRequests task={task} />

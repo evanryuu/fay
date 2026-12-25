@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Droplets,
+  Eye,
   FolderPlus,
   Inbox,
   ListFilter,
@@ -606,7 +607,7 @@ function ConversationRow(props: {
           <button
             type="button"
             onClick={open}
-            aria-label={[task.title, showProject && project, task.agentLabel, task.statusLabel, task.unread && '未读', props.shortcut].filter(Boolean).join('，')}
+            aria-label={[task.title, task.overseer && '总管', showProject && project, task.agentLabel, task.statusLabel, task.unread && '未读', props.shortcut].filter(Boolean).join('，')}
             aria-current={selected ? 'true' : undefined}
             title={[task.title, `${project} · 最近活动 ${ago(task.lastActivityMs, props.now)}`, `${task.agentLabel} · ${task.statusLabel}`, task.request, task.branch, props.shortcut].filter(Boolean).join('\n')}
             className={cx(
@@ -625,6 +626,7 @@ function ConversationRow(props: {
               {task.title}
             </span>
             <span className={cx('flex shrink-0 items-center gap-1.5', !task.archived && 'group-hover:invisible')}>
+              {task.overseer && <Eye className={cx('size-3.5', task.overseer.state === 'active' ? 'text-info' : 'text-muted-foreground')} />}
               <RowIndicator status={task.status} unread={task.unread} pending={task.pending} />
               {/* 已归档的会话要按时间找，行尾仍然显示时间 */}
               {showProject && !task.archived ? (
