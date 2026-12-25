@@ -360,6 +360,9 @@ enum Request {
         prompt: String,
         title: Option<String>,
         in_place: bool,
+        /// 在哪个项目目录里做；不传就用发起派发的会话的目录
+        #[serde(default)]
+        directory: Option<PathBuf>,
     },
     Send {
         task: String,
@@ -367,6 +370,11 @@ enum Request {
         /// 发消息的会话；需求面板用它画会话之间的连线，旧调用方不传
         #[serde(default)]
         from: Option<String>,
+    },
+    /// 用户在总管页上说的话；对方在干活时由 CLI 自己排队
+    Tell {
+        task: String,
+        text: String,
     },
     /// 任意一个会话停下来（等授权、完成、失败、退出）或者超时就返回全部会话的情况
     Wait {

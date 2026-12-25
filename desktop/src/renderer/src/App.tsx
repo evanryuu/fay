@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentKind, Appearance, Closure, Command, Conversation, Draft, NoticeText } from '@shared/types';
 import { ActionsContext, TodosContext, type Actions } from './actions';
 import { fay } from './api';
-import { useBoard, useDarkMode, useMinuteClock, useSnapshot, useTodos } from './store';
+import { archiving, useBoard, useDarkMode, useMinuteClock, useSnapshot, useTodos } from './store';
 import * as editors from './editors';
 import * as terminals from './terminals';
 import { Banner } from './components/Banner';
@@ -15,6 +15,7 @@ import { Sidebar, type Page } from './components/Sidebar';
 import { pinnedTasks } from './pins';
 import { TodosPage, todoCount } from './components/TodosPage';
 import { BoardPage } from './board/BoardPage';
+import { EMPTY_HIRE, OverseerPage } from './components/OverseerPage';
 import { Button } from './components/ui';
 import { Welcome } from './components/Welcome';
 import { VoiceBar, VoiceButton, useVoice } from './voice';
@@ -40,6 +41,7 @@ export function App() {
   const now = useMinuteClock();
   const systemDark = useDarkMode();
   const [page, setPage] = useState<Page>('conversation');
+  const [hire, setHire] = useState(EMPTY_HIRE);
   /** 搜索盖在哪一页上面，Esc 回到那一页 */
   const [underSearch, setUnderSearch] = useState<Page>('conversation');
   const [selected, setSelected] = useState<string | null>(null);
@@ -102,9 +104,10 @@ export function App() {
       if (task.attached) keep.add(task.id);
       if (task.shellAttached) keep.add(`${task.id}#shell`);
     }
+    if (snapshot?.overseer?.attached) keep.add(snapshot.overseer.id);
     terminals.forget(keep);
     editors.forget(new Set(tasks.filter((task) => !task.archived).map((task) => task.id)));
-  }, [tasks]);
+  }, [tasks, snapshot?.overseer]);
 
   useEffect(
     () =>
@@ -123,6 +126,10 @@ export function App() {
     const showError = (message: string) => setError(message);
     const lookup = (id: string) => latest.current.snapshot?.tasks.find((task) => task.id === id);
     const focusConversation = (id: string, resume: boolean) => {
+      if (id === latest.current.snapshot?.overseer?.id) {
+        setPage('overseer');
+        return;
+      }
       // 新建的会话可能比带着它的那份状态先到，找不到时照样选中
       const task = lookup(id);
       if (task) {
@@ -274,25 +281,6 @@ export function App() {
       rename: async (task) => {
         const title = await dialogs.prompt({ title: '重命名会话', label: '会话名称', value: task.title, confirm: '重命名' });
         if (title !== null) fay.rename(task.id, title);
-      },
-      oversee: async (task) => {
-        const values = await dialogs.form({
-          title: task.overseer ? '修改总管目标' : '设为总管',
-          fields: [
-            { name: 'goal', label: '目标', value: task.overseer?.goal, rows: 4, required: true },
-            { name: 'acceptance', label: '怎么算完成', value: task.overseer?.acceptance, placeholder: '例如：测试全过，MR 已建好', rows: 3, required: true },
-          ],
-          help: '它会查看并推进和目标有关的所有会话，直到完成或需要你决定。允许它 commit、push 或发消息的话，要在目标里写明。',
-          confirm: task.overseer ? '保存并重新开始' : '开始',
-        });
-        if (!values) return;
-        try {
-          await fay.setOverseer(task.id, values.goal, values.acceptance);
-          // 没在运行的会话叫不醒
-          if (!lookup(task.id)?.running) fay.resume(task.id);
-        } catch (failure) {
-          showError((failure as Error).message);
-        }
       },
       setPending: (id, pending) => fay.setPending(id, pending),
       resume: (id) => fay.resume(id),
@@ -546,7 +534,7 @@ export function App() {
 
   const requestQuit = useCallback(
     async (stopAgents: boolean) => {
-      if (latest.current.snapshot?.tasks.some((task) => task.archiving)) {
+      if (latest.current.snapshot && archiving(latest.current.snapshot)) {
         setError('正在归档会话，请完成后再退出。');
         return;
       }
@@ -573,7 +561,7 @@ export function App() {
       fay.onCommand(async (command: Command) => {
         switch (command.kind) {
           case 'open':
-            if (latest.current.snapshot?.tasks.some((task) => task.id === command.id)) actions.openConversation(command.id);
+            if (command.id === latest.current.snapshot?.overseer?.id || latest.current.snapshot?.tasks.some((task) => task.id === command.id)) actions.openConversation(command.id);
             break;
           case 'new':
             actions.newConversation();
@@ -674,10 +662,16 @@ export function App() {
     if (!snapshot || restored.current) return;
     restored.current = true;
     const id = snapshot.selected;
-    if (id && latest.current.selected === null && latest.current.page === 'conversation' && snapshot.tasks.some((task) => task.id === id)) {
+    if (id && latest.current.selected === null && latest.current.page === 'conversation' && (id === snapshot.overseer?.id || snapshot.tasks.some((task) => task.id === id))) {
       actions.select(id);
     }
   }, [snapshot, actions]);
+
+  // 后端不会停掉正在看的会话的 CLI；总管页不经过选中会话那条路，要单独告诉它
+  const viewing = page === 'overseer' ? snapshot?.overseer?.id : page === 'conversation' ? selected : null;
+  useEffect(() => {
+    if (viewing) fay.selectConversation(viewing);
+  }, [viewing]);
 
   if (!snapshot) return <div className="h-full bg-sidebar" />;
 
@@ -734,6 +728,7 @@ export function App() {
       />
     );
   else if (page === 'board' && board) content = <BoardPage snapshot={snapshot} board={board} todos={todos} now={now} />;
+  else if (page === 'overseer') content = <OverseerPage snapshot={snapshot} board={board} now={now} executable={draft.agent === 'Claude' ? draft.executable : null} hire={hire} setHire={setHire} />;
   else if (page === 'inbox') content = <Inbox snapshot={snapshot} now={now} />;
   else if (page === 'search')
     content = (
@@ -788,6 +783,7 @@ export function App() {
               }}
               todoCount={todoCount(todos, now)}
               onOpenBoard={() => setPage('board')}
+              onOpenOverseer={() => setPage('overseer')}
             />
           </div>
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-xl border-t border-l border-border bg-background">
@@ -804,7 +800,7 @@ export function App() {
                         size="sm"
                         variant="outline"
                         onClick={async () => {
-                          if (snapshot.creating || snapshot.tasks.some((item) => item.archiving)) {
+                          if (snapshot.creating || archiving(snapshot)) {
                             setError('正在新建或归档会话，完成后再切换后台服务。');
                             return;
                           }

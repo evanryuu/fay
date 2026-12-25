@@ -33,7 +33,6 @@ export function useConversationItems(task: Conversation, busy: boolean, snapshot
       run: () => actions.setPending(task.id, !task.pending),
     },
     'separator',
-    { label: task.overseer ? '修改总管目标…' : '设为总管…', disabled: !linkable || busy || task.agent !== 'Claude', run: () => actions.oversee(task) },
     {
       label: task.overseerExcluded ? '允许总管推进' : '总管别管',
       disabled: !linkable,

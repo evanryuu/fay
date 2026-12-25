@@ -1,3 +1,4 @@
+import { archiving } from '../store';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleCheck, Droplets, ExternalLink, Plus } from 'lucide-react';
 import type { Board, BoardChannel, Conversation, Snapshot, Todos } from '@shared/types';
@@ -60,6 +61,9 @@ interface Point {
   vx: number;
   vy: number;
 }
+
+const sessionTitle = (snapshot: Snapshot, id: string) =>
+  (id === snapshot.overseer?.id ? '总管' : snapshot.tasks.find((task) => task.id === id)?.title) ?? '已删除的会话';
 
 export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot; board: Board; todos: Todos | null; now: number }) {
   const actions = useActions();
@@ -441,7 +445,7 @@ export function BoardPage({ snapshot, board, todos, now }: { snapshot: Snapshot;
   };
 
   const empty = view.groups.length === 0 && view.free.length === 0;
-  const creatingBlocked = snapshot.creating || snapshot.tasks.some((task) => task.archiving);
+  const creatingBlocked = snapshot.creating || archiving(snapshot);
 
   const startInRequirement = (key: string) => {
     const projects = new Set<string>();
@@ -614,7 +618,7 @@ function Detail(props: {
   const task = selection?.kind === 'session' ? snapshot.tasks.find((item) => item.id === selection.id) : undefined;
   const requirementKey = selection?.kind === 'requirement' ? selection.key : task ? board.assignments[task.id] : undefined;
   const requirement = board.requirements.find((item) => item.key === requirementKey);
-  const title = (id: string) => snapshot.tasks.find((item) => item.id === id)?.title ?? '已删除的会话';
+  const title = (id: string) => sessionTitle(snapshot, id);
   const requirementTitle = (key: string) => board.requirements.find((item) => item.key === key)?.title ?? key;
 
   if (selection?.kind === 'requirement' && requirement) {
@@ -779,7 +783,7 @@ function RequirementDetail(props: { requirement: Board['requirements'][number]; 
           <div key={`${note.at_ms}-${note.task_id}`} className="rounded-lg border border-border bg-background px-2.5 py-2 text-xs">
             <div className="select-text">{note.text}</div>
             <div className="mt-1 text-[11px] text-muted-foreground">
-              {snapshot.tasks.find((task) => task.id === note.task_id)?.title ?? '已删除的会话'} · {shortAgo(note.at_ms, now)}
+              {sessionTitle(snapshot, note.task_id)} · {shortAgo(note.at_ms, now)}
             </div>
           </div>
         ))}

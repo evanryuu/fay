@@ -1,4 +1,4 @@
-//! 总管：用户交给一个会话的目标，没达成之前后台服务反复叫醒它，让它查看和推进 Fay 里的其他会话
+//! 总管：Fay 里固定的一个角色，有自己的页面，背后是一个专用会话；目标没达成之前后台服务反复叫醒它，让它查看和推进其他会话
 use crate::{agent::Event, daemon::Phase, session::task::Task, storage::store::Store};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,35 @@ pub struct Overseer {
     pub last_wake_ms: i64,
     pub wakes: u32,
     pub stuck: u32,
+    /// 总管页上的动态，旧的在前
+    #[serde(default)]
+    pub history: Vec<Moment>,
+}
+
+/// 动态里最多留这么多条
+const REMEMBER: usize = 100;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Moment {
+    pub at_ms: i64,
+    pub kind: MomentKind,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MomentKind {
+    /// 用户定了目标
+    Goal,
+    /// 用户在总管页上说的话
+    User,
+    /// 总管对用户的回答
+    Reply,
+    Progressed,
+    Waiting,
+    Stuck,
+    Blocked,
+    Done,
 }
 
 /// 总管每次看完之后报告的结论
@@ -56,13 +85,46 @@ pub enum Wake {
 
 impl Overseer {
     pub fn new(task_id: &str, goal: &str, acceptance: &str, now_ms: i64) -> Self {
-        Self {
+        let mut overseer = Self {
             task_id: task_id.to_owned(),
-            goal: goal.trim().to_owned(),
-            acceptance: acceptance.trim().to_owned(),
-            started_ms: now_ms,
             ..Self::default()
-        }
+        };
+        overseer.assign(goal, acceptance, now_ms);
+        overseer
+    }
+
+    /// 换成新目标，动态留着
+    pub fn assign(&mut self, goal: &str, acceptance: &str, now_ms: i64) {
+        self.goal = goal.trim().to_owned();
+        self.acceptance = acceptance.trim().to_owned();
+        self.note.clear();
+        self.resume(now_ms);
+        self.remember(MomentKind::Goal, &self.goal.clone(), now_ms);
+    }
+
+    /// 还没有记下回答的那句话是什么时候说的；换了目标就不再等
+    pub fn unanswered(&self) -> Option<i64> {
+        self.history
+            .iter()
+            .rev()
+            .find(|moment| {
+                matches!(
+                    moment.kind,
+                    MomentKind::User | MomentKind::Reply | MomentKind::Goal
+                )
+            })
+            .filter(|moment| moment.kind == MomentKind::User)
+            .map(|moment| moment.at_ms)
+    }
+
+    pub fn remember(&mut self, kind: MomentKind, text: &str, now_ms: i64) {
+        self.history.push(Moment {
+            at_ms: now_ms,
+            kind,
+            text: text.trim().to_owned(),
+        });
+        let extra = self.history.len().saturating_sub(REMEMBER);
+        self.history.drain(..extra);
     }
 
     pub fn active(&self) -> bool {
@@ -103,12 +165,13 @@ impl Overseer {
             Wake::Limit(reason) => {
                 self.state = State::Blocked;
                 self.note = format!("{reason}，自动停下");
+                self.remember(MomentKind::Blocked, &self.note.clone(), now_ms);
             }
         }
     }
 
     /// 暂停了，或者目标刚改过还没送到时不收：那是对旧目标的结论
-    pub fn report(&mut self, verdict: Verdict, summary: &str) -> bool {
+    pub fn report(&mut self, verdict: Verdict, summary: &str, now_ms: i64) -> bool {
         if !self.active() || self.last_wake_ms == 0 {
             return false;
         }
@@ -125,6 +188,14 @@ impl Overseer {
             Verdict::Blocked => self.state = State::Blocked,
             Verdict::Done => self.state = State::Done,
         }
+        let kind = match verdict {
+            Verdict::Progressed => MomentKind::Progressed,
+            Verdict::Waiting => MomentKind::Waiting,
+            Verdict::Stuck => MomentKind::Stuck,
+            Verdict::Blocked => MomentKind::Blocked,
+            Verdict::Done => MomentKind::Done,
+        };
+        self.remember(kind, summary, now_ms);
         true
     }
 }
@@ -133,7 +204,7 @@ impl Overseer {
 pub const GUIDE: &str = "每次醒来按这个顺序做：
 1. 用 fay_sessions 看所有会话，挑出和目标有关的；无关的会话不要动。
 2. 用 fay_read 看相关会话的最近回复。对方说做完了不算数，要自己去它的工作目录看 diff、跑测试，拿到证据再对照验收标准。
-3. 还差什么就推进：给已有的会话用 fay_send 补一条具体指令，没有合适的会话就用 fay_spawn 派新任务。fay_send 被拒绝时不要连续重试，等下次醒来再说。
+3. 还差什么就推进：给已有的会话用 fay_send 补一条具体指令，没有合适的会话就用 fay_spawn 派新任务，directory 传项目所在目录。fay_send 被拒绝时不要连续重试，等下次醒来再说。
 4. 会话在等授权、没有在运行，或者需要用户拿主意时，不要替用户决定，记下来写进报告。
 5. 最后调用一次 fay_oversee_report 报告结论，然后结束这一轮。不要用 fay_wait 或 sleep 干等，有会话停下来时 Fay 会叫醒你。
 commit、push、发布、对外发消息，只有用户在目标里写明了才能做或让别的会话做。";
@@ -166,9 +237,9 @@ pub fn wake_text(overseer: &Overseer, wake: &Wake, stopped: &[(String, String, P
 }
 
 /// 总管发给其他会话的消息，写清不是用户本人说的
-pub fn relay_text(title: &str, text: &str) -> String {
+pub fn relay_text(text: &str) -> String {
     format!(
-        "【总管】{}\n（这条来自用户设置的总管会话「{title}」，不是用户本人发的。commit、push、发布、对外发消息，除非用户在这个会话里同意过或者上面写明是用户目标的一部分，否则先问用户。）",
+        "【总管】{}\n（这条来自 Fay 的总管，不是用户本人发的。commit、push、发布、对外发消息，除非用户在这个会话里同意过或者上面写明是用户目标的一部分，否则先问用户。）",
         text.trim()
     )
 }
@@ -228,19 +299,46 @@ mod tests {
     fn only_consecutive_reports_without_progress_stop_it() {
         let mut lead = overseer();
         assert!(
-            !lead.report(Verdict::Done, "旧目标做完了"),
+            !lead.report(Verdict::Done, "旧目标做完了", NOW),
             "a goal that has not been delivered yet cannot be finished"
         );
         lead.woken(&Wake::Check, NOW);
-        lead.report(Verdict::Stuck, "一");
-        lead.report(Verdict::Stuck, "二");
-        lead.report(Verdict::Progressed, "动了");
-        lead.report(Verdict::Stuck, "一");
-        lead.report(Verdict::Waiting, "等子任务");
-        lead.report(Verdict::Stuck, "二");
+        lead.report(Verdict::Stuck, "一", NOW);
+        lead.report(Verdict::Stuck, "二", NOW);
+        lead.report(Verdict::Progressed, "动了", NOW);
+        lead.report(Verdict::Stuck, "一", NOW);
+        lead.report(Verdict::Waiting, "等子任务", NOW);
+        lead.report(Verdict::Stuck, "二", NOW);
         assert!(lead.active());
-        lead.report(Verdict::Stuck, "三");
+        lead.report(Verdict::Stuck, "三", NOW);
         assert_eq!(lead.state, State::Blocked);
         assert_eq!(lead.note, "三");
+    }
+
+    #[test]
+    fn a_new_goal_keeps_the_history_and_starts_over() {
+        let mut lead = overseer();
+        lead.woken(&Wake::Check, NOW);
+        assert!(lead.report(Verdict::Done, "测试全过", NOW));
+        lead.assign("修登录", "能登录", NOW + 1);
+        assert!(lead.active() && lead.note.is_empty());
+        assert_eq!(lead.due(NOW + 1, false), Some(Wake::Check));
+        let kinds: Vec<MomentKind> = lead.history.iter().map(|moment| moment.kind).collect();
+        assert_eq!(
+            kinds,
+            [MomentKind::Goal, MomentKind::Done, MomentKind::Goal]
+        );
+    }
+
+    #[test]
+    fn a_question_is_answered_even_when_a_report_comes_in_between() {
+        let mut lead = overseer();
+        assert_eq!(lead.unanswered(), None);
+        lead.woken(&Wake::Check, NOW);
+        lead.remember(MomentKind::User, "到哪了", NOW);
+        assert!(lead.report(Verdict::Progressed, "写完了测试", NOW));
+        assert_eq!(lead.unanswered(), Some(NOW));
+        lead.remember(MomentKind::Reply, "还差两个用例", NOW);
+        assert_eq!(lead.unanswered(), None);
     }
 }

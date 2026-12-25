@@ -490,6 +490,17 @@ fn an_overseer_reports_until_the_goal_is_done() {
     let (text, failed) = call(&h.server, "fay_oversee", json!({"goal": "上线"}));
     assert!(failed && text.contains("acceptance"), "{text}");
     let goal = json!({"goal": "上线", "acceptance": "测试全过"});
+    let (text, failed) = call(&h.server, "fay_oversee", goal.clone());
+    assert!(failed && text.contains("侧栏最上面的「总管」"), "{text}");
+    h.server
+        .store
+        .save_overseer(&crate::workflow::overseer::Overseer::new(
+            task.id(),
+            "旧目标",
+            "旧标准",
+            1,
+        ))
+        .unwrap();
     let root = h.server.store.root().to_path_buf();
     std::thread::spawn(move || crate::daemon::serve(&root));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

@@ -12,7 +12,7 @@ use crate::{
     },
     workflow::{
         board,
-        overseer::{self, Overseer, State, Verdict},
+        overseer::{self, State, Verdict},
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -42,8 +42,8 @@ const INSTRUCTIONS: &str = "你运行在 fay 的一个会话里。fay 的工具�
 - 用户提到同一个需求或主题下的其他会话时，先调用 fay_conversation 看同组有哪些会话，再用 fay_read 看某个会话的状态和最近一条回复。不要自己去翻本机的会话记录猜是哪个会话。
 - 同组的其他会话通常是用户自己在用的，不是你派发的子任务。要给它发消息前先问用户，用户同意后再用 fay_send：消息会马上粘进对方的终端并回车，对方正在干活也会收到，对方没在 Fay 里打开时会失败（这时请用户先打开它）。
 - 用户要把一件事拆给几个 Agent 并行做时，用 fay_spawn 派发子任务（默认各自一个 worktree，从当前提交开始，没提交的改动带不过去），用 fay_wait 等它们停下来，用 fay_read 看结果，用 fay_send 给它们补充指令。子任务停在等授权（waiting）时 fay_send 会被拒绝：把它的问题转告用户，请用户在 Fay 里打开那个会话处理。fay_spawn 超时或报错时，先用 fay_children 看子任务是不是已经建好，再决定要不要重试。
-- 用户明确要你当总管、一直盯着某个目标直到完成时，才调用 fay_oversee；目标或验收标准不清楚就先问清楚。登记后 Fay 会在有会话停下来时和每隔 20 分钟用「【总管】」开头的消息叫醒你，按消息里的步骤做，每次最后调用 fay_oversee_report。当总管期间可以直接用 fay_send 推进和目标有关的会话，不用逐条问用户。
-- 你收到「【总管】」开头、写明来自总管会话的消息时，那是用户设置的总管在推进目标，照着做；其中没写明用户同意过的 commit、push、发布、对外发消息，仍然先问用户。";
+- Fay 有一个固定的总管，用户在侧栏「总管」页交代目标，它会查看和推进所有会话。用户让你这个普通会话去当总管时，告诉用户到那里交代。你就是总管时（会收到 Fay 自动发的「【总管】」消息），按消息里的步骤做，每次最后调用 fay_oversee_report，推进和目标有关的会话不用逐条问用户；用户直接跟你说要换目标、或者停下之后让你继续时，用 fay_oversee 更新目标。
+- 你收到「【总管】」开头、写明来自 Fay 的总管的消息时，那是用户设置的总管在推进目标，照着做；其中没写明用户同意过的 commit、push、发布、对外发消息，仍然先问用户。";
 
 /// Newest first; an unknown client version gets the newest.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -223,6 +223,7 @@ impl Server {
                     &arg("prompt")?,
                     arguments["title"].as_str(),
                     arguments["in_place"].as_bool().unwrap_or(false),
+                    arguments["directory"].as_str().map(Path::new),
                 )
             }),
             "fay_send" => self.daemon_reply(|client| {
@@ -251,14 +252,13 @@ impl Server {
                 ))
             }
             "fay_oversee" => {
-                let now = crate::session::task::now_ms();
-                let mut lead =
-                    Overseer::new(&self.task_id, &arg("goal")?, &arg("acceptance")?, now);
+                let (goal, acceptance) = (arg("goal")?, arg("acceptance")?);
+                let lead = self.store.overseer(&self.task_id)?.context(
+                    "这个会话不是总管。Fay 只有一个总管，请用户点侧栏最上面的「总管」，在那里交代目标",
+                )?;
                 ensure!(
-                    self.store
-                        .overseer(&self.task_id)?
-                        .is_none_or(|lead| lead.state != State::Paused),
-                    "用户暂停了总管，不能自己恢复。请用户点标题栏「总管」里的「继续推进」"
+                    lead.state != State::Paused,
+                    "用户暂停了总管，不能自己恢复。请用户在总管页点「继续推进」"
                 );
                 self.daemon_reply(|client| {
                     ensure!(
@@ -267,12 +267,21 @@ impl Server {
                     );
                     Ok(())
                 })?;
-                // 会话现在就醒着，不用马上再叫一次
-                lead.last_wake_ms = now;
-                self.store.save_overseer(&lead)?;
+                let now = crate::session::task::now_ms();
+                let mut paused = false;
+                self.store.update_overseer(&self.task_id, |lead| {
+                    paused = lead.state == State::Paused;
+                    if paused {
+                        return;
+                    }
+                    lead.assign(&goal, &acceptance, now);
+                    // 总管现在就醒着，不用马上再叫一次
+                    lead.last_wake_ms = now;
+                })?;
+                ensure!(!paused, "用户刚暂停了总管，不能自己恢复");
                 self.notify_links_changed();
                 Ok(format!(
-                    "已登记为总管。现在就做第一次检查。\n{}",
+                    "目标已更新。现在就做第一次检查。\n{}",
                     overseer::GUIDE
                 ))
             }
@@ -284,7 +293,7 @@ impl Server {
                 let lead = self
                     .store
                     .update_overseer(&self.task_id, |lead| {
-                        accepted = lead.report(verdict, &summary);
+                        accepted = lead.report(verdict, &summary, crate::session::task::now_ms());
                     })?
                     .context("这个会话不是总管")?;
                 ensure!(
@@ -733,7 +742,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "prompt": text("交给子任务的完整指令，写清目标和验收标准"),
                     "title": text("会话名称；不传就取指令第一行"),
-                    "in_place": { "type": "boolean", "description": "true 时在当前目录里做，不建 worktree" },
+                    "directory": text("在哪个项目目录里做；不传就用当前目录"),
+                    "in_place": { "type": "boolean", "description": "true 时直接在这个目录里做，不建 worktree" },
                 },
                 "required": ["prompt"],
             },
@@ -813,7 +823,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "fay_oversee",
-            "description": "把当前会话登记成总管：在目标达成之前，Fay 会反复叫醒你查看和推进其他会话。只有用户明确要求时才调用。再次调用会换成新目标。",
+            "description": "只有总管能用：用户直接对你说要换目标，或者停下之后让你继续时，更新目标并重新开始推进。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

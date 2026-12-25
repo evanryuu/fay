@@ -14,7 +14,7 @@ use crate::{
     storage::store::{MessageKind, Store},
     terminal::{Terminal, TerminalPalette},
     vcs::worktree,
-    workflow::overseer,
+    workflow::overseer::{self, MomentKind, Overseer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -49,14 +49,18 @@ enum Input {
     Draft,
     /// 回车：内容发出去了
     Submit,
-    /// Esc、Ctrl-C、方向键这类控制键，不改变草稿
+    /// Ctrl-C：清空输入框
+    Clear,
+    /// Esc、方向键这类控制键，不改变草稿
     Control,
 }
 
 impl Input {
     fn of(bytes: &[u8]) -> Self {
         // Shift+Enter 换行这类组合键以 ESC 开头，不算发出
-        if bytes.first() == Some(&0x1b) {
+        if bytes == [0x03] {
+            Self::Clear
+        } else if bytes.first() == Some(&0x1b) {
             Self::Control
         } else if bytes.contains(&b'\r') {
             Self::Submit
@@ -121,6 +125,8 @@ struct Daemon {
     state: Mutex<State>,
     /// 任何终端的 phase 变了就通知，等待子任务的请求在这上面睡
     changed: Condvar,
+    /// 粘贴加回车期间拿着，见 submit
+    typing: Mutex<()>,
 }
 
 /// 在前台一直运行，直到空闲退出或收到 Exit；同一个数据目录只允许一个实例
@@ -144,6 +150,7 @@ pub fn serve(root: &Path) -> Result<()> {
         events,
         state: Mutex::default(),
         changed: Condvar::new(),
+        typing: Mutex::default(),
     });
     let path = socket_path(root);
     let _ = fs::remove_file(&path);
@@ -299,7 +306,7 @@ impl Daemon {
             entry.phase = Phase::Running;
             (entry.terminal.clone(), before)
         };
-        let written = terminal.paste(text).and_then(|()| terminal.write(b"\r"));
+        let written = self.submit(&terminal, text);
         if written.is_err()
             && let Some(entry) = latest_agent(&mut self.state.lock().unwrap(), task)
         {
@@ -308,8 +315,8 @@ impl Daemon {
         written
     }
 
-    /// 总管的消息有很多行，会话也可能刚被恢复，所以还要等 CLI 真正能收粘贴
-    fn deliver_when_ready(&self, task: &str, text: &str) -> Result<()> {
+    /// 总管相关的消息有很多行，会话也可能刚被恢复，所以要等 CLI 真正能收粘贴
+    fn ensure_ready(&self, task: &str) -> Result<()> {
         ensure!(
             latest_agent(&mut self.state.lock().unwrap(), task).is_none_or(|entry| entry
                 .terminal
@@ -318,12 +325,91 @@ impl Daemon {
                     && entry.terminal.bracketed_paste())),
             "这个会话还在启动，等一会儿再发"
         );
+        Ok(())
+    }
+
+    fn deliver_when_ready(&self, task: &str, text: &str) -> Result<()> {
+        self.ensure_ready(task)?;
         self.try_deliver(task, text)
+    }
+
+    /// 用户本人在界面上发的，所以对方在干活时也送
+    fn tell(&self, task: &str, text: &str) -> Result<()> {
+        ensure!(!text.trim().is_empty(), "消息是空的");
+        self.ensure_ready(task)?;
+        let terminal = {
+            let mut state = self.state.lock().unwrap();
+            let entry = latest_agent(&mut state, task)
+                .filter(|entry| !entry.terminal.closed())
+                .context("总管没有在运行")?;
+            ensure!(
+                entry.phase != Phase::Waiting,
+                "总管在等你授权或选择，先到终端里处理"
+            );
+            ensure!(
+                entry.typed.is_none_or(|at| at.elapsed() >= DRAFT_GRACE),
+                "终端的输入框里还有没发出的内容，先到终端里发出或清掉"
+            );
+            entry.phase = Phase::Running;
+            entry.terminal.clone()
+        };
+        self.submit(&terminal, text)
+    }
+
+    /// 粘贴和回车之间不能插进另一条消息，否则两条会并成一条发出去
+    fn submit(&self, terminal: &Terminal, text: &str) -> Result<()> {
+        let _turn = self.typing.lock().unwrap();
+        terminal.paste(text)?;
+        terminal.write(b"\r")
+    }
+
+    /// 总管答完用户的话，把回答记进动态；返回还在等这一轮收尾的总管，先别叫醒它们，否则下一轮的话会盖掉回答
+    fn keep_replies(&self, all: &[Overseer], now_ms: i64) -> Result<BTreeSet<String>> {
+        /// 排在后面的消息会让它马上又跑起来，停满这么久才算真的答完
+        const SETTLED_MS: i64 = 2_000;
+        let mut settling = BTreeSet::new();
+        for lead in all {
+            let Some(asked) = lead.unanswered() else {
+                continue;
+            };
+            let (phase, stopped) = {
+                let mut state = self.state.lock().unwrap();
+                let phase = latest_agent(&mut state, &lead.task_id).map(|entry| entry.phase);
+                (phase, state.stopped.get(&lead.task_id).map(|(at, _)| *at))
+            };
+            let reply = match phase {
+                Some(Phase::Completed) => {
+                    if stopped.is_none_or(|at| at < asked || at + SETTLED_MS > now_ms) {
+                        settling.insert(lead.task_id.clone());
+                        continue;
+                    }
+                    self.store
+                        .task(&lead.task_id)?
+                        .and_then(|task| search::last_reply(&self.root, &task).ok().flatten())
+                        .unwrap_or_else(|| "（没有读到回答，可以在终端里看）".into())
+                }
+                Some(Phase::Idle | Phase::Failed) => "（这一轮被打断或出错了，没有回答）".into(),
+                _ => continue,
+            };
+            self.store.update_overseer(&lead.task_id, |lead| {
+                // 读会话记录的时候用户可能又说了一句
+                if lead.unanswered() == Some(asked) {
+                    lead.remember(MomentKind::Reply, &reply, now_ms);
+                }
+            })?;
+            self.dispatch(Envelope {
+                task_id: lead.task_id.clone(),
+                run: 0,
+                event: Event::LinksChanged,
+            });
+        }
+        Ok(settling)
     }
 
     /// 目标没完成的总管，在有会话停下来或到了定时检查的时候叫醒；它忙着或没在运行时下次再试
     fn wake_overseers(&self, now_ms: i64) -> Result<()> {
         let all = self.store.overseers()?;
+        let settling = self.keep_replies(&all, now_ms)?;
         if !all.iter().any(|lead| lead.active()) {
             return Ok(());
         }
@@ -335,6 +421,9 @@ impl Daemon {
                 .is_none_or(|task| task.is_archived())
             {
                 self.store.delete_overseer(&lead.task_id)?;
+                continue;
+            }
+            if settling.contains(&lead.task_id) {
                 continue;
             }
             // 新目标和「继续推进」后的第一次叫醒要看全部会话，不列之前停下来的
@@ -398,12 +487,7 @@ impl Daemon {
             !self.is_overseer(to)?,
             "这个会话也是总管，两个总管不能互相推进"
         );
-        let title = self
-            .store
-            .task(from)?
-            .map(|task| task.title().to_owned())
-            .unwrap_or_default();
-        self.deliver_when_ready(to, &overseer::relay_text(&title, text))
+        self.deliver_when_ready(to, &overseer::relay_text(text))
     }
 
     fn is_overseer(&self, task: &str) -> Result<bool> {
@@ -475,7 +559,10 @@ impl Daemon {
             return;
         }
         match input {
+            // 等授权时按的数字是在选选项，不是草稿
+            Input::Draft if entry.phase == Phase::Waiting => {}
             Input::Draft => entry.typed = Some(Instant::now()),
+            Input::Clear => entry.typed = None,
             Input::Submit => {
                 entry.typed = None;
                 // 和窗口里 Task::record_input 的规则一致：Codex 按回车就算开始一轮，等 notify 报完成
@@ -842,7 +929,18 @@ impl Daemon {
                 prompt,
                 title,
                 in_place,
-            } => json!(self.spawn(&parent, &prompt, title.as_deref(), in_place)?),
+                directory,
+            } => json!(self.spawn(
+                &parent,
+                &prompt,
+                title.as_deref(),
+                in_place,
+                directory.as_deref()
+            )?),
+            Request::Tell { task, text } => {
+                self.tell(&task, &text)?;
+                Value::Null
+            }
             Request::Send { task, text, from } => {
                 ensure!(!text.trim().is_empty(), "要发给子任务的内容是空的");
                 if let Some(from) = &from
@@ -851,7 +949,7 @@ impl Daemon {
                 {
                     ensure!(
                         lead.active(),
-                        "总管已经停下，不能再推进其他会话。用户要求继续时，先调用 fay_oversee 重新登记"
+                        "总管已经停下，不能再推进其他会话。用户要求继续时，先调用 fay_oversee 重新开始"
                     );
                     self.relay(from, &task, &text)?;
                     self.record_message(from, &task, MessageKind::Send, &text);
@@ -923,9 +1021,21 @@ impl Daemon {
         prompt: &str,
         title: Option<&str>,
         in_place: bool,
+        directory: Option<&Path>,
     ) -> Result<Progress> {
         let parent = self.store.task(parent)?.context("找不到发起派发的会话")?;
-        let mut task = child_task(&parent, prompt, title, in_place)?;
+        let mut task = match directory {
+            Some(directory) => {
+                let mut place = directory_conversation(
+                    directory,
+                    parent.agent(),
+                    parent.executable().to_path_buf(),
+                )?;
+                place.agent_home = parent.agent_home.clone();
+                child_task(&place, prompt, title, in_place)?
+            }
+            None => child_task(&parent, prompt, title, in_place)?,
+        };
         task.set_parent(parent.id().to_owned());
         task.start();
         self.store.save(&task)?;
@@ -1119,7 +1229,7 @@ fn child_task(parent: &Task, prompt: &str, title: Option<&str>, in_place: bool) 
     } else {
         let repository = parent
             .repository()
-            .context("发起派发的会话不在 Git 仓库里，不能派发子任务")?;
+            .context("这个目录不在 Git 仓库里，不能新建 worktree；用 directory 指定项目目录，或者传 in_place")?;
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(parent.worktree())
@@ -1155,6 +1265,7 @@ mod tests {
         let kind = |bytes: &[u8]| match Input::of(bytes) {
             Input::Draft => "draft",
             Input::Submit => "submit",
+            Input::Clear => "clear",
             Input::Control => "control",
         };
         assert_eq!(kind("看下".as_bytes()), "draft");
@@ -1164,6 +1275,6 @@ mod tests {
         assert_eq!(kind(b"\x1b\r"), "control");
         assert_eq!(kind(b"\x1b[A"), "control");
         assert_eq!(kind(&[0x1b]), "control");
-        assert_eq!(kind(&[0x03]), "control");
+        assert_eq!(kind(&[0x03]), "clear");
     }
 }
