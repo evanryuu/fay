@@ -226,6 +226,7 @@ struct Shared {
     pending: HashMap<String, Pending>,
     /// 还在后台跑的命令数；停掉空闲会话前要看它
     background: usize,
+    tasks: BackgroundTasks,
     /// 这一轮还没结束；结束之后才到的「停止」不能算到下一轮头上
     busy: bool,
     interrupting: bool,
@@ -329,7 +330,7 @@ impl ChatSession {
     }
 
     fn receive(&self, value: &Value) {
-        {
+        let notice = {
             let mut shared = self.shared.lock().unwrap();
             if let Some((request, entry)) = pending_request(value) {
                 shared.pending.insert(request, entry);
@@ -366,6 +367,10 @@ impl ChatSession {
                 }
                 _ => {}
             }
+            shared.tasks.notice(value)
+        };
+        if let Some(event) = notice {
+            self.emit(event);
         }
         if let Some(window) = context_window(value) {
             let used = self.shared.lock().unwrap().used;
@@ -625,6 +630,37 @@ fn pending_request(value: &Value) -> Option<(String, Pending)> {
     Some((value["request_id"].as_str()?.to_owned(), pending))
 }
 
+/// 主对话派出的后台任务，编号对应描述；前台命令和子 Agent 里的命令也会发完成通知，靠它区分
+#[derive(Default)]
+struct BackgroundTasks(HashMap<String, String>);
+
+impl BackgroundTasks {
+    fn notice(&mut self, value: &Value) -> Option<ChatEvent> {
+        match value["subtype"].as_str()? {
+            "background_tasks_changed" => {
+                for task in value["tasks"].as_array()? {
+                    if task["parent_task_id"].is_null() {
+                        self.0
+                            .insert(text(&task["task_id"]), text(&task["description"]));
+                    }
+                }
+                None
+            }
+            "task_notification" => {
+                let description = self.0.remove(value["task_id"].as_str()?)?;
+                // 子 Agent 的 summary 是整篇报告，换成和历史记录里一样的一句话
+                let text = if value["summary_is_report"] == true {
+                    format!("Agent \"{description}\" finished")
+                } else {
+                    text(&value["summary"])
+                };
+                (!text.is_empty()).then_some(ChatEvent::Task { text })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// 一行 stream-json 输出对应的界面事件；子 Agent 内部的消息不展示，它只在主对话里显示成一次工具调用
 fn events(value: &Value) -> Vec<ChatEvent> {
     if !value["parent_tool_use_id"].is_null() {
@@ -646,14 +682,6 @@ fn events(value: &Value) -> Vec<ChatEvent> {
                 vec![]
             }
         }
-        Some("system") if value["subtype"] == "task_notification" => value["summary"]
-            .as_str()
-            .filter(|summary| !summary.is_empty())
-            .map(|summary| ChatEvent::Task {
-                text: summary.to_owned(),
-            })
-            .into_iter()
-            .collect(),
         Some("conversation_reset") => vec![ChatEvent::Reset],
         Some("control_response") => reply(&value["response"]).into_iter().collect(),
         Some("stream_event") => {

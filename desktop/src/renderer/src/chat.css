@@ -92,7 +92,7 @@
 }
 .chat-scroll {
   height: 100%;
-  overflow-y: auto;
+  overflow: hidden auto;
   outline: none !important;
   /* 滚动条占位置时两边都留，正文才和输入框对齐 */
   scrollbar-gutter: stable both-edges;
@@ -472,6 +472,7 @@
 .chat-notice {
   color: var(--c-muted);
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 .chat-error {
   padding: 10px 14px;
