@@ -72,6 +72,13 @@ export interface Project {
   git: boolean;
 }
 
+export interface MergeRequest {
+  url: string;
+  repository: string;
+  number: number;
+  createdAt: string;
+}
+
 export interface Confirmation {
   title: string;
   message: string;
@@ -326,6 +333,8 @@ export interface FayApi {
   startInDirectory(directory: string, agent: AgentKind, executable: string, requirementKey?: string): Promise<string>;
   discover(agent: AgentKind): Promise<string | null>;
   transcript(id: string): Promise<string>;
+  /** 会话里提过的 MR / PR，最近的在前 */
+  mergeRequests(id: string): Promise<MergeRequest[]>;
   preview(id: string): Promise<string>;
   search(query: string): Promise<SearchHit[]>;
   importHistory(): Promise<string | null>;

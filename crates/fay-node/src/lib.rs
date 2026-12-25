@@ -5,7 +5,7 @@ use fay::{
     document::Document,
     integrations::external::ClaudeEvent,
     session::{
-        history,
+        history, merge_requests,
         naming::directory_conversation,
         pins::Pins,
         projects, search,
@@ -1244,6 +1244,18 @@ impl Fay {
         })
     }
 
+    /// 会话里提过的 MR / PR，JSON 数组
+    #[napi]
+    pub fn merge_requests(&self, id: String) -> AsyncTask<TextJob> {
+        let state = self.lock();
+        let task = state.index(&id).map(|ix| state.views[ix].task.clone());
+        AsyncTask::new(TextJob {
+            store: state.store.clone(),
+            kind: TextKind::MergeRequests(task),
+            result: None,
+        })
+    }
+
     /// 待处理列表里的最新回复
     #[napi]
     pub fn preview(&self, id: String) -> AsyncTask<TextJob> {
@@ -1923,6 +1935,7 @@ impl NapiTask for IndexJob {
 enum TextKind {
     Transcript(Option<Conversation>),
     Preview(Option<Conversation>),
+    MergeRequests(Option<Conversation>),
     Search(String),
 }
 
@@ -1945,6 +1958,10 @@ impl NapiTask for TextJob {
                 .map(str::to_owned)
                 .or_else(|| search::preview_task(store.root(), task).ok().flatten())
                 .unwrap_or_default()),
+            TextKind::MergeRequests(task) => task
+                .as_ref()
+                .map_or(Ok(vec![]), |task| merge_requests::list(store.root(), task))
+                .map(|list| json!(list).to_string()),
             TextKind::Transcript(None) | TextKind::Preview(None) => Ok(String::new()),
             TextKind::Search(query) => store.search(query).map(|results| {
                 Value::Array(

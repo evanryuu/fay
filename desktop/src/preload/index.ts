@@ -40,6 +40,7 @@ const api: FayApi = {
   startInDirectory: (directory, agent, executable, requirementKey) => call('startInDirectory', directory, agent, executable, requirementKey),
   discover: (agent) => call('discover', agent),
   transcript: (id) => call('transcript', id),
+  mergeRequests: (id) => call('mergeRequests', id),
   preview: (id) => call('preview', id),
   search: (query) => call('search', query),
   importHistory: () => call('importHistory'),
