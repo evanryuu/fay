@@ -42,6 +42,11 @@ export interface NativeFay {
   click(key: string, row: number, col: number): void;
   transcript(id: string): Promise<string>;
   mergeRequests(id: string): Promise<string>;
+  reviews(): Promise<string>;
+  setReviewSites(gitlab: string, github: string): void;
+  reviewDetail(url: string, mine: boolean): Promise<string>;
+  mergeReview(url: string, sha: string, method: string): Promise<string>;
+  reviewOwners(): Promise<string>;
   preview(id: string): Promise<string>;
   search(query: string): Promise<string>;
   importHistory(): Promise<string | null>;

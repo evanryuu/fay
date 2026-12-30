@@ -1,5 +1,6 @@
 //! Persistence for tracker links and todo snapshots. Snapshots are a display cache, never the truth.
 use super::Store;
+use crate::integrations::reviews::Sites;
 use crate::tracker::{
     ItemRef, TrackerKind, WorkItem,
     link::{Link, LinkSource},
@@ -69,13 +70,34 @@ impl Store {
 
     /// The team's own site for a tracker, e.g. `https://project.example.com`. None until the user sets it.
     pub fn tracker_site(&self, tracker: TrackerKind) -> Result<Option<String>> {
+        self.site(tracker.key())
+    }
+
+    /// 用户填的 GitLab 和 GitHub 地址，没填的不读
+    pub fn review_sites(&self) -> Result<Sites> {
+        Ok(Sites {
+            gitlab: self.site("gitlab")?,
+            github: self.site("github")?,
+        })
+    }
+
+    pub fn set_review_sites(&self, sites: &Sites) -> Result<()> {
+        let mut connection = self.connection.lock().unwrap();
+        let transaction = connection.transaction()?;
+        for (key, url) in [("gitlab", &sites.gitlab), ("github", &sites.github)] {
+            save_site(&transaction, key, url.as_deref())?;
+        }
+        Ok(transaction.commit()?)
+    }
+
+    fn site(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .connection
             .lock()
             .unwrap()
             .query_row(
                 "SELECT url FROM tracker_sites WHERE tracker=?1",
-                [tracker.key()],
+                [key],
                 |row| row.get(0),
             )
             .optional()?)
@@ -103,13 +125,7 @@ impl Store {
                 [tracker.key()],
             )?;
         }
-        match url {
-            Some(url) => transaction.execute(
-                "INSERT INTO tracker_sites(tracker,url) VALUES(?1,?2) ON CONFLICT(tracker) DO UPDATE SET url=excluded.url",
-                params![tracker.key(), url],
-            )?,
-            None => transaction.execute("DELETE FROM tracker_sites WHERE tracker=?1", [tracker.key()])?,
-        };
+        save_site(&transaction, tracker.key(), url)?;
         transaction.commit()?;
         Ok(())
     }
@@ -292,9 +308,21 @@ fn decode_links(bodies: Vec<String>) -> Links {
     links
 }
 
+fn save_site(connection: &Connection, key: &str, url: Option<&str>) -> Result<()> {
+    match url {
+        Some(url) => connection.execute(
+            "INSERT INTO tracker_sites(tracker,url) VALUES(?1,?2) ON CONFLICT(tracker) DO UPDATE SET url=excluded.url",
+            params![key, url],
+        )?,
+        None => connection.execute("DELETE FROM tracker_sites WHERE tracker=?1", [key])?,
+    };
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
+        integrations::reviews::Sites,
         storage::store::{Closed, Store},
         tracker::{
             ItemRef, TrackerKind, WorkItem,
@@ -388,6 +416,26 @@ mod tests {
                 .as_deref(),
             Some("https://a/2")
         );
+    }
+
+    #[test]
+    fn code_sites_are_unset_until_saved_and_can_be_cleared_one_by_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.review_sites().unwrap(), Sites::default());
+        let both = Sites {
+            gitlab: Some("https://git.example.com".into()),
+            github: Some("https://github.example.com".into()),
+        };
+        store.set_review_sites(&both).unwrap();
+        assert_eq!(store.review_sites().unwrap(), both);
+        assert_eq!(store.tracker_site(TrackerKind::Meegle).unwrap(), None);
+        let one = Sites {
+            gitlab: None,
+            ..both
+        };
+        store.set_review_sites(&one).unwrap();
+        assert_eq!(store.review_sites().unwrap(), one);
     }
 
     #[test]

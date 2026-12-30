@@ -245,6 +245,65 @@ export interface MergeRequest {
   createdAt: string;
 }
 
+export type ReviewState =
+  | 'draft'
+  | 'conflict'
+  | 'checksFailed'
+  | 'changesRequested'
+  | 'discussions'
+  | 'rebase'
+  | 'checksRunning'
+  | 'approval'
+  | 'checking'
+  | 'blocked'
+  | 'ready';
+
+export type CheckState = 'passed' | 'failed' | 'running';
+export type MergeMethod = 'squash' | 'merge' | 'rebase';
+
+/** GitLab 或 GitHub 上还没合的一个 MR / PR */
+export interface Review {
+  url: string;
+  repository: string;
+  number: number;
+  title: string;
+  description: string;
+  author: string;
+  /** 自己提的；否则是请我评审的 */
+  mine: boolean;
+  /** 现在卡在哪一步 */
+  state: ReviewState;
+  checks: CheckState | null;
+  approvers: string[];
+  /** 没解决的讨论条数 */
+  unresolved: number;
+  source: string;
+  target: string;
+  additions: number;
+  deletions: number;
+  files: number;
+  updatedAt: string;
+  sha: string;
+  canMerge: boolean;
+  /** 能用的合并方式，默认的排第一个 */
+  methods: MergeMethod[];
+}
+
+export interface Reviews {
+  items: Review[];
+  errors: string[];
+  /** 用户填的地址，没填的平台不读 */
+  sites: { gitlab: string | null; github: string | null };
+}
+
+export interface ReviewDetail {
+  /** 这一条此刻的状态；已经合并或关闭时为 null */
+  review: Review | null;
+  checks: { name: string; state: CheckState; url: string | null }[];
+  /** 只有没解决的 */
+  discussions: { author: string; text: string; url: string; place: string | null }[];
+}
+
 export interface Confirmation {
   title: string;
   message: string;
@@ -471,6 +530,15 @@ export interface FayApi {
   transcript(id: string): Promise<string>;
   /** 会话里提过的 MR / PR，最近的在前 */
   mergeRequests(id: string): Promise<MergeRequest[]>;
+  /** 用 glab 和 gh 联网读，要一两秒 */
+  reviews(): Promise<Reviews>;
+  /** 留空就是不读这个平台；格式不对时抛出原因 */
+  setReviewSites(gitlab: string, github: string): Promise<void>;
+  reviewDetail(url: string, mine: boolean): Promise<ReviewDetail>;
+  /** sha 是用户看到的那个提交，之后又有新提交时会失败 */
+  mergeReview(url: string, sha: string, method: MergeMethod): Promise<void>;
+  /** MR / PR 链接对应提它的会话；第一次要扫一遍全部会话记录 */
+  reviewOwners(): Promise<Record<string, string>>;
   preview(id: string): Promise<string>;
   search(query: string): Promise<SearchHit[]>;
   importHistory(): Promise<string | null>;

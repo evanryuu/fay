@@ -158,7 +158,7 @@ fn collect_urls(content: &Value, urls: &mut BTreeSet<String>) {
 }
 
 /// 从文字开头取出 MR / PR 链接，返回去掉后缀的链接、仓库和编号
-fn parse(text: &str) -> Option<(&str, &str, u64)> {
+pub(crate) fn parse(text: &str) -> Option<(&str, &str, u64)> {
     let host = text.strip_prefix("https://")?;
     let end = host
         .find(|c: char| !(c.is_ascii_alphanumeric() || "._-/".contains(c)))

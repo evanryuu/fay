@@ -473,6 +473,9 @@ export function pasteInto(key: string, text: string): boolean {
   return true;
 }
 
+/** CLI 开着括号粘贴模式，粘贴多行文字时换行不会被当成回车发出去 */
+export const takesPaste = (key: string) => entries.get(key)?.term.modes.bracketedPasteMode ?? false;
+
 /** 和 ⌘V 一样：有文字就按粘贴发送（CLI 开着括号粘贴模式时会自动包上），只有图片时发 Ctrl-V */
 export async function paste(key: string) {
   const term = entries.get(key)?.term;

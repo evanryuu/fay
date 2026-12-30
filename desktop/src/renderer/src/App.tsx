@@ -17,8 +17,10 @@ import { Sidebar, type Page } from './components/Sidebar';
 import { pinnedTasks } from './pins';
 import { TodosPage, todoCount } from './components/TodosPage';
 import { EMPTY_HIRE, OverseerPage } from './components/OverseerPage';
+import { ReviewsPage } from './components/ReviewsPage';
 import { Button } from './components/ui';
 import { Welcome } from './components/Welcome';
+import { bucket, useReviews } from './reviews';
 import { VoiceBar, VoiceButton, useVoice } from './voice';
 
 /** 侧栏宽度，标题栏左段和侧栏共用这一个值才能对齐 */
@@ -35,6 +37,7 @@ export function App() {
   const { snapshot, error, setError } = useSnapshot();
   const todos = useTodos();
   const channels = useChannels();
+  const reviews = useReviews();
   const voice = useVoice(setError);
   const [createRequirement, setCreateRequirement] = useState(false);
   const [copies, setCopies] = useState(1);
@@ -740,6 +743,7 @@ export function App() {
     );
   else if (page === 'project') content = project ? <ProjectPage project={project} snapshot={snapshot} now={now} agentLabel={agentLabel} /> : <Welcome />;
   else if (page === 'overseer') content = <OverseerPage snapshot={snapshot} channels={channels} now={now} executable={draft.agent === 'Claude' ? draft.executable : null} hire={hire} setHire={setHire} />;
+  else if (page === 'reviews') content = <ReviewsPage snapshot={snapshot} reviews={reviews} now={now} />;
   else if (page === 'inbox') content = <Inbox snapshot={snapshot} now={now} />;
   else if (page === 'search')
     content = (
@@ -794,6 +798,8 @@ export function App() {
                 fay.openTodos();
               }}
               todoCount={todoCount(todos, now)}
+              onOpenReviews={() => setPage('reviews')}
+              reviewCount={reviews.items.filter((item) => ['ready', 'todo'].includes(bucket(item, now))).length}
               onOpenOverseer={() => setPage('overseer')}
             />
           </div>

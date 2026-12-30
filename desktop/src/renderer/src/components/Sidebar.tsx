@@ -7,6 +7,7 @@ import {
   ChevronRight,
   FolderPlus,
   Inbox,
+  GitPullRequest,
   ListFilter,
   ListTodo,
   Pin,
@@ -33,7 +34,7 @@ import { Button, Hint, IconButton, Tip, cx, menuContent, menuItem, menuLabel, me
 /** 每个项目默认只列最近的几个会话，其余的点「显示其余」再展开 */
 const RECENT_PER_PROJECT = 5;
 
-export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos' | 'project' | 'overseer';
+export type Page = 'conversation' | 'new' | 'search' | 'inbox' | 'todos' | 'reviews' | 'project' | 'overseer';
 export type Appearance = 'system' | 'light' | 'dark';
 
 type Row =
@@ -59,6 +60,9 @@ interface Props {
   setAppearance(value: Appearance): void;
   onOpenTodos(): void;
   todoCount: number;
+  onOpenReviews(): void;
+  /** 轮到自己动手的 MR / PR 数 */
+  reviewCount: number;
   onOpenOverseer(): void;
 }
 
@@ -202,6 +206,14 @@ export function Sidebar(props: Props) {
           selected={page === 'todos'}
           onClick={props.onOpenTodos}
           trailing={props.todoCount > 0 && <Hint>{props.todoCount}</Hint>}
+        />
+        <NavRow
+          icon={<GitPullRequest />}
+          label="MR / PR"
+          ariaLabel={props.reviewCount > 0 ? `MR / PR，${props.reviewCount} 个等你处理` : 'MR / PR'}
+          selected={page === 'reviews'}
+          onClick={props.onOpenReviews}
+          trailing={props.reviewCount > 0 && <Hint>{props.reviewCount}</Hint>}
         />
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">

@@ -164,6 +164,11 @@ function registerIpc() {
   handle('discover', (agent: string) => controller().discover(agent));
   handle('transcript', (id: string) => controller().transcript(id));
   handle('mergeRequests', async (id: string) => JSON.parse(await controller().mergeRequests(id)));
+  handle('reviews', async () => JSON.parse(await controller().reviews()));
+  handle('setReviewSites', (gitlab: string, github: string) => controller().setReviewSites(gitlab, github));
+  handle('reviewDetail', async (url: string, mine: boolean) => JSON.parse(await controller().reviewDetail(url, mine)));
+  handle('mergeReview', async (url: string, sha: string, method: string) => void (await controller().mergeReview(url, sha, method)));
+  handle('reviewOwners', async () => JSON.parse(await controller().reviewOwners()));
   handle('preview', (id: string) => controller().preview(id));
   handle('search', async (query: string) => JSON.parse(await controller().search(query)));
   handle('importHistory', () => controller().importHistory());

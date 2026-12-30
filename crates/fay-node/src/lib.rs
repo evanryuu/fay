@@ -4,7 +4,7 @@ use fay::{
     chat::{self, ChatCommand},
     daemon::{Client, Kind, Notice, Phase, RemoteTerminal, TerminalInfo},
     document::Document,
-    integrations::external::ClaudeEvent,
+    integrations::{external::ClaudeEvent, reviews},
     session::{
         history, merge_requests,
         naming::directory_conversation,
@@ -14,6 +14,7 @@ use fay::{
     },
     storage::{self, store::Store},
     terminal::TerminalPalette,
+    tracker::command::SystemRunner,
     vcs::{changes, worktree},
     workflow::{
         self, archive, create, events, idle, import, notice,
@@ -1428,6 +1429,58 @@ impl Fay {
             store: state.store.clone(),
             kind: TextKind::MergeRequests(task),
             result: None,
+        })
+    }
+
+    /// 还没合的 MR / PR，JSON 是 Reviews
+    #[napi]
+    pub fn reviews(&self) -> AsyncTask<Blocking> {
+        let store = self.lock().store.clone();
+        Blocking::spawn(move || {
+            let sites = store.review_sites()?;
+            Ok(json!(reviews::list(&SystemRunner::default(), &sites)).to_string())
+        })
+    }
+
+    /// 地址留空就是不读这个平台；格式不对时抛出原因
+    #[napi]
+    pub fn set_review_sites(&self, gitlab: String, github: String) -> napi::Result<()> {
+        let sites = reviews::Sites::parse(&gitlab, &github).map_err(error)?;
+        self.lock().store.set_review_sites(&sites).map_err(error)
+    }
+
+    /// 一个 MR / PR 的检查项和没解决的讨论，JSON 是 ReviewDetail
+    #[napi]
+    pub fn review_detail(&self, url: String, mine: bool) -> AsyncTask<Blocking> {
+        Blocking::spawn(move || {
+            Ok(json!(reviews::detail(&SystemRunner::default(), &url, mine)?).to_string())
+        })
+    }
+
+    #[napi]
+    pub fn merge_review(&self, url: String, sha: String, method: String) -> AsyncTask<Blocking> {
+        Blocking::spawn(move || {
+            reviews::merge(&SystemRunner::default(), &url, &sha, &method).map(|()| String::new())
+        })
+    }
+
+    /// 每个 MR / PR 是哪个会话提的：JSON 对象，链接对应会话编号；第一次要扫一遍全部会话记录，要十几秒
+    #[napi]
+    pub fn review_owners(&self) -> AsyncTask<Blocking> {
+        let (store, tasks) = {
+            let state = self.lock();
+            let tasks: Vec<Conversation> =
+                state.views.iter().map(|view| view.task.clone()).collect();
+            (state.store.clone(), tasks)
+        };
+        Blocking::spawn(move || {
+            let mut owners = serde_json::Map::new();
+            for task in &tasks {
+                for item in merge_requests::list(store.root(), task).unwrap_or_default() {
+                    owners.entry(item.url).or_insert_with(|| json!(task.id()));
+                }
+            }
+            Ok(Value::Object(owners).to_string())
         })
     }
 
