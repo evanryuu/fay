@@ -5,7 +5,7 @@ pub mod transcript;
 #[cfg(test)]
 mod tests;
 
-use crate::terminal::TerminalPalette;
+use crate::{terminal::TerminalPalette, workflow::overseer};
 use anyhow::{Context, Result};
 use log::Log;
 use portable_pty::CommandBuilder;
@@ -89,6 +89,10 @@ pub enum ChatEvent {
     User {
         text: String,
         images: Vec<Image>,
+    },
+    /// Fay 自动叫醒总管的消息
+    Wake {
+        text: String,
     },
     Started {
         session: String,
@@ -523,9 +527,11 @@ impl ChatSession {
         let message = user_message(text, &images);
         self.shared.lock().unwrap().busy = true;
         // 先记日志再写，这条消息一定排在 Claude 的回复前面
-        self.emit(ChatEvent::User {
-            text: text.to_owned(),
-            images,
+        let text = text.to_owned();
+        self.emit(if text.starts_with(overseer::WAKE) {
+            ChatEvent::Wake { text }
+        } else {
+            ChatEvent::User { text, images }
         });
         self.write(&message)
     }

@@ -54,9 +54,8 @@ pub struct Moment {
 pub enum MomentKind {
     /// 用户定了目标
     Goal,
-    /// 用户在总管页上说的话
+    /// 旧版本记下的一问一答，现在不再写，留着才读得出旧数据
     User,
-    /// 总管对用户的回答
     Reply,
     Progressed,
     Waiting,
@@ -100,21 +99,6 @@ impl Overseer {
         self.note.clear();
         self.resume(now_ms);
         self.remember(MomentKind::Goal, &self.goal.clone(), now_ms);
-    }
-
-    /// 还没有记下回答的那句话是什么时候说的；换了目标就不再等
-    pub fn unanswered(&self) -> Option<i64> {
-        self.history
-            .iter()
-            .rev()
-            .find(|moment| {
-                matches!(
-                    moment.kind,
-                    MomentKind::User | MomentKind::Reply | MomentKind::Goal
-                )
-            })
-            .filter(|moment| moment.kind == MomentKind::User)
-            .map(|moment| moment.at_ms)
     }
 
     pub fn remember(&mut self, kind: MomentKind, text: &str, now_ms: i64) {
@@ -209,10 +193,13 @@ pub const GUIDE: &str = "每次醒来按这个顺序做：
 5. 最后调用一次 fay_oversee_report 报告结论，然后结束这一轮。不要用 fay_wait 或 sleep 干等，有会话停下来时 Fay 会叫醒你。
 commit、push、发布、对外发消息，只有用户在目标里写明了才能做或让别的会话做。";
 
+/// 叫醒总管的消息都以它开头，图形界面靠它认出这不是用户说的话
+pub const WAKE: &str = "【总管】这是 Fay 自动发的，不是用户刚说的话。";
+
 /// 送进总管会话的文字；`stopped` 是上次叫醒之后停下来的会话
 pub fn wake_text(overseer: &Overseer, wake: &Wake, stopped: &[(String, String, Phase)]) -> String {
     let mut text = format!(
-        "【总管】这是 Fay 自动发的，不是用户刚说的话。\n目标：{}\n验收标准：{}\n",
+        "{WAKE}\n目标：{}\n验收标准：{}\n",
         overseer.goal, overseer.acceptance
     );
     if let Wake::Limit(reason) = wake {
@@ -328,17 +315,5 @@ mod tests {
             kinds,
             [MomentKind::Goal, MomentKind::Done, MomentKind::Goal]
         );
-    }
-
-    #[test]
-    fn a_question_is_answered_even_when_a_report_comes_in_between() {
-        let mut lead = overseer();
-        assert_eq!(lead.unanswered(), None);
-        lead.woken(&Wake::Check, NOW);
-        lead.remember(MomentKind::User, "到哪了", NOW);
-        assert!(lead.report(Verdict::Progressed, "写完了测试", NOW));
-        assert_eq!(lead.unanswered(), Some(NOW));
-        lead.remember(MomentKind::Reply, "还差两个用例", NOW);
-        assert_eq!(lead.unanswered(), None);
     }
 }

@@ -107,6 +107,8 @@ export type ChatEvent = { seq: number } & (
   | { kind: 'begin' }
   | { kind: 'ready'; commands: ChatSlashCommand[] | null; models: ChatModel[] | null; mode: string }
   | { kind: 'user'; text: string; images: ChatImage[] }
+  /** Fay 自动叫醒总管的消息 */
+  | { kind: 'wake'; text: string }
   | { kind: 'started'; session: string; model: string; mode: string }
   | { kind: 'model'; model: string; effort: string | null }
   | { kind: 'mode'; mode: string }
@@ -139,6 +141,8 @@ export type ChatEvent = { seq: number } & (
 /** 启动之前的对话，从 Claude 的会话记录里读出来 */
 export type ChatEntry =
   | { kind: 'user'; text: string; images: ChatImage[] }
+  /** Fay 自动叫醒总管的消息 */
+  | { kind: 'wake'; text: string }
   | { kind: 'assistant'; text: string }
   | { kind: 'thinking'; text: string }
   | { kind: 'tool'; id: string; name: string; input: Record<string, unknown>; result: string | null; error: boolean; patch: ChatPatch | null }
@@ -462,7 +466,7 @@ export interface FayApi {
   /** 表单不完整时返回哪一栏、怎么说；field 为 executable 时要展开高级设置 */
   checkDraft(draft: Draft): Promise<{ field: 'repository' | 'prompt' | 'executable'; message: string } | null>;
   /** terminal 为 true 时不管设置，一定用终端 */
-  startInDirectory(directory: string, agent: AgentKind, executable: string, terminal?: boolean): Promise<string>;
+  startInDirectory(directory: string, agent: AgentKind, executable: string): Promise<string>;
   discover(agent: AgentKind): Promise<string | null>;
   transcript(id: string): Promise<string>;
   /** 会话里提过的 MR / PR，最近的在前 */
@@ -546,7 +550,6 @@ export interface FayApi {
   pauseOverseer(id: string, paused: boolean): Promise<void>;
   /** 现在用不了总管时报错 */
   checkOverseer(): Promise<void>;
-  tellOverseer(id: string, text: string): Promise<void>;
   setOverseerExcluded(id: string, excluded: boolean): Promise<void>;
   todos(): Promise<Todos>;
   openTodos(): void;

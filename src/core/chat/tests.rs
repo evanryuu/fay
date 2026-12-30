@@ -3,6 +3,7 @@ use super::{
     AgentState, Agents, BackgroundTasks, ChatEvent, Decision, Image, Shell, Shells, answer_message,
     events, log::Log, pending_request, shell_output, transcript, user_message,
 };
+use crate::workflow::overseer;
 use serde_json::{Value, json};
 
 fn parse(line: &str) -> Value {
@@ -332,6 +333,7 @@ fn messages_the_system_wraps_in_tags_show_what_the_user_would_recognize() {
         queued("<agent-message>子 Agent 交回的报告</agent-message>".into(), true),
         user("\n\n<pasted_content id=\"c742\">\n第一行\n第二行\n</pasted_content id=\"c742\">\n\n帮我看看"),
         user("<command-message>work-report</command-message>\n<command-name>/work-report</command-name>\n<command-args>写下日报</command-args>"),
+        user(&format!("{}\n目标：上线", overseer::WAKE)),
         user("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>"),
     ]
     .map(|line| line.to_string())
@@ -359,6 +361,9 @@ fn messages_the_system_wraps_in_tags_show_what_the_user_would_recognize() {
             },
             said("第一行\n第二行\n\n帮我看看"),
             said("/work-report 写下日报"),
+            transcript::Entry::Wake {
+                text: format!("{}\n目标：上线", overseer::WAKE),
+            },
         ]
     );
 }

@@ -19,6 +19,13 @@ test('streamed pieces grow one message and the finished text replaces it', () =>
   assert.deepEqual(done.items.slice(1), [{ kind: 'assistant', text: '好的。', streaming: false }]);
 });
 
+test('an automatic check on the overseer starts a turn but is not something the user said', () => {
+  const woken = play([{ kind: 'wake', text: '检查一遍' }]);
+  assert.equal(woken.busy, true);
+  assert.deepEqual(woken.items, [{ kind: 'wake', text: '检查一遍' }]);
+  assert.deepEqual(fromHistory([{ kind: 'wake', text: '检查一遍' }]), woken.items);
+});
+
 test('a tool result fills in the matching call', () => {
   const chat = play([said, write, { kind: 'toolResult', id: 't1', error: false, text: 'File created', patch: null }]);
   const tool = chat.items.at(-1)!;

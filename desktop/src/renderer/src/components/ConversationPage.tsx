@@ -415,6 +415,17 @@ function Stopped({ task }: { task: Conversation }) {
   );
 }
 
+/** 会话的主体：图形界面或终端，停下后可以重新打开 */
+export function AgentPane({ task, focusToken, greeting }: { task: Conversation; focusToken: string; greeting?: string }) {
+  if (task.attached && task.chat) return <ChatPane task={task} focusToken={focusToken} greeting={greeting} />;
+  return (
+    <>
+      {task.attached && <TerminalPane terminalKey={task.id} run={task.run} label="Agent 终端" alive={task.running} focusToken={focusToken} />}
+      {!task.running && <Stopped task={task} />}
+    </>
+  );
+}
+
 interface PageProps {
   task: Conversation;
   snapshot: Snapshot;
@@ -480,16 +491,12 @@ export function ConversationPage({ task, snapshot, panels, dirty, saving, focusF
   const shellShown = panels.terminal && task.shellAttached;
   const conversation = (
     <div className="flex h-full min-h-0 flex-col">
-      {task.attached && task.chat && <ChatPane task={task} focusToken={`${visit}:${task.run}`} />}
-      {task.attached && !task.chat && (
-        <TerminalPane terminalKey={task.id} run={task.run} label="Agent 终端" alive={task.running} focusToken={`${visit}:${task.run}`} />
-      )}
+      <AgentPane task={task} focusToken={`${visit}:${task.run}`} />
       {!task.attached && task.launchBlocked && (
         <div className="min-h-0 flex-1 px-5 py-4">
           <Transcript task={task} label="历史会话缓存正文" />
         </div>
       )}
-      {!task.running && !(task.attached && task.chat) && <Stopped task={task} />}
     </div>
   );
   const code = (

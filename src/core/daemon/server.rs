@@ -15,10 +15,7 @@ use crate::{
     storage::store::{MessageKind, Store},
     terminal::{Terminal, TerminalPalette},
     vcs::worktree,
-    workflow::{
-        overseer::{self, MomentKind, Overseer},
-        projects,
-    },
+    workflow::{overseer, projects},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -341,82 +338,15 @@ impl Daemon {
         self.try_deliver(task, text)
     }
 
-    /// 用户本人在界面上发的，所以对方在干活时也送
-    fn tell(&self, task: &str, text: &str) -> Result<()> {
-        ensure!(!text.trim().is_empty(), "消息是空的");
-        self.ensure_ready(task)?;
-        let terminal = {
-            let mut state = self.state.lock().unwrap();
-            let entry = latest_agent(&mut state, task)
-                .filter(|entry| !entry.terminal.closed())
-                .context("总管没有在运行")?;
-            ensure!(
-                entry.phase != Phase::Waiting,
-                "总管在等你授权或选择，先到终端里处理"
-            );
-            ensure!(
-                entry.typed.is_none_or(|at| at.elapsed() >= DRAFT_GRACE),
-                "终端的输入框里还有没发出的内容，先到终端里发出或清掉"
-            );
-            entry.phase = Phase::Running;
-            entry.terminal.clone()
-        };
-        self.submit(&terminal, text)
-    }
-
     /// 粘贴和回车之间不能插进另一条消息，否则两条会并成一条发出去
     fn submit(&self, terminal: &Screen, text: &str) -> Result<()> {
         let _turn = self.typing.lock().unwrap();
         terminal.submit(text)
     }
 
-    /// 总管答完用户的话，把回答记进动态；返回还在等这一轮收尾的总管，先别叫醒它们，否则下一轮的话会盖掉回答
-    fn keep_replies(&self, all: &[Overseer], now_ms: i64) -> Result<BTreeSet<String>> {
-        /// 排在后面的消息会让它马上又跑起来，停满这么久才算真的答完
-        const SETTLED_MS: i64 = 2_000;
-        let mut settling = BTreeSet::new();
-        for lead in all {
-            let Some(asked) = lead.unanswered() else {
-                continue;
-            };
-            let (phase, stopped) = {
-                let mut state = self.state.lock().unwrap();
-                let phase = latest_agent(&mut state, &lead.task_id).map(|entry| entry.phase);
-                (phase, state.stopped.get(&lead.task_id).map(|(at, _)| *at))
-            };
-            let reply = match phase {
-                Some(Phase::Completed) => {
-                    if stopped.is_none_or(|at| at < asked || at + SETTLED_MS > now_ms) {
-                        settling.insert(lead.task_id.clone());
-                        continue;
-                    }
-                    self.store
-                        .task(&lead.task_id)?
-                        .and_then(|task| search::last_reply(&self.root, &task).ok().flatten())
-                        .unwrap_or_else(|| "（没有读到回答，可以在终端里看）".into())
-                }
-                Some(Phase::Idle | Phase::Failed) => "（这一轮被打断或出错了，没有回答）".into(),
-                _ => continue,
-            };
-            self.store.update_overseer(&lead.task_id, |lead| {
-                // 读会话记录的时候用户可能又说了一句
-                if lead.unanswered() == Some(asked) {
-                    lead.remember(MomentKind::Reply, &reply, now_ms);
-                }
-            })?;
-            self.dispatch(Envelope {
-                task_id: lead.task_id.clone(),
-                run: 0,
-                event: Event::LinksChanged,
-            });
-        }
-        Ok(settling)
-    }
-
     /// 目标没完成的总管，在有会话停下来或到了定时检查的时候叫醒；它忙着或没在运行时下次再试
     fn wake_overseers(&self, now_ms: i64) -> Result<()> {
         let all = self.store.overseers()?;
-        let settling = self.keep_replies(&all, now_ms)?;
         if !all.iter().any(|lead| lead.active()) {
             return Ok(());
         }
@@ -428,9 +358,6 @@ impl Daemon {
                 .is_none_or(|task| task.is_archived())
             {
                 self.store.delete_overseer(&lead.task_id)?;
-                continue;
-            }
-            if settling.contains(&lead.task_id) {
                 continue;
             }
             // 新目标和「继续推进」后的第一次叫醒要看全部会话，不列之前停下来的
@@ -974,10 +901,6 @@ impl Daemon {
                 in_place,
                 directory.as_deref()
             )?),
-            Request::Tell { task, text } => {
-                self.tell(&task, &text)?;
-                Value::Null
-            }
             Request::Send { task, text, from } => {
                 ensure!(!text.trim().is_empty(), "要发给子任务的内容是空的");
                 if let Some(from) = &from

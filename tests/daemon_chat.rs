@@ -7,6 +7,7 @@ use fay::{
     session::task::{AgentKind, Status, Task},
     storage::store::Store,
     terminal::TerminalPalette,
+    workflow::overseer::Overseer,
 };
 use serde_json::Value;
 use std::{
@@ -247,6 +248,35 @@ fn stopping_a_reply_interrupts_it_and_the_next_message_still_works() {
     assert_eq!(exit["stderr"], "boom\n");
     wait(|| terminal.closed());
     assert!(terminal.chat(ChatCommand::Interrupt).is_err());
+}
+
+#[test]
+fn an_overseer_in_a_chat_is_woken_without_putting_words_in_the_users_mouth() {
+    let Setup { root, task } = setup("");
+    let data = root.path().join("data");
+    let (window, _events) = connect(&data);
+    let store = Store::open(&data).unwrap();
+    store.save(&task).unwrap();
+    let terminal = window.launch_as(&task, palette(), true).unwrap();
+    let mut seen = Seen::new(&terminal);
+    let now = fay::session::task::now_ms();
+    store
+        .save_overseer(&Overseer::new(task.id(), "把测试补齐", "测试全过", now))
+        .unwrap();
+    seen.wait_for("wake", |line| {
+        line["text"].as_str().unwrap().contains("把测试补齐")
+    });
+    seen.wait_for("turnEnd", |_| true);
+    send(&terminal, "你卡住了？");
+    seen.wait_for("text", |line| line["text"] == "收到：你卡住了？");
+    let said: Vec<&Value> = seen
+        .lines
+        .iter()
+        .filter(|line| line["kind"] == "user")
+        .map(|line| &line["text"])
+        .collect();
+    assert_eq!(said, ["你卡住了？"]);
+    terminal.shutdown();
 }
 
 #[test]

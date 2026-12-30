@@ -24,6 +24,7 @@ export type Agent = ChatAgent & { steps: Step[] };
 
 export type Item =
   | { kind: 'user'; text: string; images: ChatImage[] }
+  | { kind: 'wake'; text: string }
   | { kind: 'assistant'; text: string; streaming: boolean }
   | { kind: 'thinking'; text: string }
   | Tool
@@ -74,6 +75,7 @@ export function fromHistory(entries: ChatEntry[]): Item[] {
   return entries.map((entry): Item => {
     switch (entry.kind) {
       case 'user':
+      case 'wake':
       case 'thinking':
         return entry;
       case 'assistant':
@@ -116,6 +118,8 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
       return { ...chat, commands: event.commands ?? [], models: event.models ?? [], mode: event.mode || chat.mode };
     case 'user':
       return { ...chat, busy: true, items: [...settle(items), { kind: 'user', text: event.text, images: event.images }] };
+    case 'wake':
+      return { ...chat, busy: true, items: [...settle(items), { kind: 'wake', text: event.text }] };
     case 'started':
       return { ...chat, busy: true, model: event.model || chat.model, mode: event.mode || chat.mode };
     case 'model':

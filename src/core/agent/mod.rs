@@ -195,7 +195,7 @@ pub fn launch_chat(
 /// 图形界面会话里发生的事对应的会话状态；waiting 是还没回答的授权请求数
 fn chat_status(event: &ChatEvent, waiting: usize, cwd: &Path) -> Vec<Event> {
     match event {
-        ChatEvent::User { .. } => vec![Event::Running],
+        ChatEvent::User { .. } | ChatEvent::Wake { .. } => vec![Event::Running],
         ChatEvent::Started { session, .. } => vec![Event::Session(session.clone()), Event::Running],
         ChatEvent::Permission { tool, input, .. } => vec![
             Event::Request(describe_request(

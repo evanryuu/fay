@@ -1,24 +1,19 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { DropdownMenu } from 'radix-ui';
-import { Ellipsis, Eye, FolderClosed, Pause, Play, SendHorizontal, SquareTerminal } from 'lucide-react';
+import { Ellipsis, Eye, FolderClosed, Pause, Play } from 'lucide-react';
 import type { Channel, Conversation, OverseerConversation, OverseerMoment, Snapshot } from '@shared/types';
 import { useActions } from '../actions';
 import { fay } from '../api';
 import { archiving } from '../store';
 import { shortAgo } from '../time';
-import { PageHeader, TerminalPane } from './ConversationPage';
+import { viewSwitch } from './ConversationMenu';
+import { AgentPane, PageHeader } from './ConversationPage';
 import { useDialogs } from './dialogs';
+import { MenuItems } from './MenuItems';
 import { RowIndicator } from './status';
-import { Button, Tip, cx, menuContent, menuItem } from './ui';
+import { Button, cx, menuContent } from './ui';
 
 const STATE = { active: '推进中', paused: '已暂停', blocked: '需要你处理', done: '目标已完成' } as const;
-const FIRST_START_MS = 10_000;
-/** 离这么近算在看最新动态，有新动静才跟着往下滚 */
-const NEAR_BOTTOM_PX = 80;
-
-// 切到终端或别的页面时输入框会卸载，没发出的话放在外面
-let draft = '';
-
 /** 第一次交代目标的表单，由 App 保存：离开页面再回来还在，启动失败也能看到 */
 export interface HireForm {
   goal: string;
@@ -104,7 +99,7 @@ function Hire({ snapshot, executable, form, setForm }: { snapshot: Snapshot; exe
       await fay.checkOverseer();
       const cli = executable || (await fay.discover('Claude'));
       if (!cli) throw new Error('没有找到 Claude Code，总管要用它来运行');
-      const id = await fay.startInDirectory(directory, 'Claude', cli, true);
+      const id = await fay.startInDirectory(directory, 'Claude', cli);
       fay.rename(id, '总管');
       await fay.setOverseer(id, goal, acceptance);
       setForm(() => EMPTY_HIRE);
@@ -152,10 +147,9 @@ function Hire({ snapshot, executable, form, setForm }: { snapshot: Snapshot; exe
   );
 }
 
-const MOMENT: Record<OverseerMoment['kind'], { label: string; tone: string }> = {
+/** 旧版本把和用户的对话也记在动态里，那些在对话区已经有了 */
+const MOMENT: Partial<Record<OverseerMoment['kind'], { label: string; tone: string }>> = {
   goal: { label: '你定了目标', tone: 'bg-foreground' },
-  user: { label: '你', tone: 'bg-foreground' },
-  reply: { label: '总管', tone: 'bg-info' },
   progressed: { label: '有进展', tone: 'bg-info' },
   waiting: { label: '等会话干活', tone: 'bg-muted-foreground' },
   stuck: { label: '没有进展', tone: 'bg-warning' },
@@ -163,123 +157,28 @@ const MOMENT: Record<OverseerMoment['kind'], { label: string; tone: string }> = 
   done: { label: '目标完成', tone: 'bg-success' },
 };
 
-function Entry({ tone, label, time, children }: { tone: string; label: string; time?: string; children?: ReactNode }) {
+/** 定过的目标和每次报告的结论，新的在前 */
+function Timeline({ history, now }: { history: OverseerMoment[]; now: number }) {
   return (
-    <li className="flex gap-3">
-      <span className={cx('mt-1.5 size-2 shrink-0 rounded-full', tone)} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-baseline gap-2 text-xs text-muted-foreground">
-          <span className="font-medium text-foreground">{label}</span>
-          {time}
-        </div>
-        {children && <div className="mt-0.5 text-[13px] leading-relaxed break-words whitespace-pre-wrap select-text">{children}</div>}
-      </div>
-    </li>
-  );
-}
-
-/** 动态：目标、你说的话、它的回答和每次的报告 */
-function Feed({ task, now, onTerminal }: { task: OverseerConversation; now: number; onTerminal(): void }) {
-  const { overseer } = task;
-  const [slow, setSlow] = useState(false);
-  const list = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
-  const newest = overseer.history[overseer.history.length - 1];
-  const latest = newest?.at_ms;
-  // 第一次叫醒迟迟送不进去，多半是 CLI 停在信任目录这类启动确认上
-  const unstarted = overseer.state === 'active' && overseer.wakes === 0 && task.running;
-  useEffect(() => {
-    setSlow(false);
-    if (!unstarted) return;
-    const timer = setTimeout(() => setSlow(true), FIRST_START_MS);
-    return () => clearTimeout(timer);
-  }, [unstarted, overseer.started_ms]);
-  useEffect(() => {
-    if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
-  }, [latest, task.status, slow]);
-  const working = task.status === 'Running';
-  const stuck = task.status === 'Waiting' ? (task.request ? `它想${task.request}` : '它在等你授权或选择') : slow ? '它还没启动好，可能在等你确认信任这个目录' : null;
-  return (
-    <div
-      ref={list}
-      onScroll={({ currentTarget: at }) => {
-        follow.current = at.scrollHeight - at.scrollTop - at.clientHeight < NEAR_BOTTOM_PX;
-      }}
-      className="min-h-0 flex-1 overflow-y-auto px-7 py-6"
-    >
-      <div aria-live="polite" className="sr-only">
-        {stuck ?? (newest && `${MOMENT[newest.kind].label}：${newest.text}`)}
-      </div>
-      <ol aria-label="总管动态" className="mx-auto flex max-w-[680px] flex-col gap-5">
-        {overseer.history.map((moment, index) => (
-          <Entry key={`${moment.at_ms}:${index}`} tone={MOMENT[moment.kind].tone} label={MOMENT[moment.kind].label} time={shortAgo(moment.at_ms, now)}>
-            {moment.text}
-          </Entry>
-        ))}
-        {working && (
-          <li className="flex items-center gap-3 text-[13px] text-muted-foreground">
-            <RowIndicator status="Running" unread={false} pending={false} />
-            正在查看进展…
-          </li>
-        )}
-        {stuck && (
-          <li className="flex items-center gap-3 rounded-lg border border-border bg-secondary px-3 py-2.5 text-[13px]">
-            <span className="size-2 shrink-0 rounded-full bg-warning" />
-            <span className="min-w-0 flex-1 break-words">{stuck}</span>
-            <Button size="sm" variant="outline" onClick={onTerminal}>
-              去终端处理
-            </Button>
-          </li>
-        )}
-      </ol>
-    </div>
-  );
-}
-
-function Composer({ task }: { task: OverseerConversation }) {
-  const actions = useActions();
-  const [text, setText] = useState(draft);
-  const [sending, setSending] = useState(false);
-  const type = (value: string) => {
-    draft = value;
-    setText(value);
-  };
-  const blocked = !task.running || task.status === 'Waiting';
-  const send = async () => {
-    if (!text.trim() || sending || blocked) return;
-    setSending(true);
-    try {
-      await fay.tellOverseer(task.id, text.trim());
-      type('');
-    } catch (failure) {
-      actions.showError((failure as Error).message);
-    } finally {
-      setSending(false);
-    }
-  };
-  return (
-    <div className="shrink-0 px-7 pb-5">
-      <div className="mx-auto flex max-w-[680px] items-end gap-2 rounded-xl border border-input bg-background p-2 focus-within:ring-2 focus-within:ring-ring">
-        <textarea
-          rows={2}
-          value={text}
-          aria-label="跟总管说"
-          placeholder={task.status === 'Waiting' ? '先到终端里处理它的请求' : task.running ? '跟总管说点什么，比如问进展、调整优先级' : '总管没有在运行'}
-          onChange={(event) => type(event.target.value)}
-          onKeyDown={(event) => {
-            // 中文输入法选词时的回车不发送
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              void send();
-            }
-          }}
-          className="min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1 text-[13px] outline-none select-text placeholder:text-muted-foreground"
-        />
-        <Button variant="primary" size="sm" aria-label="发送" className="aspect-square px-0" disabled={!text.trim() || sending || blocked} onClick={send}>
-          <SendHorizontal className="size-4" />
-        </Button>
-      </div>
-    </div>
+    <ol aria-label="进展" className="flex flex-col gap-3 pt-1">
+      {history.toReversed().map((moment, index) => {
+        const kind = MOMENT[moment.kind];
+        return (
+          kind && (
+            <li key={history.length - index} className="flex gap-2.5">
+              <span className={cx('mt-1.5 size-1.5 shrink-0 rounded-full', kind.tone)} />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground">{kind.label}</span>
+                  {shortAgo(moment.at_ms, now)}
+                </div>
+                <div className="mt-0.5 text-xs leading-relaxed break-words whitespace-pre-wrap text-muted-foreground select-text">{moment.text}</div>
+              </div>
+            </li>
+          )
+        );
+      })}
+    </ol>
   );
 }
 
@@ -334,6 +233,10 @@ function Brief({ task, snapshot, channels, now, onEdit }: { task: OverseerConver
           </button>
         ))}
       </section>
+      <section className="flex flex-col gap-1">
+        <h2 className={heading}>进展</h2>
+        <Timeline history={overseer.history} now={now} />
+      </section>
     </aside>
   );
 }
@@ -342,11 +245,7 @@ export function OverseerPage(props: { snapshot: Snapshot; channels: Channel[]; n
   const { snapshot, channels, now } = props;
   const actions = useActions();
   const dialogs = useDialogs();
-  /** 第几次打开终端，0 是没打开；终端靠它分辨要不要重新拿焦点 */
-  const [terminal, setTerminal] = useState(0);
-  const opened = useRef(0);
   const [visit] = useState(() => Math.random().toString(36));
-  const openTerminal = () => setTerminal(++opened.current);
   const task = snapshot.overseer;
   const id = task?.id;
   // 打开页面就标记已读；还在推进却停着的话恢复，暂停或做完的不替用户启动
@@ -354,12 +253,12 @@ export function OverseerPage(props: { snapshot: Snapshot; channels: Channel[]; n
   resumes.current = task?.overseer.state === 'active';
   useEffect(() => {
     if (id) fay.openConversation(id, resumes.current);
-    setTerminal(0);
   }, [id]);
   if (!task) return <Hire snapshot={snapshot} executable={props.executable} form={props.hire} setForm={props.setHire} />;
   const { overseer } = task;
   const status = summary(task);
   const active = overseer.state === 'active';
+  const busy = archiving(snapshot);
   const run = (change: Promise<void>) => change.catch((failure: Error) => actions.showError(failure.message));
   const resume = () => {
     if (!task.running) fay.resume(task.id);
@@ -406,12 +305,6 @@ export function OverseerPage(props: { snapshot: Snapshot; channels: Channel[]; n
               </Button>
             )
           )}
-          <Tip text={terminal ? '回到动态' : '看它具体在做什么，处理授权'}>
-            <Button size="sm" selected={terminal > 0} aria-pressed={terminal > 0} onClick={() => (terminal ? setTerminal(0) : openTerminal())}>
-              <SquareTerminal className="size-4" />
-              终端
-            </Button>
-          </Tip>
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
               <Button size="sm" aria-label="总管操作" className="aspect-square px-0">
@@ -420,9 +313,13 @@ export function OverseerPage(props: { snapshot: Snapshot; channels: Channel[]; n
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
               <DropdownMenu.Content align="end" sideOffset={4} className={menuContent}>
-                <DropdownMenu.Item className={menuItem} disabled={archiving(snapshot)} onSelect={() => actions.requestArchive(task, 'archived')}>
-                  归档并换一个新总管…
-                </DropdownMenu.Item>
+                <MenuItems
+                  menu={DropdownMenu}
+                  items={[
+                    ...viewSwitch(task, busy, actions.showError),
+                    { label: '归档并换一个新总管…', disabled: busy, run: () => actions.requestArchive(task, 'archived') },
+                  ]}
+                />
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
@@ -430,23 +327,10 @@ export function OverseerPage(props: { snapshot: Snapshot; channels: Channel[]; n
       </PageHeader>
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-          {terminal > 0 && task.attached ? (
-            <TerminalPane terminalKey={task.id} run={task.run} label="总管的终端" alive={task.running} focusToken={`${visit}:${terminal}:${task.run}`} />
+          {task.archiving ? (
+            <div className="flex flex-1 items-center justify-center text-[13px] text-muted-foreground">正在归档…</div>
           ) : (
-            <>
-              <Feed task={task} now={now} onTerminal={openTerminal} />
-              {task.archiving ? (
-                <div className="shrink-0 px-7 pb-5 text-center text-[13px] text-muted-foreground">正在归档…</div>
-              ) : task.running ? (
-                <Composer task={task} />
-              ) : (
-                <div className="flex shrink-0 justify-center px-7 pb-5">
-                  <Button variant="primary" onClick={() => fay.resume(task.id)}>
-                    启动总管
-                  </Button>
-                </div>
-              )}
-            </>
+            <AgentPane task={task} focusToken={`${visit}:${task.run}`} greeting={active && overseer.wakes === 0 ? '总管马上开始…' : '跟总管说点什么'} />
           )}
         </div>
         <Brief task={task} snapshot={snapshot} channels={channels} now={now} onEdit={edit} />

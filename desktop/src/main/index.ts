@@ -160,7 +160,7 @@ function registerIpc() {
     const json = controller().checkDraft(d);
     return json ? JSON.parse(json) : null;
   });
-  handle('startInDirectory', (dir: string, agent: string, exe: string, terminal?: boolean) => controller().startInDirectory(dir, agent, exe, terminal));
+  handle('startInDirectory', (dir: string, agent: string, exe: string) => controller().startInDirectory(dir, agent, exe));
   handle('discover', (agent: string) => controller().discover(agent));
   handle('transcript', (id: string) => controller().transcript(id));
   handle('mergeRequests', async (id: string) => JSON.parse(await controller().mergeRequests(id)));
@@ -214,7 +214,6 @@ function registerIpc() {
   handle('setOverseer', (id: string, goal: string, acceptance: string) => controller().setOverseer(id, goal, acceptance));
   handle('pauseOverseer', (id: string, paused: boolean) => controller().pauseOverseer(id, paused));
   handle('checkOverseer', () => controller().checkOverseer());
-  handle('tellOverseer', (id: string, text: string) => controller().tellOverseer(id, text));
   handle('setOverseerExcluded', (id: string, excluded: boolean) => controller().setOverseerExcluded(id, excluded));
   handle('todos', () => JSON.parse(controller().todos()));
   ipcMain.on('openTodos', () => fay?.openTodos());

@@ -414,14 +414,9 @@ impl Fay {
         }
         state.persist.save(&state.views[ix].task);
         let task = state.views[ix].task.clone();
-        // 更新后旧的后台服务可能还在跑，它不认识图形界面；总管页只有终端
-        let overseer = state
-            .store
-            .overseer(task.id())
-            .is_ok_and(|lead| lead.is_some());
+        // 更新后旧的后台服务可能还在跑，它不认识图形界面
         let chat = task.agent() == AgentKind::Claude
             && !state.stale
-            && !overseer
             && state.views[ix]
                 .chat
                 .unwrap_or_else(|| chat::preferred(state.store.root()));
@@ -770,7 +765,6 @@ impl Fay {
             intent: Some(self.lock().todo.take_intent()),
             plan: Some(CreatePlan::Worktree(draft)),
             created: None,
-            chat: None,
         }))
     }
 
@@ -795,7 +789,6 @@ impl Fay {
         directory: String,
         agent: String,
         executable: String,
-        terminal: Option<bool>,
     ) -> napi::Result<AsyncTask<CreateJob>> {
         let agent = agent_kind(&agent)?;
         let executable = PathBuf::from(executable.trim());
@@ -806,7 +799,6 @@ impl Fay {
             plan: Some(CreatePlan::Directory(directory.into(), agent, executable)),
             created: None,
             intent: None,
-            chat: (terminal == Some(true)).then_some(false),
         }))
     }
 
@@ -1555,30 +1547,6 @@ impl Fay {
         Ok(())
     }
 
-    /// 总管页上的输入框：说的话送进它的 CLI，并记进动态
-    #[napi]
-    pub fn tell_overseer(&self, id: String, text: String) -> napi::Result<()> {
-        let client = {
-            let state = self.lock();
-            overseer_ready(&state)?;
-            state.daemon.clone().map_err(error)?
-        };
-        client.tell(&id, &text).map_err(error)?;
-        let state = self.lock();
-        state
-            .store
-            .update_overseer(&id, |lead| {
-                lead.remember(
-                    overseer::MomentKind::User,
-                    &text,
-                    fay::session::task::now_ms(),
-                );
-            })
-            .map_err(error)?;
-        self.changed(&state);
-        Ok(())
-    }
-
     /// 「总管别管」：总管看不到这个会话，也发不了消息
     #[napi]
     pub fn set_overseer_excluded(&self, id: String, excluded: bool) -> napi::Result<()> {
@@ -1899,8 +1867,14 @@ fn reattach(state: &mut State, terminals: Vec<TerminalInfo>) {
                 if let Some(ix) = state.index(&info.task_id) {
                     // 和设置不一样，说明是用户单独切换过的，之后重新启动也照这个来
                     let chat = terminal.is_chat();
+                    // 旧版本的总管一律用终端，那不是用户选的
+                    let forced = state.stale
+                        && state
+                            .store
+                            .overseer(&info.task_id)
+                            .is_ok_and(|lead| lead.is_some());
                     state.views[ix].chat =
-                        (chat != chat::preferred(state.store.root())).then_some(chat);
+                        (!forced && chat != chat::preferred(state.store.root())).then_some(chat);
                     state.views[ix].terminal = Some(terminal);
                     state.views[ix].run = Some(info.run);
                 }
@@ -1948,8 +1922,6 @@ pub struct CreateJob {
     created: Option<Conversation>,
     /// 提交那一刻的待办关联；只有新建 worktree 的会话会带
     intent: Option<fay::workflow::todos::LinkIntent>,
-    /// 总管要用终端，而这时它还没登记成总管，启动前先定下来
-    chat: Option<bool>,
 }
 
 impl NapiTask for CreateJob {
@@ -1973,9 +1945,7 @@ impl NapiTask for CreateJob {
         let mut state = self.fay.lock();
         state.creating -= 1;
         state.persist.save(&task);
-        let mut view = View::new(task);
-        view.chat = self.chat;
-        state.views.push(view);
+        state.views.push(View::new(task));
         let ix = state.views.len() - 1;
         if let Err(message) = self.fay.start(&mut state, ix, false) {
             self.fay.report(message);

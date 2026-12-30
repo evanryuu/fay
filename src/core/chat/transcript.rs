@@ -1,5 +1,6 @@
 //! 把 Claude Code 自己存的会话记录（`~/.claude/projects/<项目>/<id>.jsonl`）拆成一问一答，聊天界面打开历史会话时用
 use super::{Image, result_text};
+use crate::workflow::overseer;
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
@@ -20,6 +21,10 @@ pub enum Entry {
     User {
         text: String,
         images: Vec<Image>,
+    },
+    /// Fay 自动叫醒总管的消息
+    Wake {
+        text: String,
     },
     Assistant {
         text: String,
@@ -224,6 +229,8 @@ fn push_user(entries: &mut Vec<Entry>, text: &str, images: Vec<Image>) {
     }
     if text.starts_with(INTERRUPTED) {
         entries.push(Entry::Interrupted);
+    } else if text.starts_with(overseer::WAKE) {
+        entries.push(Entry::Wake { text });
     } else {
         entries.push(Entry::User {
             text: text.to_owned(),

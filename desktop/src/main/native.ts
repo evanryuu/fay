@@ -26,7 +26,7 @@ export interface NativeFay {
   discover(agent: string): string | null;
   create(draft: Draft, variant: number | null): Promise<string>;
   checkDraft(draft: Draft): string | null;
-  startInDirectory(directory: string, agent: string, executable: string, terminal?: boolean): Promise<string>;
+  startInDirectory(directory: string, agent: string, executable: string): Promise<string>;
   openConversation(id: string, resume: boolean): void;
   resume(id: string): void;
   setPending(id: string, pending: boolean): void;
@@ -66,7 +66,6 @@ export interface NativeFay {
   setOverseer(id: string, goal: string, acceptance: string): void;
   pauseOverseer(id: string, paused: boolean): void;
   checkOverseer(): void;
-  tellOverseer(id: string, text: string): void;
   setOverseerExcluded(id: string, excluded: boolean): void;
   todos(): string;
   openTodos(): void;

@@ -39,12 +39,13 @@ const UserMessage = memo(function UserMessage({ text, images, fresh }: { text: s
   );
 });
 
-function Thinking({ text }: { text: string }) {
+/** 一行灰字，点开看原文 */
+function Collapsed({ label, text }: { label: string; text: string }) {
   const [open, setOpen] = useState(false);
   return (
     <div>
       <button type="button" className="chat-tool" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <span className="chat-tool-label">思考过程</span>
+        <span className="chat-tool-label">{label}</span>
         <ChevronRight className="chat-chevron" strokeWidth={2} />
       </button>
       {open && <div className="chat-thinking">{text}</div>}
@@ -68,7 +69,9 @@ function Entry({ item, fresh }: { item: Exclude<Item, { kind: 'tool' }>; fresh: 
         </div>
       );
     case 'thinking':
-      return <Thinking text={item.text} />;
+      return <Collapsed label="思考过程" text={item.text} />;
+    case 'wake':
+      return <Collapsed label="Fay 提醒总管检查进展" text={item.text} />;
     case 'notice':
       return item.tone === 'error' ? (
         <div role="alert" className="chat-error">

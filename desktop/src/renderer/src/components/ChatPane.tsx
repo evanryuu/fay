@@ -35,7 +35,7 @@ function Working({ label }: { label: string }) {
 
 const isUser = (row: Row | undefined) => row !== undefined && 'item' in row && row.item.kind === 'user';
 
-function Messages({ chat }: { chat: Chat }) {
+function Messages({ chat, greeting }: { chat: Chat; greeting: string }) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -94,7 +94,7 @@ function Messages({ chat }: { chat: Chat }) {
         }}
       >
         <div ref={content} className="chat-column">
-          {list.length === 0 && !chat.busy && <div className="chat-greeting">想让 Claude 做什么？</div>}
+          {list.length === 0 && !chat.busy && <div className="chat-greeting">{greeting}</div>}
           {list.slice(start).map((row, offset) => {
             const index = start + offset;
             const fresh = Number(row.key) >= initial;
@@ -131,7 +131,7 @@ function Messages({ chat }: { chat: Chat }) {
 }
 
 /** Claude 会话的图形界面：消息、授权卡片和输入框 */
-export function ChatPane({ task, focusToken }: { task: Conversation; focusToken: string | null }) {
+export function ChatPane({ task, focusToken, greeting = '想让 Claude 做什么？' }: { task: Conversation; focusToken: string | null; greeting?: string }) {
   const { showError, resume } = useActions();
   const { chat, failure } = chats.useChat(task.id, task.run);
   const id = task.id;
@@ -158,7 +158,7 @@ export function ChatPane({ task, focusToken }: { task: Conversation; focusToken:
   return (
     <div className="chat">
       <Agents.Provider value={agents}>
-        <Messages key={`${id}:${task.run}`} chat={chat} />
+        <Messages key={`${id}:${task.run}`} chat={chat} greeting={greeting} />
       </Agents.Provider>
       <div className="chat-dock">
         {ask && (

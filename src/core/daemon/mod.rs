@@ -383,11 +383,6 @@ enum Request {
         #[serde(default)]
         from: Option<String>,
     },
-    /// 用户在总管页上说的话；对方在干活时由 CLI 自己排队
-    Tell {
-        task: String,
-        text: String,
-    },
     /// 任意一个会话停下来（等授权、完成、失败、退出）或者超时就返回全部会话的情况
     Wait {
         tasks: Vec<String>,

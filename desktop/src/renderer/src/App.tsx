@@ -102,13 +102,13 @@ export function App() {
   useEffect(() => {
     if (!tasks) return;
     const keep = new Set<string>();
-    for (const task of tasks) {
+    const all = snapshot?.overseer ? [...tasks, snapshot.overseer] : tasks;
+    for (const task of all) {
       if (task.attached) keep.add(task.id);
       if (task.shellAttached) keep.add(`${task.id}#shell`);
     }
-    if (snapshot?.overseer?.attached) keep.add(snapshot.overseer.id);
     terminals.forget(keep);
-    chats.forget(new Set(tasks.filter((task) => task.attached && task.chat).map((task) => task.id)));
+    chats.forget(new Set(all.filter((task) => task.attached && task.chat).map((task) => task.id)));
     editors.forget(new Set(tasks.filter((task) => !task.archived).map((task) => task.id)));
   }, [tasks, snapshot?.overseer]);
 

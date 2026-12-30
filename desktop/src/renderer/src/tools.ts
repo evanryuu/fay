@@ -46,6 +46,7 @@ export function describe(name: string, input: Record<string, unknown>): string {
     case 'ExitPlanMode':
       return '提交计划';
   }
+  if (name === 'mcp__fay__fay_oversee_report') return `报告结论：${str(input, 'summary')}`;
   const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
   return mcp ? `调用 ${mcp[1]} 的 ${mcp[2]}` : `使用工具 ${name}`;
 }

@@ -265,15 +265,6 @@ impl Client {
             .map(drop)
     }
 
-    pub fn tell(&self, task: &str, text: &str) -> Result<()> {
-        self.inner
-            .call::<Value>(Request::Tell {
-                task: task.to_owned(),
-                text: text.to_owned(),
-            })
-            .map(drop)
-    }
-
     /// 最多等一小时，超大的超时值不会溢出
     pub fn wait(&self, tasks: &[String], timeout: Duration) -> Result<Vec<Progress>> {
         let timeout = timeout.min(Duration::from_secs(3600));
