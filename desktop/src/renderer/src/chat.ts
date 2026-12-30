@@ -251,6 +251,25 @@ export function rows(items: Item[]): Row[] {
   return list;
 }
 
+/** 只看要点：用户说的话、每一轮最后的答复和报错；还没做完的那一轮不算有答复 */
+export function digest({ items, busy }: Pick<Chat, 'items' | 'busy'>): Item[] {
+  const kept: Item[] = [];
+  let answer: Item | null = null;
+  const close = () => {
+    if (answer) kept.push(answer);
+    answer = null;
+  };
+  for (const item of items) {
+    if (item.kind === 'assistant') answer = item;
+    else if (item.kind === 'user' || item.kind === 'wake' || (item.kind === 'notice' && item.tone === 'error')) {
+      close();
+      if (item.kind !== 'wake') kept.push(item);
+    }
+  }
+  if (!busy) close();
+  return kept;
+}
+
 export interface Suggestion {
   /** 选中后填进输入框的文字 */
   insert: string;

@@ -2,8 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ArrowDown } from 'lucide-react';
 import type { ChatCommand, Conversation } from '@shared/types';
 import { useActions } from '../actions';
-import { rows, type Chat, type Row } from '../chat';
+import { digest, rows, type Chat, type Item, type Row } from '../chat';
 import * as chats from '../chats';
+import { describe } from '../tools';
 import { AskCard, type Answer } from './ChatAsk';
 import { ChatComposer } from './ChatComposer';
 import { Agents, RowView, duration } from './ChatRows';
@@ -35,7 +36,13 @@ function Working({ label }: { label: string }) {
 
 const isUser = (row: Row | undefined) => row !== undefined && 'item' in row && row.item.kind === 'user';
 
-function Messages({ chat, greeting }: { chat: Chat; greeting: string }) {
+/** 只看要点时，用一行字说它现在做到哪一步 */
+function step(last: Item | undefined): string {
+  if (last?.kind === 'tool') return describe(last.name, last.input);
+  return last?.kind === 'assistant' ? '正在回复…' : '正在思考…';
+}
+
+function Messages({ chat, greeting, working }: { chat: Chat; greeting: string; working: string }) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -107,7 +114,7 @@ function Messages({ chat, greeting }: { chat: Chat; greeting: string }) {
           })}
           {chat.busy && !streaming && !toolRunning && chat.asks.length === 0 && (
             <div className={cx('chat-row', isUser(last) && 'reply')}>
-              <Working label={chat.compacting ? '正在压缩对话…' : '正在思考…'} />
+              <Working label={chat.compacting ? '正在压缩对话…' : working} />
             </div>
           )}
         </div>
@@ -130,8 +137,17 @@ function Messages({ chat, greeting }: { chat: Chat; greeting: string }) {
   );
 }
 
+export interface ChatPaneProps {
+  task: Conversation;
+  focusToken: string | null;
+  /** 还没有消息时显示的话 */
+  greeting?: string;
+  /** 只看要点，不列出中间过程 */
+  brief?: boolean;
+}
+
 /** Claude 会话的图形界面：消息、授权卡片和输入框 */
-export function ChatPane({ task, focusToken, greeting = '想让 Claude 做什么？' }: { task: Conversation; focusToken: string | null; greeting?: string }) {
+export function ChatPane({ task, focusToken, greeting = '想让 Claude 做什么？', brief = false }: ChatPaneProps) {
   const { showError, resume } = useActions();
   const { chat, failure } = chats.useChat(task.id, task.run);
   const id = task.id;
@@ -153,12 +169,13 @@ export function ChatPane({ task, focusToken, greeting = '想让 Claude 做什么
   const running = (chat?.running ?? false) && task.running;
   const known = chat?.agents;
   const agents = useMemo(() => ({ id, known: known ?? {}, running }), [id, known, running]);
+  const shown = useMemo(() => (chat && brief ? { ...chat, items: digest(chat) } : chat), [chat, brief]);
   if (failure) return <div className="flex min-h-0 flex-1 items-center justify-center p-8 text-danger">读不了这个会话：{failure}</div>;
-  if (!chat) return <div className="min-h-0 flex-1" aria-busy />;
+  if (!chat || !shown) return <div className="min-h-0 flex-1" aria-busy />;
   return (
     <div className="chat">
       <Agents.Provider value={agents}>
-        <Messages key={`${id}:${task.run}`} chat={chat} greeting={greeting} />
+        <Messages key={`${id}:${task.run}:${brief}`} chat={shown} greeting={greeting} working={brief ? step(chat.items.at(-1)) : '正在思考…'} />
       </Agents.Provider>
       <div className="chat-dock">
         {ask && (

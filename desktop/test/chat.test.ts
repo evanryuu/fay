@@ -1,7 +1,7 @@
 // 图形界面会话：事件和历史记录怎么变成界面上的一条条消息
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { apply, fromHistory, newChat, rows, suggest, typing, type Chat } from '../src/renderer/src/chat.ts';
+import { apply, digest, fromHistory, newChat, rows, suggest, typing, type Chat } from '../src/renderer/src/chat.ts';
 import type { ChatEvent } from '../src/shared/types.ts';
 
 type Loose = ChatEvent extends infer E ? (E extends { seq: number } ? Omit<E, 'seq'> : never) : never;
@@ -24,6 +24,17 @@ test('an automatic check on the overseer starts a turn but is not something the 
   assert.equal(woken.busy, true);
   assert.deepEqual(woken.items, [{ kind: 'wake', text: '检查一遍' }]);
   assert.deepEqual(fromHistory([{ kind: 'wake', text: '检查一遍' }]), woken.items);
+});
+
+test('the short view keeps questions, the last answer of each turn and errors, and no answer until the turn is over', () => {
+  const read: Loose = { kind: 'toolUse', id: 't0', name: 'Read', input: {} };
+  const texts = (chat: Chat) => digest(chat).map((item) => 'text' in item && item.text);
+  const working = play([{ kind: 'wake', text: '检查一遍' }, { kind: 'text', text: '先看看' }, read, { kind: 'text', text: '还差两个' }, said, { kind: 'text', text: '好，我先读' }]);
+  assert.deepEqual(texts(working), ['还差两个', '帮我写个文件']);
+  const done = play([read, { kind: 'text', text: '写好了' }, { kind: 'turnEnd', ok: true, interrupted: false, message: null }], working);
+  assert.deepEqual(texts(done), ['还差两个', '帮我写个文件', '写好了']);
+  const failed = play([said, { kind: 'turnEnd', ok: false, interrupted: false, message: '额度用完了' }], done);
+  assert.equal(texts(failed).at(-1), '额度用完了');
 });
 
 test('a tool result fills in the matching call', () => {

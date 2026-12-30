@@ -10,7 +10,7 @@ import * as editors from '../editors';
 import * as terminals from '../terminals';
 import { ago } from '../time';
 import { useConversationItems } from './ConversationMenu';
-import { ChatPane } from './ChatPane';
+import { ChatPane, type ChatPaneProps } from './ChatPane';
 import { MenuItems } from './MenuItems';
 import { FilesPanel } from './FilesPanel';
 import { ReviewPanel } from './ReviewPanel';
@@ -416,8 +416,9 @@ function Stopped({ task }: { task: Conversation }) {
 }
 
 /** 会话的主体：图形界面或终端，停下后可以重新打开 */
-export function AgentPane({ task, focusToken, greeting }: { task: Conversation; focusToken: string; greeting?: string }) {
-  if (task.attached && task.chat) return <ChatPane task={task} focusToken={focusToken} greeting={greeting} />;
+export function AgentPane(props: ChatPaneProps) {
+  const { task, focusToken } = props;
+  if (task.attached && task.chat) return <ChatPane {...props} />;
   return (
     <>
       {task.attached && <TerminalPane terminalKey={task.id} run={task.run} label="Agent 终端" alive={task.running} focusToken={focusToken} />}

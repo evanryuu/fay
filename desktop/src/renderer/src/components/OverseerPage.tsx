@@ -11,7 +11,7 @@ import { AgentPane, PageHeader } from './ConversationPage';
 import { useDialogs } from './dialogs';
 import { MenuItems } from './MenuItems';
 import { RowIndicator } from './status';
-import { Button, cx, menuContent } from './ui';
+import { Button, Tip, cx, menuContent } from './ui';
 
 const STATE = { active: '推进中', paused: '已暂停', blocked: '需要你处理', done: '目标已完成' } as const;
 /** 第一次交代目标的表单，由 App 保存：离开页面再回来还在，启动失败也能看到 */
@@ -23,6 +23,20 @@ export interface HireForm {
 }
 export const EMPTY_HIRE: HireForm = { goal: '', acceptance: '', directory: null, starting: false };
 type SetHire = (change: (form: HireForm) => HireForm) => void;
+
+const BRIEF_KEY = 'fay-overseer-brief';
+
+/** 显示全部过程还是只看要点，存在本机 localStorage 里，重开 Fay 还记得 */
+function useBrief(): [boolean, (brief: boolean) => void] {
+  const [brief, setBrief] = useState(() => localStorage.getItem(BRIEF_KEY) === 'true');
+  return [
+    brief,
+    (next) => {
+      localStorage.setItem(BRIEF_KEY, String(next));
+      setBrief(next);
+    },
+  ];
+}
 
 /** 状态和颜色：等授权和需要用户处理都要显眼 */
 function summary(task: OverseerConversation): { label: string; tone: string } {
@@ -246,6 +260,7 @@ export function OverseerPage(props: { snapshot: Snapshot; channels: Channel[]; n
   const actions = useActions();
   const dialogs = useDialogs();
   const [visit] = useState(() => Math.random().toString(36));
+  const [brief, setBrief] = useBrief();
   const task = snapshot.overseer;
   const id = task?.id;
   // 打开页面就标记已读；还在推进却停着的话恢复，暂停或做完的不替用户启动
@@ -292,6 +307,20 @@ export function OverseerPage(props: { snapshot: Snapshot; channels: Channel[]; n
         }
       >
         <div className="flex shrink-0 items-center gap-0.5">
+          {task.attached && task.chat && (
+            <div role="group" aria-label="显示方式" className="mr-2 flex items-center gap-0.5">
+              <Tip text="它说的每句话、做的每一步">
+                <Button size="sm" selected={!brief} aria-pressed={!brief} onClick={() => setBrief(false)}>
+                  对话
+                </Button>
+              </Tip>
+              <Tip text="只看你说的话、每轮的答复和它正在做的事">
+                <Button size="sm" selected={brief} aria-pressed={brief} onClick={() => setBrief(true)}>
+                  动态
+                </Button>
+              </Tip>
+            </div>
+          )}
           {active ? (
             <Button size="sm" onClick={() => run(fay.pauseOverseer(task.id, true))}>
               <Pause className="size-3.5" />
@@ -330,7 +359,7 @@ export function OverseerPage(props: { snapshot: Snapshot; channels: Channel[]; n
           {task.archiving ? (
             <div className="flex flex-1 items-center justify-center text-[13px] text-muted-foreground">正在归档…</div>
           ) : (
-            <AgentPane task={task} focusToken={`${visit}:${task.run}`} greeting={active && overseer.wakes === 0 ? '总管马上开始…' : '跟总管说点什么'} />
+            <AgentPane task={task} focusToken={`${visit}:${task.run}`} brief={brief} greeting={active && overseer.wakes === 0 ? '总管马上开始…' : '跟总管说点什么'} />
           )}
         </div>
         <Brief task={task} snapshot={snapshot} channels={channels} now={now} onEdit={edit} />
