@@ -138,26 +138,25 @@ pub struct Detail {
     pub discussions: Vec<Discussion>,
 }
 
-/// 用户在 MR / PR 页填的地址，例如 https://git.example.com
+/// GitHub 只有这一个地址，用户只选读不读
+pub const GITHUB: &str = "https://github.com";
+
+/// 用户在 MR / PR 页选的平台
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Sites {
+    /// 例如 https://git.example.com
     pub gitlab: Option<String>,
-    pub github: Option<String>,
+    pub github: bool,
 }
 
 impl Sites {
-    /// 留空就是不用这个平台；贴一条 MR 链接时只留网站地址
-    pub fn parse(gitlab: &str, github: &str) -> Result<Self> {
-        let site = |typed: &str, name: &str| match typed.trim() {
-            "" => Ok(None),
-            typed => site_origin(typed)
-                .map(Some)
-                .with_context(|| format!("{name} 地址要以 https:// 开头")),
+    /// GitLab 地址留空就是不读；贴一条 MR 链接时只留网站地址
+    pub fn parse(gitlab: &str, github: bool) -> Result<Self> {
+        let gitlab = match gitlab.trim() {
+            "" => None,
+            typed => Some(site_origin(typed).context("GitLab 地址要以 https:// 开头")?),
         };
-        Ok(Self {
-            gitlab: site(gitlab, "GitLab")?,
-            github: site(github, "GitHub")?,
-        })
+        Ok(Self { gitlab, github })
     }
 }
 
@@ -190,14 +189,17 @@ fn collect(
                 .map(|answer| github_list(&answer))
         }
     };
-    let results: Vec<(&String, Result<Vec<Review>>)> = thread::scope(|scope| {
-        let running: Vec<_> = [(&sites.gitlab, glab, true), (&sites.github, gh, false)]
-            .into_iter()
-            .filter_map(|(site, program, gitlab)| {
-                let site = site.as_ref()?;
-                Some((site, scope.spawn(move || read(site, program, gitlab))))
-            })
-            .collect();
+    let results: Vec<(&str, Result<Vec<Review>>)> = thread::scope(|scope| {
+        let running: Vec<_> = [
+            (sites.gitlab.as_deref(), glab, true),
+            (sites.github.then_some(GITHUB), gh, false),
+        ]
+        .into_iter()
+        .filter_map(|(site, program, gitlab)| {
+            let site = site?;
+            Some((site, scope.spawn(move || read(site, program, gitlab))))
+        })
+        .collect();
         running
             .into_iter()
             .map(|(site, job)| (site, job.join().expect("读取 MR 的线程出错")))
@@ -690,11 +692,7 @@ mod tests {
             );
         let listing = collect(
             &runner,
-            &Sites::parse(
-                "https://git.example.com/web/h5/-/merge_requests/1",
-                "https://github.com",
-            )
-            .unwrap(),
+            &Sites::parse("https://git.example.com/web/h5/-/merge_requests/1", true).unwrap(),
             Some("glab".into()),
             Some("gh".into()),
         );
@@ -745,12 +743,12 @@ mod tests {
     #[test]
     fn only_sites_the_user_filled_in_are_asked() {
         let runner = ScriptedRunner::default();
-        let sites = Sites::parse(" ", "").unwrap();
+        let sites = Sites::parse(" ", false).unwrap();
         let listing = collect(&runner, &sites, Some("glab".into()), Some("gh".into()));
         assert!(listing.items.is_empty() && listing.errors.is_empty());
         assert!(runner.calls().is_empty());
-        assert!(Sites::parse("git.example.com", "").is_err());
-        let sites = Sites::parse("https://git.example.com", "").unwrap();
+        assert!(Sites::parse("git.example.com", false).is_err());
+        let sites = Sites::parse("https://git.example.com", false).unwrap();
         let listing = collect(&runner, &sites, None, None);
         assert!(listing.errors[0].contains("glab auth login"));
     }

@@ -12,6 +12,8 @@ export interface Field {
   rows?: number;
   /** 留空时不关对话框，免得写好的其他内容丢掉 */
   required?: boolean;
+  /** 开关，打开时值是 on，关着是空字符串 */
+  toggle?: boolean;
 }
 
 export interface Form {
@@ -123,7 +125,12 @@ export function DialogProvider({ children }: { children: ReactNode }) {
                 }}
               >
                 <AlertDialog.Description className="sr-only">{open.form.fields.map((field) => field.label).join('、')}</AlertDialog.Description>
-                {open.form.fields.map((field) => (
+                {open.form.fields.map((field) => field.toggle ? (
+                  <label key={field.name} className="flex items-center justify-between text-[13px]">
+                    {field.label}
+                    <input type="checkbox" role="switch" name={field.name} defaultChecked={field.value === 'on'} className="size-4 accent-primary" />
+                  </label>
+                ) : (
                   <label key={field.name} className="flex flex-col gap-1 text-[13px]">
                     {open.form.fields.length > 1 && <span>{field.label}</span>}
                     {field.rows ? (

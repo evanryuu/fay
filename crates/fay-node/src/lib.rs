@@ -1442,10 +1442,10 @@ impl Fay {
         })
     }
 
-    /// 地址留空就是不读这个平台；格式不对时抛出原因
+    /// GitLab 地址留空就是不读；格式不对时抛出原因
     #[napi]
-    pub fn set_review_sites(&self, gitlab: String, github: String) -> napi::Result<()> {
-        let sites = reviews::Sites::parse(&gitlab, &github).map_err(error)?;
+    pub fn set_review_sites(&self, gitlab: String, github: bool) -> napi::Result<()> {
+        let sites = reviews::Sites::parse(&gitlab, github).map_err(error)?;
         self.lock().store.set_review_sites(&sites).map_err(error)
     }
 

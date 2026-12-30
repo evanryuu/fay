@@ -292,8 +292,8 @@ export interface Review {
 export interface Reviews {
   items: Review[];
   errors: string[];
-  /** 用户填的地址，没填的平台不读 */
-  sites: { gitlab: string | null; github: string | null };
+  /** 用户选的平台：GitLab 填地址，GitHub 只有开关 */
+  sites: { gitlab: string | null; github: boolean };
 }
 
 export interface ReviewDetail {
@@ -532,8 +532,8 @@ export interface FayApi {
   mergeRequests(id: string): Promise<MergeRequest[]>;
   /** 用 glab 和 gh 联网读，要一两秒 */
   reviews(): Promise<Reviews>;
-  /** 留空就是不读这个平台；格式不对时抛出原因 */
-  setReviewSites(gitlab: string, github: string): Promise<void>;
+  /** GitLab 地址留空就是不读；格式不对时抛出原因 */
+  setReviewSites(gitlab: string, github: boolean): Promise<void>;
   reviewDetail(url: string, mine: boolean): Promise<ReviewDetail>;
   /** sha 是用户看到的那个提交，之后又有新提交时会失败 */
   mergeReview(url: string, sha: string, method: MergeMethod): Promise<void>;

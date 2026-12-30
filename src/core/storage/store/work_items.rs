@@ -1,6 +1,6 @@
 //! Persistence for tracker links and todo snapshots. Snapshots are a display cache, never the truth.
 use super::Store;
-use crate::integrations::reviews::Sites;
+use crate::integrations::reviews::{GITHUB, Sites};
 use crate::tracker::{
     ItemRef, TrackerKind, WorkItem,
     link::{Link, LinkSource},
@@ -73,19 +73,22 @@ impl Store {
         self.site(tracker.key())
     }
 
-    /// 用户填的 GitLab 和 GitHub 地址，没填的不读
+    /// 用户选的平台，没选的不读
     pub fn review_sites(&self) -> Result<Sites> {
         Ok(Sites {
             gitlab: self.site("gitlab")?,
-            github: self.site("github")?,
+            github: self.site("github")?.is_some(),
         })
     }
 
     pub fn set_review_sites(&self, sites: &Sites) -> Result<()> {
         let mut connection = self.connection.lock().unwrap();
         let transaction = connection.transaction()?;
-        for (key, url) in [("gitlab", &sites.gitlab), ("github", &sites.github)] {
-            save_site(&transaction, key, url.as_deref())?;
+        for (key, url) in [
+            ("gitlab", sites.gitlab.as_deref()),
+            ("github", sites.github.then_some(GITHUB)),
+        ] {
+            save_site(&transaction, key, url)?;
         }
         Ok(transaction.commit()?)
     }
@@ -425,7 +428,7 @@ mod tests {
         assert_eq!(store.review_sites().unwrap(), Sites::default());
         let both = Sites {
             gitlab: Some("https://git.example.com".into()),
-            github: Some("https://github.example.com".into()),
+            github: true,
         };
         store.set_review_sites(&both).unwrap();
         assert_eq!(store.review_sites().unwrap(), both);

@@ -43,7 +43,7 @@ export interface NativeFay {
   transcript(id: string): Promise<string>;
   mergeRequests(id: string): Promise<string>;
   reviews(): Promise<string>;
-  setReviewSites(gitlab: string, github: string): void;
+  setReviewSites(gitlab: string, github: boolean): void;
   reviewDetail(url: string, mine: boolean): Promise<string>;
   mergeReview(url: string, sha: string, method: string): Promise<string>;
   reviewOwners(): Promise<string>;

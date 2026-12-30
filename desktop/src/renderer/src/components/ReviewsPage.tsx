@@ -336,22 +336,22 @@ export function ReviewsPage({ snapshot, reviews, now }: { snapshot: Snapshot; re
   const item = list.find((entry) => entry.url === selected) ?? list[0];
   const editSites = async () => {
     const values = await dialogs.form({
-      title: 'GitLab / GitHub 地址',
+      title: 'GitLab 和 GitHub',
       confirm: '保存',
       fields: [
         { name: 'gitlab', label: 'GitLab 地址', value: reviews.sites.gitlab ?? '', placeholder: 'https://git.example.com' },
-        { name: 'github', label: 'GitHub 地址', value: reviews.sites.github ?? '', placeholder: 'https://github.com' },
+        { name: 'github', label: '读取 GitHub 上的 PR', value: reviews.sites.github ? 'on' : '', toggle: true },
       ],
-      help: '只填用得到的，留空就不读。地址只存在这台 Mac 上。还需要安装并登录命令行工具：GitLab 用 glab auth login，GitHub 用 gh auth login。',
+      help: 'GitLab 地址留空就不读，只存在这台 Mac 上。还需要安装并登录命令行工具：GitLab 用 glab auth login，GitHub 用 gh auth login。',
     });
-    if (values) await saveSites(values.gitlab, values.github).catch((error: Error) => actions.showError(error.message));
+    if (values) await saveSites(values.gitlab, values.github === 'on').catch((error: Error) => actions.showError(error.message));
   };
   if (reviews.loaded && !reviews.sites.gitlab && !reviews.sites.github && reviews.errors.length === 0)
     return (
       <div className="flex h-full">
-        <EmptyState icon={<GitPullRequest />} title="还没有填 GitLab 或 GitHub 地址" description="填好后，这里会列出你没合的 MR / PR 和请你评审的">
+        <EmptyState icon={<GitPullRequest />} title="还没有接上 GitLab 或 GitHub" description="接上后，这里会列出你没合的 MR / PR 和请你评审的">
           <Button variant="primary" onClick={editSites}>
-            填写地址…
+            设置…
           </Button>
         </EmptyState>
       </div>
@@ -366,7 +366,7 @@ export function ReviewsPage({ snapshot, reviews, now }: { snapshot: Snapshot; re
               {count.todo} 个要处理 · {count.waiting} 个等别人 · 共 {count.all} 个
             </div>
           </div>
-          <IconButton label="GitLab / GitHub 地址…" onClick={editSites}>
+          <IconButton label="GitLab 和 GitHub 设置…" onClick={editSites}>
             <Settings2 className="size-4" />
           </IconButton>
           <IconButton label="刷新" disabled={reviews.loading} onClick={() => void refresh()}>

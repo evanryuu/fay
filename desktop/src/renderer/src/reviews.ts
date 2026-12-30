@@ -59,7 +59,7 @@ export interface ReviewsState extends Reviews {
   owners: Record<string, string>;
 }
 
-let state: ReviewsState = { items: [], errors: [], sites: { gitlab: null, github: null }, loading: false, loaded: false, owners: {} };
+let state: ReviewsState = { items: [], errors: [], sites: { gitlab: null, github: false }, loading: false, loaded: false, owners: {} };
 const listeners = new Set<() => void>();
 
 function set(change: Partial<ReviewsState>) {
@@ -67,7 +67,7 @@ function set(change: Partial<ReviewsState>) {
   listeners.forEach((listener) => listener());
 }
 
-export async function saveSites(gitlab: string, github: string) {
+export async function saveSites(gitlab: string, github: boolean) {
   await fay.setReviewSites(gitlab, github);
   // 正在读的那次用的还是旧地址，等它读完再读一次
   await reading;
