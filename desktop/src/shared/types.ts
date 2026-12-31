@@ -133,7 +133,7 @@ export type ChatEvent = { seq: number } & (
   | { kind: 'agentStep'; agent: string; id: string; name: string; input: Record<string, unknown> }
   | { kind: 'agentStepEnd'; agent: string; id: string; error: boolean }
   | { kind: 'turnEnd'; ok: boolean; interrupted: boolean; message: string | null }
-  | { kind: 'usage'; used: number; window: number }
+  | { kind: 'usage'; used: number; window: number; autoCompact: boolean }
   | { kind: 'refused'; message: string }
   | { kind: 'exited'; code: number | null; stderr: string }
 );

@@ -306,6 +306,35 @@ fn a_replay_keeps_the_finished_text_and_the_pieces_of_an_interrupted_one() {
 }
 
 #[test]
+fn context_use_is_measured_against_the_point_where_claude_compacts() {
+    let usage = |body: Value| {
+        events(
+            &json!({"type":"control_response","response":{"subtype":"success","request_id":"fay-context-3","response":body}}),
+        )
+    };
+    assert_eq!(
+        usage(
+            json!({"totalTokens":274000,"rawMaxTokens":400000,"autoCompactThreshold":367000,"isAutoCompactEnabled":true})
+        ),
+        [ChatEvent::Usage {
+            used: 274000,
+            window: 367000,
+            auto_compact: true
+        }]
+    );
+    assert_eq!(
+        usage(json!({"totalTokens":274000,"rawMaxTokens":1000000,"isAutoCompactEnabled":false})),
+        [ChatEvent::Usage {
+            used: 274000,
+            window: 1000000,
+            auto_compact: false
+        }]
+    );
+    let old = json!({"type":"control_response","response":{"subtype":"error","request_id":"fay-context-3","error":"Unsupported control request subtype"}});
+    assert_eq!(events(&old), []);
+}
+
+#[test]
 fn a_model_change_reply_does_not_touch_the_permission_mode() {
     let model = r#"{"type":"control_response","response":{"subtype":"success","request_id":"fay-model-3","response":{"model":"claude-haiku-4-5"}}}"#;
     assert_eq!(events(&parse(model)), []);

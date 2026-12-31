@@ -48,7 +48,7 @@ async function readImage(file: File): Promise<ChatImage> {
 
 function Usage({ usage }: { usage: NonNullable<Chat['usage']> }) {
   const share = Math.min(1, usage.used / usage.window);
-  const text = `上下文已用 ${Math.round(share * 100)}%（${Math.round(usage.used / 1000)}k / ${Math.round(usage.window / 1000)}k）`;
+  const text = `上下文已用 ${Math.round(share * 100)}%（${Math.round(usage.used / 1000)}k / ${Math.round(usage.window / 1000)}k）${usage.autoCompact ? '，用满会自动压缩' : ''}`;
   return (
     <Tip text={text}>
       <span className="chat-usage" role="img" aria-label={text}>

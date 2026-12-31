@@ -54,6 +54,9 @@ def read():
             }
         elif kind == 'get_settings':
             reply['response'] = {'applied': {'model': model, 'effort': effort}}
+        elif kind == 'get_context_usage':
+            used = len((root / f"received-{os.environ['FAY_TASK_ID']}").read_text()) * 1000
+            reply['response'] = {'totalTokens': used, 'rawMaxTokens': 400000, 'autoCompactThreshold': 367000, 'isAutoCompactEnabled': True}
         elif kind == 'set_model':
             model = {'haiku': 'claude-haiku-4-5'}.get(request['model'], 'claude-opus-5-6')
             reply['response'] = {'model': model}

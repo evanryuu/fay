@@ -49,7 +49,7 @@ export interface Chat {
   model: string;
   effort: string | null;
   mode: string;
-  usage: { used: number; window: number } | null;
+  usage: { used: number; window: number; autoCompact: boolean } | null;
 }
 
 export function newChat(): Chat {
@@ -127,7 +127,7 @@ export function apply(chat: Chat, event: ChatEvent): Chat {
     case 'mode':
       return { ...chat, mode: event.mode, compacting: false };
     case 'usage':
-      return { ...chat, usage: { used: event.used, window: event.window } };
+      return { ...chat, usage: { used: event.used, window: event.window, autoCompact: event.autoCompact } };
     case 'textDelta':
       if (last?.kind === 'assistant' && last.streaming) {
         return { ...chat, items: [...items.slice(0, -1), { ...last, text: last.text + event.text }] };

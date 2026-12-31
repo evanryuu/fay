@@ -227,6 +227,9 @@ fn stopping_a_reply_interrupts_it_and_the_next_message_still_works() {
     // 停在授权上也能打断，授权卡片随之作废
     send(&terminal, "WRITE");
     seen.wait_for("permission", |_| true);
+    // 这一轮还没结束，上下文用量也已经更新
+    let usage = seen.wait_for("usage", |line| line["used"] == 21000);
+    assert_eq!(usage["window"], 367000);
     terminal.chat(ChatCommand::Interrupt).unwrap();
     seen.wait_for("permissionCancelled", |_| true);
     // 换模型后以 CLI 实际采用的为准，不能换的模式会说明原因

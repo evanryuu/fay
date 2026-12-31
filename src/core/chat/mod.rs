@@ -190,10 +190,11 @@ pub enum ChatEvent {
         interrupted: bool,
         message: Option<String>,
     },
-    /// 上下文用了多少 token，和模型一共能放多少
+    /// 上下文用了多少 token；开着自动压缩时 window 是触发压缩的那条线，不是模型的上限
     Usage {
         used: u64,
         window: u64,
+        auto_compact: bool,
     },
     /// 换模型、换权限模式这类请求被 CLI 拒绝
     Refused {
@@ -294,8 +295,8 @@ struct Shared {
     /// 这一轮还没结束；结束之后才到的「停止」不能算到下一轮头上
     busy: bool,
     interrupting: bool,
-    /// 最近一次回复占用的上下文
-    used: u64,
+    /// 问过 CLI 上下文用量、还没收到回答
+    asking_context: bool,
     exit: Option<bool>,
     /// 是 Fay 要它停的，退出码不算出错
     stopping: bool,
@@ -405,21 +406,6 @@ impl ChatSession {
                         shared.pending.remove(request);
                     }
                 }
-                Some("assistant") if value["parent_tool_use_id"].is_null() => {
-                    let usage = &value["message"]["usage"];
-                    let tokens = [
-                        "input_tokens",
-                        "cache_read_input_tokens",
-                        "cache_creation_input_tokens",
-                        "output_tokens",
-                    ]
-                    .iter()
-                    .filter_map(|kind| usage[kind].as_u64())
-                    .sum();
-                    if tokens > 0 {
-                        shared.used = tokens;
-                    }
-                }
                 // 这一轮结束了，没回答的授权请求 CLI 也不会再等
                 Some("result") => {
                     shared.pending.clear();
@@ -440,9 +426,11 @@ impl ChatSession {
         for event in agents.into_iter().chain(shells).chain(notice) {
             self.emit(event);
         }
-        if let Some(window) = context_window(value) {
-            let used = self.shared.lock().unwrap().used;
-            self.emit(ChatEvent::Usage { used, window });
+        if value["response"]["request_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("fay-context"))
+        {
+            self.shared.lock().unwrap().asking_context = false;
         }
         for mut event in events(value) {
             if let ChatEvent::TurnEnd {
@@ -455,6 +443,16 @@ impl ChatSession {
                 (*ok, *interrupted, *message) = (false, true, None);
             }
             self.emit(event);
+        }
+        if changes_context(value) {
+            // 一条回复会分成好几行输出，上一次还没答完就不重复问；压缩完和一轮结束时一定再问一次
+            let mut shared = self.shared.lock().unwrap();
+            let skip = shared.asking_context && value["type"] == "assistant";
+            shared.asking_context = true;
+            drop(shared);
+            if !skip {
+                let _ = self.control("context", json!({ "subtype": "get_context_usage" }));
+            }
         }
         // 换了模型或思考强度之后重新问一次，以 CLI 实际采用的为准
         if value["type"] == "control_response"
@@ -1016,7 +1014,7 @@ fn reply(response: &Value) -> Option<ChatEvent> {
     let (kind, _) = id.rsplit_once('-')?;
     let body = &response["response"];
     if response["subtype"] == "error" {
-        return (kind != "interrupt").then(|| ChatEvent::Refused {
+        return (!matches!(kind, "interrupt" | "context")).then(|| ChatEvent::Refused {
             message: text(&response["error"]),
         });
     }
@@ -1033,17 +1031,28 @@ fn reply(response: &Value) -> Option<ChatEvent> {
         "mode" => Some(ChatEvent::Mode {
             mode: text(&body["mode"]),
         }),
+        "context" => {
+            let threshold = body["autoCompactThreshold"]
+                .as_u64()
+                .filter(|_| body["isAutoCompactEnabled"] == true);
+            Some(ChatEvent::Usage {
+                used: body["totalTokens"].as_u64()?,
+                window: threshold.or_else(|| body["rawMaxTokens"].as_u64())?,
+                auto_compact: threshold.is_some(),
+            })
+        }
         _ => None,
     }
 }
 
-/// 一轮结束时附带每个模型的用量；子 Agent 可能用别的模型，取用得最多的那个
-fn context_window(value: &Value) -> Option<u64> {
-    value["modelUsage"]
-        .as_object()?
-        .values()
-        .max_by_key(|usage| usage["outputTokens"].as_u64())?["contextWindow"]
-        .as_u64()
+/// 这条输出之后，对话占用的上下文会不会变
+fn changes_context(value: &Value) -> bool {
+    match value["type"].as_str() {
+        Some("assistant") => value["parent_tool_use_id"].is_null(),
+        Some("system") => value["subtype"] == "compact_boundary",
+        Some("result") => true,
+        _ => false,
+    }
 }
 
 fn failure(result: &Value) -> String {
