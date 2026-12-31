@@ -219,6 +219,14 @@ fn chat_status(event: &ChatEvent, waiting: usize, cwd: &Path) -> Vec<Event> {
     }
 }
 
+/// 用户在 Claude Code 里有没有设默认开启 Chrome；`-p` 模式不看这项设置，要 Fay 自己带 `--chrome`
+fn chrome_by_default(config: &Path) -> bool {
+    fs::read(config)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|config| config["claudeInChromeDefaultEnabled"] == true)
+}
+
 /// 组装启动 CLI 的命令，返回命令和 hook 写事件的文件
 fn prepare(task: &Task, data_root: &Path, chat: bool) -> Result<(CommandBuilder, PathBuf)> {
     if !executable(task.executable()) {
@@ -279,11 +287,16 @@ fn prepare(task: &Task, data_root: &Path, chat: bool) -> Result<(CommandBuilder,
         AgentKind::Claude => {
             let default_home =
                 PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude");
+            let mut config = std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(
+                || default_home.with_extension("json"),
+                |home| Path::new(&home).join(".claude.json"),
+            );
             // Setting even the default directory moves Claude's login file from ~/.claude.json.
             if let Some(home) = task.agent_home()
                 && (home != default_home || std::env::var_os("CLAUDE_CONFIG_DIR").is_some())
             {
                 command.env("CLAUDE_CONFIG_DIR", home);
+                config = home.join(".claude.json");
             }
             let hook = |event: &str| json!([{ "hooks": [{"type":"command", "command": format!("{} --agent-event {} {}", quote(&helper), quote(&event_file), event), "timeout": 5}] }]);
             let settings = run_root.join("claude-hooks.json");
@@ -305,6 +318,9 @@ fn prepare(task: &Task, data_root: &Path, chat: bool) -> Result<(CommandBuilder,
             )?;
             if chat {
                 command.args(crate::chat::ARGS);
+                if chrome_by_default(&config) {
+                    command.arg("--chrome");
+                }
             }
             command.arg("--settings");
             command.arg(settings);
@@ -793,5 +809,43 @@ mod tests {
         assert_eq!(line["event"], "prompt");
         assert_eq!(line["session"], "abc");
         assert_eq!(line["transcript"], "/tmp/abc.jsonl");
+    }
+
+    #[test]
+    fn a_chat_gets_the_browser_only_when_claude_code_enables_it_by_default() {
+        for (config, chat, expected) in [
+            (Some(r#"{"claudeInChromeDefaultEnabled":true}"#), true, true),
+            (
+                Some(r#"{"claudeInChromeDefaultEnabled":false}"#),
+                true,
+                false,
+            ),
+            (None, true, false),
+            // 终端里的 claude 自己会看这项设置
+            (
+                Some(r#"{"claudeInChromeDefaultEnabled":true}"#),
+                false,
+                false,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            if let Some(config) = config {
+                fs::write(root.path().join(".claude.json"), config).unwrap();
+            }
+            let mut task = Task::new(
+                "chat".into(),
+                "".into(),
+                root.path().into(),
+                AgentKind::Claude,
+                "/bin/sh".into(),
+            );
+            task.set_worktree(root.path().into());
+            task.agent_home = Some(root.path().into());
+            let (command, _) = prepare(&task, &root.path().join("data"), chat).unwrap();
+            assert_eq!(
+                command.get_argv().iter().any(|arg| arg == "--chrome"),
+                expected
+            );
+        }
     }
 }

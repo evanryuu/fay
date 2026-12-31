@@ -61,7 +61,7 @@ A conversation's CLI keeps running after you switch away. A conversation that is
 
 ## Graphical conversations
 
-Claude Code conversations can be shown as a chat instead of the CLI's terminal screen. Choose “Claude 会话界面” → “图形界面” in the sidebar settings menu; it applies to conversations opened from then on (the default is the terminal). To change one open conversation, use “切换到图形界面” or “切换到终端” in its “⋯” menu while it is not working; the same Claude session continues in the other view. The overseer, Codex and pi always use the terminal.
+Claude Code conversations can be shown as a chat instead of the CLI's terminal screen. Choose “Claude 会话界面” → “图形界面” in the sidebar settings menu; it applies to conversations opened from then on (the default is the terminal). To change one open conversation, use “切换到图形界面” or “切换到终端” in its “⋯” menu while it is not working; the same Claude session continues in the other view. The chat follows Claude Code’s own “Claude in Chrome enabled by default” setting. The overseer, Codex and pi always use the terminal.
 
 The chat runs the installed `claude` command in its stream-json mode, so sign-in, settings, hooks, MCP servers and session history are the CLI's own. Permission requests, questions and plans appear as a card above the message box: Command-Return allows once, and typing a message instead refuses with that text as the reason. Escape stops the current reply. Type `/` for commands and `@` for files, and paste or drop images. Terminal-only commands (such as `/login`) need the terminal view. In this mode the CLI does not show its “Trust this folder?” question, so open a repository you do not trust yet in the terminal view first.
 
